@@ -29,6 +29,7 @@ import {
   recordProviderUsage,
   saveEncryptedRuntimeKeys,
 } from './security/session-auth.js';
+import { rehydrateGeneratedMediaBlob } from './storage/store.js';
 import { defaultTruthVault, SecurityIsolationViolationError } from './domains/truth-vault/vault-repo.js';
 import { defaultCourtEngine, LegalRuleError } from './domains/court-engine/state-machine.js';
 import { defaultUmpireService } from './domains/umpire/compiler.js';
@@ -93,10 +94,24 @@ export async function createAppServer() {
     });
   });
 
-  // Serve generated assets & static scene art
+  // Serve generated assets (local disk cache first, then Firestore chunk rehydration across Cloud Run container restarts!)
   const genDir = path.resolve(SERVER_CONFIG.generatedAssetsDir);
   fs.mkdirSync(genDir, { recursive: true });
   app.use('/generated-assets', express.static(genDir, { maxAge: '1h', fallthrough: true }));
+  app.get('/generated-assets/:filename', async (req, res) => {
+    try {
+      const rehydrated = await rehydrateGeneratedMediaBlob(req.params.filename, genDir);
+      if (!rehydrated) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', rehydrated.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.sendFile(rehydrated.filePath);
+    } catch {
+      res.status(404).end();
+    }
+  });
   app.use('/assets', express.static(path.resolve('public/assets'), { maxAge: '1d' }));
 
   // All subsequent `/api/*` endpoints require authenticated player session

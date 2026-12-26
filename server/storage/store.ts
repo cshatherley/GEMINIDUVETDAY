@@ -23,7 +23,8 @@ export type StorageNamespace =
   | 'case_fingerprints'
   | 'usage_ledger'
   | 'audit_events'
-  | 'server_vault';
+  | 'server_vault'
+  | 'generated_media';
 
 const keyLocks = new Map<string, Promise<unknown>>();
 
@@ -47,7 +48,7 @@ export async function withKeyLock<T>(lockKey: string, fn: () => Promise<T>): Pro
   }
 }
 
-// Optional Firestore Enterprise backing when firebase-applet-config.json exists
+// Optional Firestore Standard backing when FIRESTORE_DATABASE_ID or firebase-applet-config.json is present
 let firestoreDb: FirebaseFirestore.Firestore | null = null;
 let firestoreInitChecked = false;
 
@@ -55,18 +56,27 @@ async function getOptionalFirestore(): Promise<FirebaseFirestore.Firestore | nul
   if (firestoreInitChecked) return firestoreDb;
   firestoreInitChecked = true;
   try {
+    let projectId = process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || '';
+    let databaseId = process.env.FIRESTORE_DATABASE_ID || '';
+
     const cfgPath = path.resolve('firebase-applet-config.json');
-    if (!fsSync.existsSync(cfgPath)) return null;
-    const raw = JSON.parse(fsSync.readFileSync(cfgPath, 'utf8'));
-    if (!raw?.projectId || !raw?.firestoreDatabaseId) return null;
+    if ((!projectId || !databaseId) && fsSync.existsSync(cfgPath)) {
+      const raw = JSON.parse(fsSync.readFileSync(cfgPath, 'utf8'));
+      projectId = projectId || raw?.projectId || '';
+      databaseId = databaseId || raw?.firestoreDatabaseId || '';
+    }
+    if (!projectId || !databaseId) return null;
 
     const adminAppMod = await import('firebase-admin/app');
     const adminFsMod = await import('firebase-admin/firestore');
     const app =
       adminAppMod.getApps().length > 0
         ? adminAppMod.getApps()[0]!
-        : adminAppMod.initializeApp({ projectId: raw.projectId });
-    firestoreDb = adminFsMod.getFirestore(app, raw.firestoreDatabaseId);
+        : adminAppMod.initializeApp({ projectId });
+    firestoreDb =
+      databaseId === '(default)'
+        ? adminFsMod.getFirestore(app)
+        : adminFsMod.getFirestore(app, databaseId);
     return firestoreDb;
   } catch {
     firestoreDb = null;
@@ -217,3 +227,64 @@ export class DomainRepository<T extends object> {
     });
   }
 }
+
+interface GeneratedMediaMetaDoc {
+  filename: string;
+  contentType: string;
+  chunkCount: number;
+  byteLength: number;
+  createdAt: string;
+}
+
+interface GeneratedMediaChunkDoc {
+  dataB64: string;
+}
+
+const mediaMetaRepo = new DomainRepository<GeneratedMediaMetaDoc>('generated_media');
+const mediaChunkRepo = new DomainRepository<GeneratedMediaChunkDoc>('generated_media');
+const CHUNK_BYTES = 512 * 1024; // ~683 KB base64 per doc, well under Firestore 1 MiB limit
+
+export async function persistGeneratedMediaBlob(
+  filename: string,
+  contentType: string,
+  buf: Buffer
+): Promise<void> {
+  const db = await getOptionalFirestore();
+  if (!db) return; // Local filesystem already has the file when Firestore is unused
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const chunkCount = Math.ceil(buf.length / CHUNK_BYTES);
+  for (let i = 0; i < chunkCount; i += 1) {
+    const slice = buf.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
+    await mediaChunkRepo.put(`chunk_${safeName}_${i}`, {
+      dataB64: slice.toString('base64'),
+    });
+  }
+  await mediaMetaRepo.put(`meta_${safeName}`, {
+    filename: safeName,
+    contentType,
+    chunkCount,
+    byteLength: buf.length,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export async function rehydrateGeneratedMediaBlob(
+  filename: string,
+  targetDir: string
+): Promise<{ filePath: string; contentType: string } | null> {
+  const safeName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const meta = await mediaMetaRepo.get(`meta_${safeName}`);
+  if (!meta) return null;
+  const parts: Buffer[] = [];
+  for (let i = 0; i < meta.chunkCount; i += 1) {
+    const ch = await mediaChunkRepo.get(`chunk_${safeName}_${i}`);
+    if (!ch) return null;
+    parts.push(Buffer.from(ch.dataB64, 'base64'));
+  }
+  const full = Buffer.concat(parts);
+  await fs.mkdir(targetDir, { recursive: true });
+  const filePath = path.join(targetDir, safeName);
+  await fs.writeFile(filePath, full);
+  return { filePath, contentType: meta.contentType };
+}
+

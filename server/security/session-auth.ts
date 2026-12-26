@@ -15,6 +15,7 @@ import { DomainRepository } from '../storage/store.js';
 
 const SESSION_SECRET =
   process.env.SESSION_SIGNING_SECRET ||
+  process.env.SESSION_HMAC_SECRET ||
   crypto.createHash('sha256').update(`the-record-stands-${process.cwd()}`).digest('hex');
 
 export interface AuthenticatedPlayer {

@@ -333,6 +333,21 @@ function renderArrivalView(): string {
         </p>
 
         ${
+          Object.keys(state.providers).length > 0 &&
+          (!state.providers.openai?.configured || !state.providers.anthropicJudge?.configured)
+            ? `
+          <div class="chamber-card" style="border-color:var(--accent-amber-warn);">
+            <span class="badge badge-brass">One-Time Cloud Vault Setup</span>
+            <p style="margin:0.4rem 0 0.7rem;font-size:0.9rem;">
+              Live AI keys are not yet loaded in this Cloud Run vault. Tap below to paste your <code>.env</code> once over HTTPS—keys are encrypted with AES-256-GCM and stored durably in Firestore.
+            </p>
+            <button id="btn-setup-vault-banner" class="btn btn-brass btn-block" type="button">Open Audio &amp; Vault to Paste .env Keys</button>
+          </div>
+        `
+            : ''
+        }
+
+        ${
           state.activeJob && state.activeJob.stage !== 'CANCELLED'
             ? `
           <div class="chamber-card" style="border-color:var(--accent-brass);">
@@ -2103,6 +2118,8 @@ function bindDomEvents(): void {
 
   const btnSettings = document.getElementById('btn-open-settings');
   if (btnSettings) btnSettings.onclick = () => { state.activeModal = 'SETTINGS'; render(); };
+  const btnVaultBanner = document.getElementById('btn-setup-vault-banner');
+  if (btnVaultBanner) btnVaultBanner.onclick = () => { state.activeModal = 'SETTINGS'; render(); };
 
   document.querySelectorAll<HTMLElement>('[data-close-modal]').forEach((b) => {
     b.onclick = () => {

@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import OpenAI from 'openai';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
+import { persistGeneratedMediaBlob } from '../../storage/store.js';
 
 function opaqueHash(seed: string): string {
   return crypto
@@ -116,6 +117,7 @@ export async function generateScopedVisualAsset(params: {
       if (imgBuffer && imgBuffer.length > 256) {
         const filename = `asset_${opaqueHash(params.exhibitCode)}.png`;
         await fs.writeFile(path.join(outDir, filename), imgBuffer);
+        await persistGeneratedMediaBlob(filename, 'image/png', imgBuffer);
         await recordProviderUsage({
           caseId: params.caseId,
           jobId: params.jobId,
@@ -143,6 +145,7 @@ export async function generateScopedVisualAsset(params: {
     params.exhibitCode
   );
   await fs.writeFile(path.join(outDir, filename), svg, 'utf8');
+  await persistGeneratedMediaBlob(filename, 'image/svg+xml', Buffer.from(svg, 'utf8'));
   return { publicUrl: `/generated-assets/${filename}`, generatedLive: false };
 }
 
@@ -206,6 +209,7 @@ export async function synthesizeSpokenClip(params: {
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length > 256) {
           await fs.writeFile(fullPath, buf);
+          await persistGeneratedMediaBlob(deterministicName, 'audio/mpeg', buf);
           await recordProviderUsage({
             caseId: params.caseId,
             jobId: params.jobId,
@@ -244,6 +248,7 @@ export async function synthesizeSpokenClip(params: {
       const buf = Buffer.from(await mp3.arrayBuffer());
       if (buf.length > 256) {
         await fs.writeFile(fullPath, buf);
+        await persistGeneratedMediaBlob(deterministicName, 'audio/mpeg', buf);
         await recordProviderUsage({
           caseId: params.caseId,
           jobId: params.jobId,
