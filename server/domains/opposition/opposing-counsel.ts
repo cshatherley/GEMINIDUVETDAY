@@ -8,17 +8,42 @@
 
 import OpenAI from 'openai';
 import type { ObjectionGround } from '../../../src/shared/rules.js';
-import type { CasePublic } from '../../../src/shared/types.js';
-import { SERVER_CONFIG, getProviderKey } from '../../config.js';
+import type { CasePublic, VoiceReasoningEngine } from '../../../src/shared/types.js';
+import {
+  SERVER_CONFIG,
+  getProviderKey,
+  resolveVoiceReasoningEngine,
+} from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
 import { buildOpposingCounselProjection } from '../projections/case-projections.js';
 import type { OpposingCounselPrivateBrief } from '../truth-vault/schema.js';
+import {
+  callClaudeNonJudgeJson,
+  callClaudeNonJudgeText,
+} from '../voice/claude-nonjudge-client.js';
 
 export async function generateOpposingOpeningAddress(
   casePublic: CasePublic,
-  brief: OpposingCounselPrivateBrief
+  brief: OpposingCounselPrivateBrief,
+  engine?: VoiceReasoningEngine | string | null
 ): Promise<string> {
   const proj = buildOpposingCounselProjection(casePublic, brief);
+  const sysPrompt = `You are ${brief.fullName}, ${proj.opposingRole} Counsel in the High Court of Assize of New Albion (${brief.advocacyStyle}). Deliver a crisp, persuasive 4-6 sentence spoken Opening Address based ONLY on your disclosed bundle and case theory. Never invent unlisted documents.`;
+
+  if (
+    resolveVoiceReasoningEngine(engine) === 'FISH_CLAUDE' &&
+    getProviderKey('ANTHROPIC_API_KEY')
+  ) {
+    const out = await callClaudeNonJudgeText({
+      caseId: casePublic.caseId,
+      operation: 'opposing_opening_address',
+      systemPrompt: sysPrompt,
+      userPrompt: JSON.stringify(proj),
+      maxTokens: 420,
+    });
+    if (out) return out;
+  }
+
   const apiKey = getProviderKey('OPENAI_API_KEY');
   if (!apiKey) {
     return `May it please the Bench. As ${proj.opposingRole} Counsel, our case rests squarely on the disclosed record: ${brief.caseTheoryFromDisclosedFile}`;
@@ -31,10 +56,7 @@ export async function generateOpposingOpeningAddress(
     temperature: 0.65,
     max_completion_tokens: 420,
     messages: [
-      {
-        role: 'system',
-        content: `You are ${brief.fullName}, ${proj.opposingRole} Counsel in the High Court of Assize of New Albion (${brief.advocacyStyle}). Deliver a crisp, persuasive 4-6 sentence spoken Opening Address based ONLY on your disclosed bundle and case theory. Never invent unlisted documents.`,
-      },
+      { role: 'system', content: sysPrompt },
       { role: 'user', content: JSON.stringify(proj) },
     ],
   });
@@ -57,7 +79,7 @@ export async function generateOpposingOpeningAddress(
 }
 
 /**
- *Bounded Opposing Counsel Examination / Cross-Examination Turn:
+ * Bounded Opposing Counsel Examination / Cross-Examination Turn:
  * Asks ONE pointed, purposeful courtroom question to the active witness AND
  * optionally tenders ONE authenticable priority disclosed exhibit so the
  * trial stays fair, competitive, and taut.
@@ -68,6 +90,7 @@ export async function generateOpposingExaminationAction(params: {
   activeWitnessName: string;
   activeWitnessRole: string;
   mode: 'DIRECT' | 'CROSS';
+  engine?: VoiceReasoningEngine | string | null;
 }): Promise<{
   spokenQuestion: string;
   tenderEvidenceId?: string;
@@ -83,6 +106,57 @@ export async function generateOpposingExaminationAction(params: {
       doc.authenticatingCharacterIds.includes(params.casePublic.activeWitnessId)
     );
   });
+
+  const sysPrompt = [
+    `You are ${params.brief.fullName}, ${proj.opposingRole} Counsel conducting ${params.mode} examination of ${params.activeWitnessName} (${params.activeWitnessRole}).`,
+    params.mode === 'DIRECT'
+      ? `Assize Code § 4: Ask ONE clear, NON-LEADING open question eliciting concrete facts helpful to ${proj.opposingRole}.`
+      : `Assize Code § 4: Ask ONE surgical, pointed CROSS-EXAMINATION question testing contradictions or weaknesses in the witness's testimony.`,
+    `Optionally tender "${unAdmittedPriority || ''}" if non-empty. Never invent non-existent exhibit IDs.`,
+    `Return JSON: {"spokenQuestion":"...","tenderEvidenceId":"optional DOC-ID or null","tenderFoundation":"1-sentence foundation if tendering"}`,
+  ].join('\n');
+
+  if (
+    resolveVoiceReasoningEngine(params.engine) === 'FISH_CLAUDE' &&
+    getProviderKey('ANTHROPIC_API_KEY')
+  ) {
+    try {
+      const { parsed } = await callClaudeNonJudgeJson<{
+        spokenQuestion?: string;
+        tenderEvidenceId?: string | null;
+        tenderFoundation?: string;
+      }>({
+        caseId: params.casePublic.caseId,
+        operation: 'opposing_examination_turn',
+        tier: 'FAST',
+        systemPrompt: sysPrompt,
+        userPrompt: JSON.stringify(proj),
+        maxTokens: 450,
+      });
+      const validTender =
+        parsed.tenderEvidenceId &&
+        proj.disclosedDossier.some(
+          (d) => d.evidenceId === parsed.tenderEvidenceId && d.exhibitStatus === 'DISCLOSED_FILE'
+        )
+          ? parsed.tenderEvidenceId
+          : unAdmittedPriority;
+      return {
+        spokenQuestion:
+          parsed.spokenQuestion ||
+          `${params.activeWitnessName}, please clarify your exact timing on ${params.casePublic.incidentDate}.`,
+        ...(validTender
+          ? {
+              tenderEvidenceId: validTender,
+              tenderFoundation:
+                parsed.tenderFoundation ||
+                `Tendering ${validTender} from the disclosed bundle into the Court Record.`,
+            }
+          : {}),
+      };
+    } catch {
+      // fall through
+    }
+  }
 
   const apiKey = getProviderKey('OPENAI_API_KEY');
   if (!apiKey) {
@@ -108,17 +182,7 @@ export async function generateOpposingExaminationAction(params: {
     temperature: 0.6,
     max_completion_tokens: 450,
     messages: [
-      {
-        role: 'system',
-        content: [
-          `You are ${params.brief.fullName}, ${proj.opposingRole} Counsel conducting ${params.mode} examination of ${params.activeWitnessName} (${params.activeWitnessRole}).`,
-          params.mode === 'DIRECT'
-            ? `Assize Code § 4: Ask ONE clear, NON-LEADING open question eliciting concrete facts helpful to ${proj.opposingRole}.`
-            : `Assize Code § 4: Ask ONE surgical, pointed CROSS-EXAMINATION question testing contradictions or weaknesses in the witness's testimony.`,
-          `Optionally tender "${unAdmittedPriority || ''}" if non-empty. Never invent non-existent exhibit IDs.`,
-          `Return JSON: {"spokenQuestion":"...","tenderEvidenceId":"optional DOC-ID or null","tenderFoundation":"1-sentence foundation if tendering"}`,
-        ].join('\n'),
-      },
+      { role: 'system', content: sysPrompt },
       { role: 'user', content: JSON.stringify(proj) },
     ],
   });
@@ -236,10 +300,38 @@ export function evaluateBoundedOpponentObjection(params: {
  */
 export async function generateOpposingClosingSpeech(
   casePublic: CasePublic,
-  brief: OpposingCounselPrivateBrief
+  brief: OpposingCounselPrivateBrief,
+  engine?: VoiceReasoningEngine | string | null
 ): Promise<string> {
   const proj = buildOpposingCounselProjection(casePublic, brief);
   const admitted = casePublic.dossier.filter((d) => d.exhibitStatus === 'ADMITTED');
+  const sysPrompt = [
+    `You are ${brief.fullName}, ${proj.opposingRole} Counsel delivering your final spoken Closing Speech before the Presiding Judge of the High Court of Assize of New Albion.`,
+    `RULES:`,
+    `1. You ONLY know your disclosed bundle, the actually Admitted Exhibits (${admitted.map((a) => `${a.evidenceId}: ${a.title}`).join('; ') || 'NONE ADMITTED'}), the sworn courtroom transcript, and your opponent's closing speech.`,
+    `2. Attack any gap where your opponent made claims in closing without admitting the underlying exhibit or eliciting sworn testimony (citing Assize Code § 2 & § 5!).`,
+    `3. Argue forcefully and persuasively in 2-3 tight paragraphs of authentic spoken British courtroom advocacy why the Bench should return ${proj.opposingRole === 'PROSECUTION' ? 'GUILTY' : 'NOT GUILTY'}.`,
+  ].join('\n');
+  const userPayload = JSON.stringify({
+    projection: proj,
+    admittedExhibitIds: admitted.map((a) => a.evidenceId),
+    playerClosingSpeech: casePublic.playerClosingTranscript || '(Waived / Brief closing)',
+  });
+
+  if (
+    resolveVoiceReasoningEngine(engine) === 'FISH_CLAUDE' &&
+    getProviderKey('ANTHROPIC_API_KEY')
+  ) {
+    const out = await callClaudeNonJudgeText({
+      caseId: casePublic.caseId,
+      operation: 'opposing_closing_speech',
+      systemPrompt: sysPrompt,
+      userPrompt: userPayload,
+      maxTokens: 750,
+    });
+    if (out) return out;
+  }
+
   const apiKey = getProviderKey('OPENAI_API_KEY');
 
   if (!apiKey) {
@@ -253,24 +345,8 @@ export async function generateOpposingClosingSpeech(
     temperature: 0.6,
     max_completion_tokens: 750,
     messages: [
-      {
-        role: 'system',
-        content: [
-          `You are ${brief.fullName}, ${proj.opposingRole} Counsel delivering your final spoken Closing Speech before the Presiding Judge of the High Court of Assize of New Albion.`,
-          `RULES:`,
-          `1. You ONLY know your disclosed bundle, the actually Admitted Exhibits (${admitted.map((a) => `${a.evidenceId}: ${a.title}`).join('; ') || 'NONE ADMITTED'}), the sworn courtroom transcript, and your opponent's closing speech.`,
-          `2. Attack any gap where your opponent made claims in closing without admitting the underlying exhibit or eliciting sworn testimony (citing Assize Code § 2 & § 5!).`,
-          `3. Argue forcefully and persuasively in 2-3 tight paragraphs of authentic spoken British courtroom advocacy why the Bench should return ${proj.opposingRole === 'PROSECUTION' ? 'GUILTY' : 'NOT GUILTY'}.`,
-        ].join('\n'),
-      },
-      {
-        role: 'user',
-        content: JSON.stringify({
-          projection: proj,
-          admittedExhibitIds: admitted.map((a) => a.evidenceId),
-          playerClosingSpeech: casePublic.playerClosingTranscript || '(Waived / Brief closing)',
-        }),
-      },
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: userPayload },
     ],
   });
 

@@ -23,8 +23,14 @@ import type {
   EvidenceItemPublic,
   UmpireCompilationStage,
   UmpireJobStatusPublic,
+  VoiceReasoningEngine,
 } from '../../../src/shared/types.js';
-import { SERVER_CONFIG, getProviderKey } from '../../config.js';
+import {
+  SERVER_CONFIG,
+  getProviderKey,
+  resolveFishLive3VoiceForCharacter,
+  resolveVoiceReasoningEngine,
+} from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
 import { DomainRepository } from '../../storage/store.js';
 import {
@@ -34,6 +40,7 @@ import {
   type PersonaScopedKnowledge,
 } from '../truth-vault/schema.js';
 import { createTruthVaultRepositories } from '../truth-vault/vault-repo.js';
+import { callClaudeNonJudgeJson } from '../voice/claude-nonjudge-client.js';
 import {
   VERIFIED_TALKING_AVATARS,
   createDiversityManager,
@@ -106,6 +113,7 @@ interface DossierDraft {
 }
 
 interface InternalUmpireJobRecord extends UmpireJobStatusPublic {
+  preferredEngine?: VoiceReasoningEngine;
   seed?: {
     domain: CaseDomainSeed;
     topology: TruthProofTopology;
@@ -142,13 +150,31 @@ export interface LlmJsonCaller {
   }): Promise<{ parsed: T; costUsd: number }>;
 }
 
-function createOpenAiJsonCaller(): LlmJsonCaller {
+function createSelectableJsonCaller(
+  jobsRepo: DomainRepository<InternalUmpireJobRecord>
+): LlmJsonCaller {
   return {
     async callJson<T>(params: Parameters<LlmJsonCaller['callJson']>[0]) {
+      const jobRecord = await jobsRepo.get(params.jobId).catch(() => null);
+      const selectedEngine = resolveVoiceReasoningEngine(jobRecord?.preferredEngine);
+
+      if (selectedEngine === 'FISH_CLAUDE' && getProviderKey('ANTHROPIC_API_KEY')) {
+        const isFast = params.model === SERVER_CONFIG.models.umpireFastModel;
+        return callClaudeNonJudgeJson<T>({
+          jobId: params.jobId,
+          caseId: params.caseId,
+          operation: params.operation,
+          tier: isFast ? 'FAST' : 'ARCHITECT',
+          systemPrompt: params.systemPrompt,
+          userPrompt: params.userPrompt,
+          maxTokens: isFast ? 3500 : Math.max(params.maxTokens || 8500, 10_500),
+        });
+      }
+
       const apiKey = getProviderKey('OPENAI_API_KEY');
       if (!apiKey) {
         throw new Error(
-          'OPENAI_API_KEY is not configured on this server. Configure your OpenAI key to run live Umpire case compilation.'
+          'OPENAI_API_KEY is not configured on this server. Switch engine to Fish Live 3 + Claude or configure your OpenAI key.'
         );
       }
       const client = new OpenAI({ apiKey, timeout: 150_000, maxRetries: 2 });
@@ -198,7 +224,7 @@ export function createUmpireCompilationService(options?: {
   const casesRepo = new DomainRepository<CasePublic>('cases_public', { baseDir });
   const truthVault = createTruthVaultRepositories(baseDir);
   const diversity = createDiversityManager(baseDir);
-  const llm = options?.llmCallerOverride || createOpenAiJsonCaller();
+  const llm = options?.llmCallerOverride || createSelectableJsonCaller(jobsRepo);
 
   const runningJobPromises = new Map<string, Promise<void>>();
 
@@ -639,6 +665,12 @@ export function createUmpireCompilationService(options?: {
           },
         };
       });
+
+      for (const cp of castProfiles) {
+        const fishPreset = resolveFishLive3VoiceForCharacter(cp, castProfiles, caseId);
+        cp.avatarConfig.fishVoiceReferenceId = fishPreset.referenceId;
+        cp.avatarConfig.fishVoiceName = fishPreset.name;
+      }
 
       // STAGE 4: CASTING_PERSONAS_AND_AVATARS
       if (!job.personasDraft) {
@@ -1118,6 +1150,7 @@ export function createUmpireCompilationService(options?: {
       playerId: string;
       requestedRole?: AdvocateRole;
       forceGuidedTutorial?: boolean;
+      engine?: VoiceReasoningEngine | string | null;
     }): Promise<UmpireJobStatusPublic> {
       const allJobs = await jobsRepo.listAll();
       const activeForPlayer = allJobs.find(
@@ -1151,6 +1184,7 @@ export function createUmpireCompilationService(options?: {
       const initialRecord: InternalUmpireJobRecord = {
         jobId,
         playerId: params.playerId,
+        preferredEngine: resolveVoiceReasoningEngine(params.engine),
         caseNumberForPlayer,
         isGuidedTutorial,
         requestedRole: params.requestedRole,

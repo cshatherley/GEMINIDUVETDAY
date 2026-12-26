@@ -18,7 +18,12 @@ import OpenAI from 'openai';
 import { LiveWS } from 'openai/resources/live/ws';
 import { LiveAvatar } from '@talkingavatar/sdk/server';
 import { WebSocketServer, WebSocket as WsSocket } from 'ws';
-import { SERVER_CONFIG, getProviderKey } from '../../config.js';
+import {
+  SERVER_CONFIG,
+  getProviderKey,
+  resolveVoiceReasoningEngine,
+} from '../../config.js';
+import type { VoiceReasoningEngine } from '../../../src/shared/types.js';
 import {
   recordProviderUsage,
   verifySignedSessionToken,
@@ -28,6 +33,8 @@ import type { createCourtEngine } from '../court-engine/state-machine.js';
 import type { createTruthVaultRepositories } from '../truth-vault/vault-repo.js';
 import { evaluateBoundedOpponentObjection } from '../opposition/opposing-counsel.js';
 import { adjudicateCourtroomObjection } from '../referee/referee-service.js';
+import { callClaudeNonJudgeText } from './claude-nonjudge-client.js';
+import { runFishLive3DuplexSession } from './fish-live3-bridge.js';
 
 // 100ms of 24kHz 16-bit mono PCM silence = 2400 samples * 2 bytes = 4800 zero bytes
 const SILENCE_24K_100MS_B64 = Buffer.alloc(4800).toString('base64');
@@ -233,12 +240,29 @@ export function attachLiveVoiceWebSocketServer(params: {
       return;
     }
 
+    const requestedEngine = reqUrl.searchParams.get('engine');
+    const selectedEngine: VoiceReasoningEngine = resolveVoiceReasoningEngine(requestedEngine);
     const openAiKey = getProviderKey('OPENAI_API_KEY');
-    if (!openAiKey) {
+    const fishKey = getProviderKey('FISH_API_KEY');
+    const anthropicKey = getProviderKey('ANTHROPIC_API_KEY');
+
+    if (selectedEngine === 'FISH_CLAUDE') {
+      if (!fishKey || !anthropicKey) {
+        sendClient({
+          type: 'error',
+          code: 'FISH_CLAUDE_UNAVAILABLE',
+          message:
+            'Fish Live 3 + Claude credentials are not configured; switch engine to OpenAI GPT-Live-1.1 or use text mode.',
+        });
+        clientWs.close(1011, 'Fish/Anthropic key missing');
+        return;
+      }
+    } else if (!openAiKey) {
       sendClient({
         type: 'error',
         code: 'OPENAI_UNAVAILABLE',
-        message: 'OpenAI GPT-Live-1.1 credentials are not configured; switch to text mode or configure key.',
+        message:
+          'OpenAI GPT-Live-1.1 credentials are not configured; switch engine to Fish Live 3 + Claude or use text mode.',
       });
       clientWs.close(1011, 'OpenAI key missing');
       return;
@@ -266,6 +290,7 @@ export function attachLiveVoiceWebSocketServer(params: {
     });
 
     let liveWs: LiveWS | null = null;
+    let closeFishTransport: (() => Promise<void>) | null = null;
     let liveAvatar: LiveAvatar | null = null;
     let pacerTimer: NodeJS.Timeout | null = null;
     let idleTimer: NodeJS.Timeout | null = null;
@@ -307,15 +332,28 @@ export function attachLiveVoiceWebSocketServer(params: {
 
         const nowMs = Date.now();
         const voiceSec = Math.max(1, Math.round((nowMs - sessionRecord.startedAtMs) / 1000));
-        await recordProviderUsage({
-          caseId,
-          provider: 'openai',
-          operation: 'gpt_live_1_1_voice_session',
-          model: SERVER_CONFIG.models.liveVoiceModel,
-          durationSec: voiceSec,
-          estimatedCostUsd: Number(((voiceSec / 60) * 0.05).toFixed(5)),
-          latencyMs: 0,
-        }).catch(() => undefined);
+        if (selectedEngine === 'FISH_CLAUDE') {
+          await recordProviderUsage({
+            caseId,
+            provider: 'fish',
+            operation: 'fish_live_3_duplex_session',
+            model: SERVER_CONFIG.models.fishLiveModel,
+            durationSec: voiceSec,
+            // Official Fish Live 3 pricing: $1.00 / session hour ($0.01667 / min)
+            estimatedCostUsd: Number(((voiceSec / 3600) * 1.0).toFixed(5)),
+            latencyMs: 0,
+          }).catch(() => undefined);
+        } else {
+          await recordProviderUsage({
+            caseId,
+            provider: 'openai',
+            operation: 'gpt_live_1_1_voice_session',
+            model: SERVER_CONFIG.models.liveVoiceModel,
+            durationSec: voiceSec,
+            estimatedCostUsd: Number(((voiceSec / 60) * 0.05).toFixed(5)),
+            latencyMs: 0,
+          }).catch(() => undefined);
+        }
 
         if (sessionRecord.liveAvatar) {
           const avSec = sessionRecord.avatarStartedAtMs
@@ -338,6 +376,12 @@ export function attachLiveVoiceWebSocketServer(params: {
               latencyMs: 0,
             }).catch(() => undefined);
           }
+        }
+
+        if (closeFishTransport) {
+          const closer = closeFishTransport;
+          closeFishTransport = null;
+          await closer().catch(() => undefined);
         }
 
         if (liveWs) {
@@ -590,9 +634,78 @@ export function attachLiveVoiceWebSocketServer(params: {
       }
     }
 
-    // Start GPT-Live-1.1 Primary WebSocket
+    // Route to Fish Live 3 + Claude Full-Duplex Bridge when selectedEngine === 'FISH_CLAUDE'
+    if (selectedEngine === 'FISH_CLAUDE') {
+      try {
+        const fishSession = await runFishLive3DuplexSession({
+          voiceSessionId,
+          playerId,
+          caseId,
+          characterId,
+          isPrep,
+          isTrialExam,
+          interviewId,
+          casePublic,
+          profile,
+          basePersonaInstructions: liveFrontendInstructions,
+          initialShownExhibits: shownExhibits,
+          clientWs,
+          sendClient,
+          courtEngine,
+          truthVault,
+          updateCharacterStateFromTurn,
+          getLiveAvatar: () => liveAvatar,
+          isAvatarViewConnected: () => sessionRecord.avatarViewConnected,
+          isWantAvatarVideo: () => wantAvatarVideo,
+          setWantAvatarVideo: (v) => {
+            wantAvatarVideo = v;
+          },
+          setAvatarViewConnected: (v) => {
+            sessionRecord.avatarViewConnected = v;
+          },
+          startAvatarIfConfigured,
+          stopAvatarMidCall: () => {
+            if (liveAvatar && !liveAvatar.closed) {
+              liveAvatar.close();
+              liveAvatar = null;
+              sessionRecord.liveAvatar = null;
+              sessionRecord.avatarViewConnected = false;
+              sendClient({
+                type: 'avatar_fallback',
+                reason: 'video_disabled_by_user',
+                fallbackPortraitUrl: profile.avatarConfig.fallbackPortraitUrl,
+              });
+            }
+          },
+          resetIdleTimer,
+          onSpeechInputTimestamp: (ts) => {
+            lastSpeechInputAtMs = ts;
+          },
+          getLastSpeechInputAtMs: () => lastSpeechInputAtMs,
+          closeSessionAll: (reason) => sessionRecord.closeAll(reason),
+        });
+        closeFishTransport = fishSession.closeFishTransport;
+        void startAvatarIfConfigured();
+        clientWs.on('close', () => {
+          void sessionRecord.closeAll('client_disconnected');
+        });
+      } catch (err) {
+        sendClient({
+          type: 'error',
+          code: 'FISH_VOICE_INIT_FAILED',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Failed to initialize Fish Live 3 + Claude duplex session',
+        });
+        await sessionRecord.closeAll('init_failed');
+      }
+      return;
+    }
+
+    // Selectable Alternative: OpenAI GPT-Live-1.1 Primary WebSocket
     try {
-      const oaiClient = new OpenAI({ apiKey: openAiKey });
+      const oaiClient = new OpenAI({ apiKey: openAiKey! });
       liveWs = new LiveWS(oaiClient);
 
       liveWs.on('event', (ev) => {
@@ -616,6 +729,7 @@ export function attachLiveVoiceWebSocketServer(params: {
           sendClient({
             type: 'voice_ready',
             voiceSessionId,
+            engine: 'OPENAI_LIVE',
             model: SERVER_CONFIG.models.liveVoiceModel,
             speechEagerness: SERVER_CONFIG.models.liveSpeechEagerness,
             characterId,
@@ -836,6 +950,7 @@ export async function askCharacterViaTextFallback(params: {
   characterId: string;
   questionText: string;
   shownEvidenceId?: string;
+  engine?: VoiceReasoningEngine | string | null;
 }): Promise<{
   replyText: string;
   caseState: NonNullable<Awaited<ReturnType<ReturnType<typeof createCourtEngine>['getCase']>>>;
@@ -993,30 +1108,43 @@ export async function askCharacterViaTextFallback(params: {
   }
 
   let replyText = `I can only speak to what I personally observed: ${knowledge.verifiedPersonalObservations[0]}`;
-  const openAiKey = getProviderKey('OPENAI_API_KEY');
-  if (openAiKey) {
-    const client = new OpenAI({ apiKey: openAiKey, timeout: 45_000 });
-    const startMs = Date.now();
-    const resp = await client.chat.completions.create({
-      model: SERVER_CONFIG.models.umpireFastModel,
-      temperature: 0.65,
-      max_completion_tokens: 320,
-      messages: [
-        { role: 'system', content: liveFrontendInstructions },
-        { role: 'user', content: questionText },
-      ],
-    });
-    replyText = resp.choices[0]?.message?.content?.trim() || replyText;
-    await recordProviderUsage({
+  const selectedEngine = resolveVoiceReasoningEngine(params.engine);
+
+  if (selectedEngine === 'FISH_CLAUDE' && getProviderKey('ANTHROPIC_API_KEY')) {
+    const claudeOut = await callClaudeNonJudgeText({
       caseId,
-      provider: 'openai',
       operation: 'persona_text_fallback_turn',
-      model: SERVER_CONFIG.models.umpireFastModel,
-      inputTokens: resp.usage?.prompt_tokens ?? 0,
-      outputTokens: resp.usage?.completion_tokens ?? 0,
-      estimatedCostUsd: 0.001,
-      latencyMs: Date.now() - startMs,
+      systemPrompt: liveFrontendInstructions,
+      userPrompt: questionText,
+      maxTokens: 320,
     });
+    if (claudeOut) replyText = claudeOut;
+  } else {
+    const openAiKey = getProviderKey('OPENAI_API_KEY');
+    if (openAiKey) {
+      const client = new OpenAI({ apiKey: openAiKey, timeout: 45_000 });
+      const startMs = Date.now();
+      const resp = await client.chat.completions.create({
+        model: SERVER_CONFIG.models.umpireFastModel,
+        temperature: 0.65,
+        max_completion_tokens: 320,
+        messages: [
+          { role: 'system', content: liveFrontendInstructions },
+          { role: 'user', content: questionText },
+        ],
+      });
+      replyText = resp.choices[0]?.message?.content?.trim() || replyText;
+      await recordProviderUsage({
+        caseId,
+        provider: 'openai',
+        operation: 'persona_text_fallback_turn',
+        model: SERVER_CONFIG.models.umpireFastModel,
+        inputTokens: resp.usage?.prompt_tokens ?? 0,
+        outputTokens: resp.usage?.completion_tokens ?? 0,
+        estimatedCostUsd: 0.001,
+        latencyMs: Date.now() - startMs,
+      });
+    }
   }
 
   if (isTrialExam) {

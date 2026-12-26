@@ -24,10 +24,14 @@ import type {
   EvidenceItemPublic,
   PostVerdictRevealPublic,
   UmpireJobStatusPublic,
+  VoiceReasoningEngine,
 } from '../src/shared/types.js';
 import {
   apiClient,
   ApiHttpError,
+  getSavedEngineMode,
+  hasExplicitSavedEngineMode,
+  setSavedEngineMode,
   setSavedPasscode,
   type GuidedPromptInfo,
 } from './api-client.js';
@@ -45,6 +49,7 @@ interface AppState {
   passcodeUnlocked: boolean;
 
   providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
+  selectedEngine: VoiceReasoningEngine;
   rules: LegalRuleSummary[];
   history: CaseHistoryEntryPublic[];
   activeJob: UmpireJobStatusPublic | null;
@@ -118,6 +123,7 @@ const state: AppState = {
   passcodeRequired: false,
   passcodeUnlocked: true,
   providers: {},
+  selectedEngine: getSavedEngineMode(),
   rules: [],
   history: [],
   activeJob: null,
@@ -185,10 +191,18 @@ async function bootstrap(): Promise<void> {
     const health = await apiClient.getHealth();
     state.passcodeRequired = health.passcodeRequired;
     state.providers = health.providers;
+    if (health.defaultEngine && !hasExplicitSavedEngineMode()) {
+      state.selectedEngine = health.defaultEngine;
+      setSavedEngineMode(health.defaultEngine);
+    }
 
     const sess = await apiClient.getSession();
     state.passcodeUnlocked = true;
     state.providers = sess.providers;
+    if (sess.defaultEngine && !hasExplicitSavedEngineMode()) {
+      state.selectedEngine = sess.defaultEngine;
+      setSavedEngineMode(sess.defaultEngine);
+    }
     state.rules = sess.rules;
     state.history = sess.history;
     state.activeJob = sess.activeJob;
@@ -334,7 +348,8 @@ function renderArrivalView(): string {
 
         ${
           Object.keys(state.providers).length > 0 &&
-          (!state.providers.openai?.configured || !state.providers.anthropicJudge?.configured)
+          (!(state.providers.fishLive3Claude?.configured || state.providers.openai?.configured) ||
+            !state.providers.anthropicJudge?.configured)
             ? `
           <div class="chamber-card" style="border-color:var(--accent-amber-warn);">
             <span class="badge badge-brass">One-Time Cloud Vault Setup</span>
@@ -381,6 +396,15 @@ function renderArrivalView(): string {
             <button type="button" class="role-chip ${state.selectedNewGameRole === 'AUTO' ? 'active' : ''}" data-role-pick="AUTO">Balanced Auto</button>
             <button type="button" class="role-chip ${state.selectedNewGameRole === 'DEFENCE' ? 'active' : ''}" data-role-pick="DEFENCE">Defence Counsel</button>
             <button type="button" class="role-chip ${state.selectedNewGameRole === 'PROSECUTION' ? 'active' : ''}" data-role-pick="PROSECUTION">Crown Counsel</button>
+          </div>
+          <div style="margin:0.55rem 0 0.65rem;">
+            <div style="font-family:var(--font-mono);font-size:0.72rem;color:var(--text-muted);margin-bottom:0.3rem;">
+              LIVE VOICE &amp; REASONING ENGINE
+            </div>
+            <div class="role-selector-row" role="group" aria-label="Live Voice and Reasoning Engine">
+              <button type="button" class="role-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE">Fish Live 3 + Claude</button>
+              <button type="button" class="role-chip ${state.selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE">OpenAI GPT-Live-1.1</button>
+            </div>
           </div>
           <button id="btn-new-game" class="btn btn-brass btn-block" type="button">
             New Game — Dispatch Umpire Compiler
@@ -988,6 +1012,7 @@ function renderSpeakTab(c: CasePublic): string {
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
           <div>
             <span class="badge ${audioCtrl.liveCallOpen ? 'badge-admitted' : ''}">${esc(state.voiceCallStatus)}</span>
+            <span class="badge badge-brass">${state.selectedEngine === 'FISH_CLAUDE' ? 'Fish Live 3 + Claude' : 'OpenAI GPT-Live-1.1'}</span>
             ${
               state.lastAudioLatencyMs !== null
                 ? `<span class="badge">Voice ${state.lastAudioLatencyMs}ms</span>`
@@ -1003,6 +1028,14 @@ function renderSpeakTab(c: CasePublic): string {
             <input id="chk-avatar-video" type="checkbox" ${audioCtrl.avatarVideoEnabled ? 'checked' : ''} />
             Live Face Video
           </label>
+        </div>
+        <div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-top:0.45rem;" role="group" aria-label="Select Live Voice Engine">
+          <button type="button" class="filter-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE" style="flex:1;justify-content:center;">
+            Fish Live 3 + Claude
+          </button>
+          <button type="button" class="filter-chip ${state.selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE" style="flex:1;justify-content:center;">
+            OpenAI GPT-Live-1.1
+          </button>
         </div>
         <p style="font-size:0.84rem;color:var(--text-secondary);margin:0.4rem 0 0;">
           ${esc(state.voiceCallDetail)}
@@ -1755,6 +1788,21 @@ function renderModal(): string {
             <button type="button" class="btn btn-compact" data-close-modal="1">Done</button>
           </div>
 
+          <div style="margin-bottom:0.95rem;padding-bottom:0.85rem;border-bottom:1px solid var(--border-subtle);">
+            <h3 style="font-size:1.1rem;margin-bottom:0.35rem;">Live Voice &amp; Reasoning Engine</h3>
+            <p style="font-size:0.82rem;color:var(--text-secondary);margin:0 0 0.5rem;">
+              Switch freely at any time. The Presiding Judge always deliberates on an isolated blind Anthropic session.
+            </p>
+            <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+              <button type="button" class="role-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE" style="flex:1;">
+                Fish Live 3 + Claude
+              </button>
+              <button type="button" class="role-chip ${state.selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE" style="flex:1;">
+                OpenAI GPT-Live-1.1
+              </button>
+            </div>
+          </div>
+
           <div style="margin-bottom:1rem;">
             <label style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem;">
               <span><strong>Quiet Mode</strong> (Mute all audio &amp; ambience)</span>
@@ -1990,6 +2038,26 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-role-pick]').forEach((btn) => {
     btn.onclick = () => {
       state.selectedNewGameRole = btn.dataset.rolePick as AppState['selectedNewGameRole'];
+      render();
+    };
+  });
+
+  // Selectable Voice & Reasoning Engine (`FISH_CLAUDE` vs `OPENAI_LIVE`)
+  document.querySelectorAll<HTMLElement>('[data-engine-pick]').forEach((btn) => {
+    btn.onclick = async () => {
+      const nextEngine = btn.dataset.enginePick as VoiceReasoningEngine;
+      if (!nextEngine || state.selectedEngine === nextEngine) return;
+      if (audioCtrl.liveCallOpen) {
+        await audioCtrl.stopLiveCharacterCall();
+      }
+      state.selectedEngine = nextEngine;
+      setSavedEngineMode(nextEngine);
+      showToast(
+        nextEngine === 'FISH_CLAUDE'
+          ? 'Engine switched to Fish Live 3 + Claude (full-duplex).'
+          : 'Engine switched to OpenAI GPT-Live-1.1 (low eagerness).',
+        'INFO'
+      );
       render();
     };
   });

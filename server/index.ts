@@ -12,6 +12,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
+import { FishAudioClient } from 'fish-audio';
 import OpenAI, { toFile } from 'openai';
 import { WebSocketServer } from 'ws';
 import { z } from 'zod';
@@ -20,6 +21,7 @@ import {
   SERVER_CONFIG,
   getProviderAvailabilitySummary,
   getProviderKey,
+  resolveVoiceReasoningEngine,
   type ProviderRuntimeOverrides,
 } from './config.js';
 import {
@@ -89,6 +91,7 @@ export async function createAppServer() {
       title: 'THE RECORD STANDS',
       jurisdiction: 'High Court of Assize — Metropolitan Circuit of New Albion',
       passcodeRequired: Boolean(SERVER_CONFIG.accessPasscode),
+      defaultEngine: resolveVoiceReasoningEngine(),
       providers: getProviderAvailabilitySummary(),
       firebaseClientConfig,
     });
@@ -128,6 +131,7 @@ export async function createAppServer() {
     res.json({
       playerId,
       authMode: req.player!.authMode,
+      defaultEngine: resolveVoiceReasoningEngine(),
       providers: getProviderAvailabilitySummary(),
       rules: NEW_ALBION_ASSIZE_RULES,
       activeJob,
@@ -192,12 +196,14 @@ export async function createAppServer() {
       const Schema = z.object({
         requestedRole: z.enum(['PROSECUTION', 'DEFENCE']).optional(),
         forceGuidedTutorial: z.boolean().optional(),
+        engine: z.enum(['FISH_CLAUDE', 'OPENAI_LIVE']).optional(),
       });
       const body = Schema.parse(req.body || {});
       const status = await defaultUmpireService.startNewGameCompilation({
         playerId: req.player!.playerId,
         requestedRole: body.requestedRole,
         forceGuidedTutorial: body.forceGuidedTutorial,
+        engine: body.engine || req.header('X-Court-Engine') || null,
       });
       res.status(201).json(status);
     } catch (err) {
@@ -352,6 +358,7 @@ export async function createAppServer() {
         question: z.string().min(3).max(1200),
       });
       const body = Schema.parse(req.body);
+      const reqEngine = req.header('X-Court-Engine') || null;
       const out = await defaultCourtEngine.executeInvestigativeConsultation({
         caseId: req.params.caseId,
         mode: body.mode,
@@ -361,6 +368,7 @@ export async function createAppServer() {
           generateRefereeInvestigativeGuidance({
             casePublic: snapshot,
             playerQuestion: body.question,
+            engine: reqEngine,
           }),
       });
       res.json({
@@ -393,6 +401,7 @@ export async function createAppServer() {
   app.post('/api/cases/:caseId/stage', async (req, res, next) => {
     try {
       const targetStage = req.body?.targetStage as ProceduralStage;
+      const reqEngine = req.header('X-Court-Engine') || null;
       let updated = await defaultCourtEngine.advanceStage(req.params.caseId, targetStage);
 
       // If entering TRIAL_OPENING and Crown opens first while player is DEFENCE, Opposing Crown delivers concise Opening automatically!
@@ -403,7 +412,7 @@ export async function createAppServer() {
       ) {
         const oppBrief = await defaultTruthVault.getOpposingBrief(updated.caseId);
         if (oppBrief) {
-          const speech = await generateOpposingOpeningAddress(updated, oppBrief);
+          const speech = await generateOpposingOpeningAddress(updated, oppBrief, reqEngine);
           const r = await defaultCourtEngine.appendCourtUtterance({
             caseId: updated.caseId,
             speakerId: oppBrief.characterId,
@@ -429,13 +438,14 @@ export async function createAppServer() {
   app.post('/api/cases/:caseId/opening', async (req, res, next) => {
     try {
       const text = String(req.body?.transcript || '').trim();
+      const reqEngine = req.header('X-Court-Engine') || null;
       if (!text) {
         throw new LegalRuleError('EMPTY_SPEECH', 'Opening address transcript cannot be empty.');
       }
       const c = await defaultCourtEngine.getCase(req.params.caseId);
       if (!c) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
 
-      let resTurn = await defaultCourtEngine.appendCourtUtterance({
+      const resTurn = await defaultCourtEngine.appendCourtUtterance({
         caseId: c.caseId,
         speakerId: req.player!.playerId,
         speakerName: `${c.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
@@ -449,7 +459,7 @@ export async function createAppServer() {
       if (!updated.openingDeliveredByOpponent) {
         const oppBrief = await defaultTruthVault.getOpposingBrief(updated.caseId);
         if (oppBrief) {
-          const oppSpeech = await generateOpposingOpeningAddress(updated, oppBrief);
+          const oppSpeech = await generateOpposingOpeningAddress(updated, oppBrief, reqEngine);
           const oppTurn = await defaultCourtEngine.appendCourtUtterance({
             caseId: updated.caseId,
             speakerId: oppBrief.characterId,
@@ -476,6 +486,7 @@ export async function createAppServer() {
   app.post('/api/cases/:caseId/call-witness', async (req, res, next) => {
     try {
       const characterId = String(req.body?.characterId || '');
+      const reqEngine = req.header('X-Court-Engine') || null;
       const c = await defaultCourtEngine.getCase(req.params.caseId);
       if (!c) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
       const callingParty: AdvocateRole = req.body?.callingParty || c.playerRole;
@@ -498,6 +509,7 @@ export async function createAppServer() {
             activeWitnessName: witness.fullName,
             activeWitnessRole: witness.titleOrOccupation,
             mode: 'DIRECT',
+            engine: reqEngine,
           });
 
           const qTurn = await defaultCourtEngine.appendCourtUtterance({
@@ -553,6 +565,7 @@ export async function createAppServer() {
   // Trigger Opposing Counsel Cross-Examination of Player's Witness (and allow Player to Object!)
   app.post('/api/cases/:caseId/opponent-cross', async (req, res, next) => {
     try {
+      const reqEngine = req.header('X-Court-Engine') || null;
       let c = await defaultCourtEngine.getCase(req.params.caseId);
       if (!c || !c.activeWitnessId) {
         throw new LegalRuleError('NO_ACTIVE_WITNESS', 'No active witness is in the Witness Box.');
@@ -567,6 +580,7 @@ export async function createAppServer() {
         activeWitnessName: witness.fullName,
         activeWitnessRole: witness.titleOrOccupation,
         mode: 'CROSS',
+        engine: reqEngine,
       });
 
       const qTurn = await defaultCourtEngine.appendCourtUtterance({
@@ -625,6 +639,7 @@ export async function createAppServer() {
         targetUtteranceId: z.string().optional(),
       });
       const body = Schema.parse(req.body);
+      const reqEngine = req.header('X-Court-Engine') || null;
       const c = await defaultCourtEngine.getCase(req.params.caseId);
       if (!c) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
 
@@ -639,6 +654,7 @@ export async function createAppServer() {
         argument: body.argument,
         targetUtteranceText: targetUtt?.text || body.argument,
         examinationMode: c.activeExaminationMode === 'DIRECT' ? 'CROSS' : 'DIRECT',
+        engine: reqEngine,
       });
 
       const updated = await defaultCourtEngine.ruleOnObjection({
@@ -721,6 +737,7 @@ export async function createAppServer() {
         characterId: body.characterId,
         questionText: body.questionText,
         shownEvidenceId: body.shownEvidenceId,
+        engine: req.header('X-Court-Engine') || null,
       });
       res.json({
         replyText: out.replyText,
@@ -733,7 +750,8 @@ export async function createAppServer() {
     }
   });
 
-  // Verbatim Audio Transcription for Spoken Opening / Closing Monologues (`gpt-4o-transcribe`)
+  // Verbatim Audio Transcription for Spoken Opening / Closing Monologues
+  // (`Fish transcribe-2-pro` $0.06/hr in FISH_CLAUDE mode; OpenAI `gpt-4o-transcribe` selectable alternative)
   app.post('/api/transcribe', async (req, res, next) => {
     try {
       const Schema = z.object({
@@ -742,14 +760,9 @@ export async function createAppServer() {
         caseId: z.string().optional(),
       });
       const body = Schema.parse(req.body);
+      const reqEngine = resolveVoiceReasoningEngine(req.header('X-Court-Engine'));
+      const fishKey = getProviderKey('FISH_API_KEY');
       const openAiKey = getProviderKey('OPENAI_API_KEY');
-      if (!openAiKey) {
-        res.status(503).json({
-          error: 'TRANSCRIBE_UNAVAILABLE',
-          message: 'OpenAI transcription key unavailable; use browser speech recognition or text fallback.',
-        });
-        return;
-      }
 
       const buf = Buffer.from(body.audioBase64, 'base64');
       const ext = body.mimeType.includes('mp4')
@@ -757,6 +770,38 @@ export async function createAppServer() {
         : body.mimeType.includes('wav')
           ? 'wav'
           : 'webm';
+
+      if (fishKey && (reqEngine === 'FISH_CLAUDE' || !openAiKey)) {
+        const fishClient = new FishAudioClient({ apiKey: fishKey });
+        const startMs = Date.now();
+        const sttRes = await fishClient.speechToText.convert({
+          audio: new File([buf], `speech.${ext}`, { type: body.mimeType }),
+          model: SERVER_CONFIG.models.fishTranscribeModel,
+          diarize: false,
+          tag_audio_events: false,
+        });
+        await recordProviderUsage({
+          caseId: body.caseId,
+          provider: 'fish',
+          operation: 'closing_speech_transcribe',
+          model: SERVER_CONFIG.models.fishTranscribeModel,
+          durationSec: Math.round(sttRes.duration || 0),
+          estimatedCostUsd: Number((((sttRes.duration || 10) / 3600) * 0.06).toFixed(6)),
+          latencyMs: Date.now() - startMs,
+        });
+        res.json({ text: (sttRes.text || '').trim() });
+        return;
+      }
+
+      if (!openAiKey) {
+        res.status(503).json({
+          error: 'TRANSCRIBE_UNAVAILABLE',
+          message:
+            'Speech transcription credentials unavailable; use browser speech preview or text fallback.',
+        });
+        return;
+      }
+
       const file = await toFile(buf, `speech.${ext}`, { type: body.mimeType });
       const client = new OpenAI({ apiKey: openAiKey, timeout: 60_000 });
       const startMs = Date.now();
@@ -784,6 +829,7 @@ export async function createAppServer() {
   app.post('/api/cases/:caseId/closing', async (req, res, next) => {
     try {
       const text = String(req.body?.transcript || '').trim();
+      const reqEngine = req.header('X-Court-Engine') || null;
       if (!text) {
         throw new LegalRuleError('EMPTY_CLOSING', 'Closing argument cannot be empty.');
       }
@@ -806,7 +852,7 @@ export async function createAppServer() {
       if (!c.closingDeliveredByOpponent) {
         const oppBrief = await defaultTruthVault.getOpposingBrief(c.caseId);
         if (oppBrief) {
-          const oppClosing = await generateOpposingClosingSpeech(c, oppBrief);
+          const oppClosing = await generateOpposingClosingSpeech(c, oppBrief, reqEngine);
           const oTurn = await defaultCourtEngine.appendCourtUtterance({
             caseId: c.caseId,
             speakerId: oppBrief.characterId,

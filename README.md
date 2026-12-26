@@ -4,7 +4,7 @@
 
 > *"Work of original interactive fiction · High Court of Assize of New Albion · No real cases, persons, or legal advice."*
 
-**THE RECORD STANDS** is a serious, mobile-first 2D interactive courtroom drama designed for Android Chrome portrait play (and responsive landscape/desktop). You act as Crown or Defence Counsel in Old St. Jude’s Sessions House. Every **New Game** dispatches a durable server-side **Umpire** background compiler to construct a genuinely fresh factual truth ledger, disclosure bundle (including plausible red herrings, technical limits, generated photographic plates, and spoken audio exhibits), role-scoped witness memories, and **Talking Avatar** live faces—before arguing your case via two-way live microphone (`gpt-live-1.1`) before an architecturally blind **Anthropic** Judge (`claude-sonnet-5-6`) who sees **only** the closed Admitted Court Record.
+**THE RECORD STANDS** is a serious, mobile-first 2D interactive courtroom drama designed for Android Chrome portrait play (and responsive landscape/desktop). You act as Crown or Defence Counsel in Old St. Jude’s Sessions House. Every **New Game** dispatches a durable server-side **Umpire** background compiler to construct a genuinely fresh factual truth ledger, disclosure bundle (including plausible red herrings, technical limits, generated photographic plates, and spoken audio exhibits), role-scoped witness memories, and **Talking Avatar** live faces—before arguing your case via two-way live microphone (**Fish Audio Live 3 + Claude** full-duplex by default, with **OpenAI `gpt-live-1.1`** selectable in 1 tap) before an architecturally blind **Anthropic** Judge (`claude-sonnet-5-6`) who sees **only** the closed Admitted Court Record.
 
 ---
 
@@ -12,9 +12,9 @@
 
 ```mermaid
 flowchart TD
-    subgraph Construction ["Domain 1: Umpire Case Compiler (OpenAI gpt-5.4)"]
+    subgraph Construction ["Domain 1: Umpire Case Compiler (Claude Sonnet 5.6 or OpenAI gpt-5.4)"]
         Umpire["Async Background Job (/api/umpire/new-game)"]
-        Media["Scoped Exhibit Media (gpt-image-2.6-flare + Fish Audio)"]
+        Media["Scoped Exhibit Media (gpt-image-2.6-flare + Fish Audio s3-pro)"]
         Validator["Causal, Provenance & Anti-Spoiler Validator"]
     end
 
@@ -33,8 +33,8 @@ flowchart TD
         Record["CourtRecordProjection (Admitted Exhibits + Non-Struck Sworn Testimony + Advocacy Tag)"]
     end
 
-    subgraph BlindJudge ["Domain 6: Independent Blind Judge (ANTHROPIC ONLY)"]
-        Anthropic["Anthropic claude-sonnet-5-6 (Zero OpenAI Fallback / Zero Truth Access)"]
+    subgraph BlindJudge ["Domain 6: Independent Blind Judge (ISOLATED ANTHROPIC ADAPTER ONLY)"]
+        Anthropic["Anthropic claude-sonnet-5-6 (Zero Shared Context / Zero OpenAI Fallback / Zero Truth Access)"]
         Locked["Immutable VerdictLocked (verdicts_locked)"]
     end
 
@@ -49,7 +49,7 @@ flowchart TD
     Validator --> Public
     Public --> Referee
     Public -->|"Formal Exhibit Admission & Sworn Turns"| Record
-    Persona -->|"gpt-live-1.1 + TalkingAvatar 832x468"| Record
+    Persona -->|"Fish Live 3 + Claude (or GPT-Live-1.1) + TalkingAvatar 832x468"| Record
     Opp -->|"Direct/Cross, Objections & Closing"| Record
     Record -->|"JudgeSessionInput ONLY"| Anthropic
     Anthropic -->|"Citation Audit & Commit"| Locked
@@ -58,9 +58,12 @@ flowchart TD
 ```
 
 ### Non-Negotiable Architectural Guarantees
-1. **Mandatory Provider & Context Separation**: `server/domains/judge/anthropic-judge.ts` imports **only** `@anthropic-ai/sdk` and public projection schemas—never `openai`, `truth-vault`, or `umpire`. If `ANTHROPIC_API_KEY` is unavailable, `/api/cases/:id/verdict` pauses safely with HTTP `503 JUDGE_ANTHROPIC_UNAVAILABLE` (`recoverable: true`) rather than silently routing to OpenAI.
-2. **Fresh On-Demand Compilation on Every New Game**: `POST /api/umpire/new-game` never selects from an archive or QA fixture (`qa_fixture_only_*` IDs are hard-rejected with `403` on gameplay endpoints). Case 1 compiles fresh under Guided Apprenticeship constraints; Case 2+ compiles fresh across 12 distinct legal domains and 5 truth-vs-proof topologies with **exactly 3 transactional investigative consultations**.
-3. **Opaque Asset Provenance**: All generated photographic exhibits and spoken recordings use SHA-256 content-hashed filenames (`exhibit_<hash>.jpg`, `audio_<hash>.mp3`) so browser network panels never leak relevance or guilt.
+1. **Mandatory Provider & Context Separation**: `server/domains/judge/anthropic-judge.ts` imports **only** `@anthropic-ai/sdk` and public projection schemas—never `openai`, `truth-vault`, `umpire`, `claude-nonjudge-client`, or `fish-live3-bridge`. It creates a fresh stateless judgment request containing **only** `JudgeSessionInput`. If `ANTHROPIC_API_KEY` is unavailable, `/api/cases/:id/verdict` pauses safely with HTTP `503 JUDGE_ANTHROPIC_UNAVAILABLE` (`recoverable: true`).
+2. **Selectable Full-Duplex Voice & Reasoning Engine (`FISH_CLAUDE` vs `OPENAI_LIVE`)**:
+   - **`Fish Live 3 + Claude` (Default when Fish + Anthropic keys are present)**: Streams 24 kHz `pcm_s16le` caller audio into Fish Audio Live 3 (`wss://api.fish.audio/v1/duplex/converse` at `$1.00/session-hr`) with speculative `turn.eager` head-start, `turn.resumed` patience when Counsel pauses to read exhibits, 12 collision-free official Fish Live 3 character voice presets (`Clara`, `Nora`, `Harper`, `Patricia`, `Maddie`, `Brianna`, `Owen`, `Marco`, `Milo`, `Jonah`, `Ethan`, `Tyler`), `claude-haiku-5-5` character/referee/opposing counsel reasoning, `claude-sonnet-5-6` Umpire compilation, and `Fish transcribe-2-pro` (`$0.06/hr`) monologue transcription—recording strictly `reply.done.heard_text` into `courtEngine`.
+   - **`OpenAI GPT-Live-1.1` (1-Tap Selectable Alternative)**: Switch anytime on Arrival, in the `🎙 Speak` voice deck, or in `Audio & Vault` to use `gpt-live-1.1` (`speech_eagerness: "low"` + 100ms patient guard) and `gpt-5.4` / `gpt-5.4-mini`.
+3. **Fresh On-Demand Compilation on Every New Game**: `POST /api/umpire/new-game` never selects from an archive or QA fixture (`qa_fixture_only_*` IDs are hard-rejected with `403` on gameplay endpoints). Case 1 compiles fresh under Guided Apprenticeship constraints; Case 2+ compiles fresh across 12 distinct legal domains and 6 truth-vs-proof topologies with **exactly 3 transactional investigative consultations**.
+4. **Opaque Asset Provenance**: All generated photographic exhibits and spoken recordings use SHA-256 content-hashed filenames (`exhibit_<hash>.jpg`, `audio_<hash>.mp3`) so browser network panels never leak relevance or guilt.
 
 ---
 
@@ -70,14 +73,14 @@ Copy `.env.example` to `.env` on the server (never exposed to browser bundles):
 
 | Variable | Role in Architecture | Verified Model / Transport |
 | :--- | :--- | :--- |
-| `OPENAI_API_KEY` *(Required)* | Live two-way voice, Umpire compiler, Referee, Opposing KC, Exhibit plates & STT | `gpt-live-1.1` (`speech_eagerness: "low"`), `gpt-5.4`, `gpt-5.4-mini`, `gpt-image-2.6-flare`, `gpt-4o-transcribe` |
-| `ANTHROPIC_API_KEY` *(Required)* | Isolated Blind Presiding Judge reasoning & structured cited judgment | `claude-sonnet-5-6` (configurable via `ANTHROPIC_JUDGE_MODEL`) |
-| `TALKINGAVATAR_API_KEY` *(Recommended)* | Live 25fps WebRTC witness face (`832×468`) lip-syncing `gpt-live-1.1` PCM16 audio | `@talkingavatar/sdk` (`ava1`–`ava29` realistic cast + WebP portrait fallback) |
-| `FISH_API_KEY` *(Optional)* | Spoken Umpire preparation greeting, recorded audio exhibits, spoken Judge rendition | Fish Audio `/v1/tts` (`OpenAI tts-1-hd` fallback if unset) |
+| `FISH_API_KEY` *(Recommended Default)* | Full-duplex Fish Live 3 witness voice, `transcribe-2-pro` monologue STT, Umpire/Exhibit/Judge TTS | `live-3` (`wss://api.fish.audio/v1/duplex/converse`), `transcribe-2-pro`, `s3-pro` |
+| `ANTHROPIC_API_KEY` *(Required)* | Isolated Blind Presiding Judge (`claude-sonnet-5-6`) + Non-Judge Character/Umpire reasoning in `FISH_CLAUDE` mode | `claude-sonnet-5-6` & `claude-haiku-5-5` |
+| `OPENAI_API_KEY` *(Selectable Engine + Exhibit Art)* | 1-tap selectable `gpt-live-1.1` + `gpt-5.4` alternative engine, plus `gpt-image-2.6-flare` exhibit plates (with SVG fallback) | `gpt-live-1.1` (`speech_eagerness: "low"`), `gpt-5.4`, `gpt-5.4-mini`, `gpt-image-2.6-flare`, `gpt-4o-transcribe` |
+| `TALKINGAVATAR_API_KEY` *(Recommended)* | Live 25fps WebRTC witness face (`832×468`) lip-syncing 24 kHz PCM16 audio from either `Fish Live 3` or `gpt-live-1.1` | `@talkingavatar/sdk` (`ava1`–`ava28` realistic cast + WebP portrait fallback) |
 | `QWEN_API_KEY` *(Optional)* | Independent secondary diversity/consistency critic | `qwen4-max` (`dashscope-intl.aliyuncs.com`) |
 | `ACCESS_PASSCODE` *(Recommended on public URLs)* | Protects live paid APIs from unauthorized public visitors | Sent via `X-Court-Passcode` header; exchanges for signed HMAC session |
 
-> **Talking Avatar Note**: `@talkingavatar/sdk` streams 24 kHz mono PCM16 directly from our role-scoped `gpt-live-1.1` bridge (`avatar.sendAudio`), meaning the avatar provider **never** runs its own omniscient LLM brain and **never** receives secret case context. Toggle **Live Face Video** off anytime in the Speak tab for data-saving portrait + live voice mode, or use the Text Interrogation Fallback in silent environments.
+> **Talking Avatar Note**: `@talkingavatar/sdk` streams 24 kHz mono PCM16 directly from our role-scoped `Fish Live 3 + Claude` or `gpt-live-1.1` bridge (`avatar.pushAudio`), meaning the avatar provider **never** runs its own omniscient LLM brain and **never** receives secret case context. Toggle **Live Face Video** off anytime in the Speak tab for data-saving portrait + live voice mode, or use the Text Interrogation Fallback in silent environments.
 
 ---
 
@@ -96,17 +99,17 @@ npm start
 
 ### Automated Test & Audit Commands
 ```bash
-# Run M1 Security Isolation, Paired Record/Truth Identity, Provider Separation & 3-Consultation tests
+# Run M1 Security Isolation, Paired Record/Truth Identity, Provider Separation & 3-Consultation tests ($0.00)
 npm run test:m1
+
+# Run M8 Surgical Live Fish Live 3 + Claude Duplex & Fish transcribe-2-pro Verification (<$0.004)
+npm run test:m8
 
 # Run M6 Fresh End-to-End Umpire Compilation (Guided Case 1 + Standard Case 2 with full media)
 npm run test:m6
 
 # Run M7 Real Live Providers (gpt-live-1.1 + TalkingAvatar 832x468 + Live Anthropic Judge + Outage 503)
 npm run test:m7
-
-# Run Full Automated Suite
-npm test
 ```
 
 ### Deploying to Google Cloud Run (HTTPS for Real Android Phone Play)

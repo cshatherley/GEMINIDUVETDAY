@@ -33,6 +33,8 @@ export type CharacterCourtRole =
   | 'PRESIDING_JUDGE'
   | 'REFEREE_CLERK';
 
+export type VoiceReasoningEngine = 'FISH_CLAUDE' | 'OPENAI_LIVE';
+
 export interface TalkingAvatarPublicConfig {
   avatarId: string; // Verified ID from ava1..ava29
   displayName: string;
@@ -40,6 +42,8 @@ export interface TalkingAvatarPublicConfig {
   posterUrl: string; // Official still or generated portrait URL
   fallbackPortraitUrl: string; // Case-specific generated 2D portrait asset
   voiceId: string; // GPT-Live-1.1 BuiltInVoice
+  fishVoiceReferenceId?: string; // Verified Fish Live 3 preset reference_id
+  fishVoiceName?: string; // Verified Fish Live 3 preset display name
   framingStyle: 'WITNESS_BOX' | 'COUNSEL_BENCH' | 'CHAMBERS_INTERVIEW' | 'JUDICIAL_BENCH';
 }
 

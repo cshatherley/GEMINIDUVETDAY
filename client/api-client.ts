@@ -17,10 +17,39 @@ import type {
   PostVerdictRevealPublic,
   UmpireJobStatusPublic,
   VerdictLockedPublic,
+  VoiceReasoningEngine,
 } from '../src/shared/types.js';
 
 const SESSION_TOKEN_KEY = 'trs_session_token_v1';
 const PASSCODE_SESSION_KEY = 'trs_passcode_v1';
+const ENGINE_MODE_KEY = 'trs_engine_mode_v1';
+
+export function hasExplicitSavedEngineMode(): boolean {
+  try {
+    const v = localStorage.getItem(ENGINE_MODE_KEY);
+    return v === 'FISH_CLAUDE' || v === 'OPENAI_LIVE';
+  } catch {
+    return false;
+  }
+}
+
+export function getSavedEngineMode(): VoiceReasoningEngine {
+  try {
+    const v = localStorage.getItem(ENGINE_MODE_KEY);
+    if (v === 'OPENAI_LIVE' || v === 'FISH_CLAUDE') return v;
+  } catch {
+    // ignore
+  }
+  return 'FISH_CLAUDE';
+}
+
+export function setSavedEngineMode(mode: VoiceReasoningEngine): void {
+  try {
+    localStorage.setItem(ENGINE_MODE_KEY, mode);
+  } catch {
+    // ignore
+  }
+}
 
 export function getSavedSessionToken(): string {
   try {
@@ -75,6 +104,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   if (tok) headers.set('X-Court-Session', tok);
   const pc = getSavedPasscode();
   if (pc) headers.set('X-Court-Passcode', pc);
+  headers.set('X-Court-Engine', getSavedEngineMode());
 
   const res = await fetch(path, {
     ...init,
@@ -111,6 +141,7 @@ export const apiClient = {
       title: string;
       jurisdiction: string;
       passcodeRequired: boolean;
+      defaultEngine?: VoiceReasoningEngine;
       providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
     }>('/api/health');
   },
@@ -119,6 +150,7 @@ export const apiClient = {
     return requestJson<{
       playerId: string;
       authMode: string;
+      defaultEngine?: VoiceReasoningEngine;
       providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
       rules: LegalRuleSummary[];
       activeJob: UmpireJobStatusPublic | null;

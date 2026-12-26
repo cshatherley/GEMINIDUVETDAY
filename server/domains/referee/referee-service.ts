@@ -11,10 +11,15 @@ import {
   NEW_ALBION_ASSIZE_RULES,
   type ObjectionGround,
 } from '../../../src/shared/rules.js';
-import type { CasePublic } from '../../../src/shared/types.js';
-import { SERVER_CONFIG, getProviderKey } from '../../config.js';
+import type { CasePublic, VoiceReasoningEngine } from '../../../src/shared/types.js';
+import {
+  SERVER_CONFIG,
+  getProviderKey,
+  resolveVoiceReasoningEngine,
+} from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
 import { buildRefereeTutorProjection } from '../projections/case-projections.js';
+import { callClaudeNonJudgeJson } from '../voice/claude-nonjudge-client.js';
 
 export const CASE_1_GRADUATION_QUOTE =
   "Well done, Counsel. You've learned the fundamentals. You're on your own now. For your next case, and each case thereafter, I'm available three times if you need me.";
@@ -122,8 +127,49 @@ export function getGuidedApprenticeshipPromptForState(casePublic: CasePublic): {
 export async function generateRefereeInvestigativeGuidance(params: {
   casePublic: CasePublic;
   playerQuestion: string;
+  engine?: VoiceReasoningEngine | string | null;
 }): Promise<{ replyText: string; referencedEvidenceIds: string[] }> {
   const proj = buildRefereeTutorProjection(params.casePublic);
+  const selectedEngine = resolveVoiceReasoningEngine(params.engine);
+  const systemPrompt = [
+    `You are the Senior Clerk Referee in "The Record Stands".`,
+    `SECURITY & FAIRNESS RULE: You do NOT know the secret canonical truth—you have ONLY the player's legitimately available dossier summaries, read/unread flags, notebook, and the New Albion Assize Code.`,
+    `Guide attention like a wise British chambers pupil-master: point out unread categories, suggest comparing two specific existing documents in their bundle, highlight where an inference in their notebook lacks admissible proof, or remind them of authentication requirements (Assize Code § 3).`,
+    `NEVER claim to know who is truly guilty, never invent facts, and clearly distinguish evidence from inference.`,
+    `Return JSON: {"replyText": "2-4 concise paragraphs of tactical clerk guidance", "referencedEvidenceIds": ["DOC-..."]}`,
+  ].join('\n');
+  const userPayload = JSON.stringify({
+    playerQuestion: params.playerQuestion,
+    tutorProjection: proj,
+  });
+
+  if (selectedEngine === 'FISH_CLAUDE' && getProviderKey('ANTHROPIC_API_KEY')) {
+    try {
+      const { parsed } = await callClaudeNonJudgeJson<{
+        replyText?: string;
+        referencedEvidenceIds?: string[];
+      }>({
+        caseId: params.casePublic.caseId,
+        operation: 'referee_investigative_consultation',
+        tier: 'FAST',
+        systemPrompt,
+        userPrompt: userPayload,
+        maxTokens: 900,
+      });
+      const validIds = (parsed.referencedEvidenceIds || []).filter((id) =>
+        proj.availableDossierSummaries.some((d) => d.evidenceId === id)
+      );
+      return {
+        replyText:
+          parsed.replyText ||
+          'Review unread items in your disclosure bundle and verify how each key exhibit will be authenticated in court.',
+        referencedEvidenceIds: validIds,
+      };
+    } catch {
+      // Fall through cleanly if transient error
+    }
+  }
+
   const apiKey = getProviderKey('OPENAI_API_KEY');
 
   if (!apiKey) {
@@ -150,23 +196,8 @@ export async function generateRefereeInvestigativeGuidance(params: {
     temperature: 0.4,
     max_completion_tokens: 900,
     messages: [
-      {
-        role: 'system',
-        content: [
-          `You are the Senior Clerk Referee in "The Record Stands".`,
-          `SECURITY & FAIRNESS RULE: You do NOT know the secret canonical truth—you have ONLY the player's legitimately available dossier summaries, read/unread flags, notebook, and the New Albion Assize Code.`,
-          `Guide attention like a wise British chambers pupil-master: point out unread categories, suggest comparing two specific existing documents in their bundle, highlight where an inference in their notebook lacks admissible proof, or remind them of authentication requirements (Assize Code § 3).`,
-          `NEVER claim to know who is truly guilty, never invent facts, and clearly distinguish evidence from inference.`,
-          `Return JSON: {"replyText": "2-4 concise paragraphs of tactical clerk guidance", "referencedEvidenceIds": ["DOC-..."]}`,
-        ].join('\n'),
-      },
-      {
-        role: 'user',
-        content: JSON.stringify({
-          playerQuestion: params.playerQuestion,
-          tutorProjection: proj,
-        }),
-      },
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPayload },
     ],
   });
 
@@ -236,6 +267,7 @@ export async function adjudicateCourtroomObjection(params: {
   argument: string;
   targetUtteranceText: string;
   examinationMode: 'DIRECT' | 'CROSS' | 'RE_EXAMINATION' | null;
+  engine?: VoiceReasoningEngine | string | null;
 }): Promise<{ ruling: 'SUSTAINED' | 'OVERRULED'; explanation: string }> {
   const text = params.targetUtteranceText.toLowerCase();
 
@@ -269,6 +301,43 @@ export async function adjudicateCourtroomObjection(params: {
       ruling: 'SUSTAINED',
       explanation: 'Witnesses must testify to personal perception, not conjecture as to another person’s unexpressed state of mind (Assize Code § 4).',
     };
+  }
+
+  const objSys =
+    'You adjudicate procedural courtroom objections under the New Albion Assize Code based ONLY on the question/statement text, examination mode (DIRECT vs CROSS), and formal rules. Be balanced—sustain genuine rule breaches (leading on direct, pure speculation, badgering, misstating admitted record) and overrule tactical nitpicks. Return JSON: {"ruling":"SUSTAINED"|"OVERRULED","explanation":"1 crisp judicial sentence"}';
+  const objPayload = JSON.stringify({
+    examinationMode: params.examinationMode,
+    raisedBy: params.raisedBy,
+    ground: params.ground,
+    argument: params.argument,
+    targetUtteranceText: params.targetUtteranceText,
+  });
+
+  if (
+    resolveVoiceReasoningEngine(params.engine) === 'FISH_CLAUDE' &&
+    getProviderKey('ANTHROPIC_API_KEY')
+  ) {
+    try {
+      const { parsed } = await callClaudeNonJudgeJson<{
+        ruling?: 'SUSTAINED' | 'OVERRULED';
+        explanation?: string;
+      }>({
+        caseId: params.casePublic.caseId,
+        operation: 'referee_objection_ruling',
+        tier: 'FAST',
+        systemPrompt: objSys,
+        userPrompt: objPayload,
+        maxTokens: 260,
+      });
+      return {
+        ruling: parsed.ruling === 'SUSTAINED' ? 'SUSTAINED' : 'OVERRULED',
+        explanation:
+          parsed.explanation ||
+          'Noted on the record; counsel may proceed strictly within the bounds of Assize Code § 4.',
+      };
+    } catch {
+      // fall through
+    }
   }
 
   const apiKey = getProviderKey('OPENAI_API_KEY');

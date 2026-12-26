@@ -14,7 +14,11 @@
  */
 
 import { LiveAvatarView } from '@talkingavatar/sdk/live';
-import { getSavedPasscode, getSavedSessionToken } from './api-client.js';
+import {
+  getSavedEngineMode,
+  getSavedPasscode,
+  getSavedSessionToken,
+} from './api-client.js';
 
 export interface AudioMixSettings {
   quietMode: boolean;
@@ -280,10 +284,12 @@ export class CourtAudioAndAvatarController {
     this.updateMix({});
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const selectedEngine = getSavedEngineMode();
     const q = new URLSearchParams({
       caseId: params.caseId,
       characterId: params.characterId,
       video: params.enableVideo ? '1' : '0',
+      engine: selectedEngine,
     });
     const tok = getSavedSessionToken();
     if (tok) q.set('session', tok);
@@ -295,7 +301,12 @@ export class CourtAudioAndAvatarController {
     this.ws = socket;
 
     socket.onopen = () => {
-      params.onStatus('CONNECTING_MODEL', 'Connecting to GPT-Live-1.1 (low eagerness)…');
+      params.onStatus(
+        'CONNECTING_MODEL',
+        selectedEngine === 'FISH_CLAUDE'
+          ? 'Connecting to Fish Live 3 + Claude (full-duplex)…'
+          : 'Connecting to OpenAI GPT-Live-1.1 (low eagerness)…'
+      );
     };
 
     socket.onmessage = (ev) => {
@@ -305,11 +316,15 @@ export class CourtAudioAndAvatarController {
 
         if (type === 'voice_ready') {
           this.attachMicStreaming(ctx, socket, params.onVoiceLevel);
+          const readyVoiceLabel =
+            typeof msg.voiceId === 'string' && msg.voiceId
+              ? ` · Voice: ${msg.voiceId}`
+              : '';
           params.onStatus(
             'LISTENING',
             this.pushToTalkMode
-              ? 'Hold "Push to Speak" when asking a question'
-              : 'Listening (Patient Guard active — pause freely to read exhibits)'
+              ? `Hold "Push to Speak" when asking a question${readyVoiceLabel}`
+              : `Listening (${msg.engine === 'FISH_CLAUDE' ? 'Fish Live 3 + Claude Full-Duplex' : 'GPT-Live-1.1 Patient Guard'}${readyVoiceLabel})`
           );
         } else if (type === 'avatar_ready') {
           const endpoint = String(msg.endpoint || '');
