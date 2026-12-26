@@ -1,0 +1,42 @@
+{
+  "name": "gemini-duvet-day-courtroom",
+  "version": "1.0.0",
+  "description": "Interactive WebRTC voice courtroom cross-examination game powered by GPT-Live-1.1",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cshatherley/GEMINIDUVETDAY.git"
+  },
+  "keywords": [],
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/cshatherley/GEMINIDUVETDAY/issues"
+  },
+  "homepage": "https://github.com/cshatherley/GEMINIDUVETDAY#readme",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "@google/genai": "^3.12.0",
+    "@talkingavatar/sdk": "^0.2.0",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
+    "fish-audio": "^0.23.1",
+    "openai": "^7.82.1",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}
