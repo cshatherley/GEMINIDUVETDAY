@@ -14,7 +14,7 @@ coverage/
 *.map
 *.d.ts
 *.tsbuildinfo
-data/
-tests/
-scripts/
-docs/
+/data/
+/tests/
+/scripts/
+/docs/
