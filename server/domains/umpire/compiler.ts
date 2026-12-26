@@ -159,7 +159,10 @@ function createOpenAiJsonCaller(): LlmJsonCaller {
         temperature: 0.85,
         max_completion_tokens: params.maxTokens || 7500,
         messages: [
-          { role: 'system', content: params.systemPrompt },
+          {
+            role: 'system',
+            content: `${params.systemPrompt}\n\nIMPORTANT: Return ONLY a valid JSON object matching the requested schema.`,
+          },
           { role: 'user', content: params.userPrompt },
         ],
       });
@@ -296,8 +299,9 @@ export function createUmpireCompilationService(options?: {
             `Construct a serious, gripping, non-graphic, adult-intelligent fictional criminal trial blueprint.`,
             `NEVER reproduce real criminal cases or real people. NEVER use gratuitous violence or graphic harm.`,
             `Crucial design mandate: Construct the OBJECTIVE HIDDEN TRUTH first, including nuanced human motives, subtle physical/digital traces, and genuine evidentiary ambiguity so reasonable arguments exist for BOTH Crown Prosecution and Defence.`,
+            `STRICT ARRAY COUNTS: "castDraft" MUST contain 6 separate objects with exact slots: "ACCUSED" (courtRole "CLIENT_ACCUSED", calledBy "DEFENCE"), "WITNESS_1" (courtRole "PROSECUTION_WITNESS", calledBy "PROSECUTION"), "WITNESS_2" (courtRole "NEUTRAL_EXPERT_OR_WITNESS", calledBy "PROSECUTION"), "WITNESS_3" (courtRole "DEFENCE_WITNESS", calledBy "DEFENCE"), "OPPOSING_KC" (courtRole "OPPOSING_COUNSEL", calledBy "NONE"), and "JUDGE" (courtRole "PRESIDING_JUDGE", calledBy "COURT"). "canonicalTimeline" MUST contain 5 to 6 events. "canonicalFacts" MUST contain 5 to 6 facts.`,
             job.isGuidedTutorial
-              ? `TUTORIAL CASE 1 CONSTRAINT: Keep the core dispute crisp and rewarding to investigate (3 vivid callable witnesses/accused, clear cross-document contradiction to uncover, accessible technical facts) while still maintaining genuine uncertainty for the blind judge.`
+              ? `TUTORIAL CASE 1 CONSTRAINT: Keep the core dispute crisp and rewarding to investigate (vivid callable witnesses/accused, clear cross-document contradiction to uncover, accessible technical facts) while still maintaining genuine uncertainty for the blind judge.`
               : `EXPERIENCED CASE CONSTRAINT: Make the underlying causality multi-layered and surprising—avoid cliché single-clue mysteries.`,
           ].join('\n'),
           userPrompt: JSON.stringify({
@@ -325,21 +329,21 @@ export function createUmpireCompilationService(options?: {
               prosecutionObjectives: ['3 concrete preparation goals for Prosecution without spoiling hidden truth'],
               castDraft: [
                 {
-                  slot: 'ACCUSED (courtRole CLIENT_ACCUSED, calledBy DEFENCE) + WITNESS_1 (PROSECUTION_WITNESS, PROSECUTION) + WITNESS_2 (PROSECUTION_WITNESS or NEUTRAL_EXPERT_OR_WITNESS, PROSECUTION) + WITNESS_3 (DEFENCE_WITNESS or NEUTRAL_EXPERT_OR_WITNESS, DEFENCE) + OPPOSING_KC (OPPOSING_COUNSEL, NONE) + JUDGE (PRESIDING_JUDGE, COURT)',
+                  slot: 'ACCUSED',
                   fullName: 'Full fictional name',
                   titleOrOccupation: 'Specific job/rank',
                   ageRange: 'e.g. 41-45',
                   presentation: 'FEMININE or MASCULINE',
                   style: 'PROFESSIONAL or CASUAL',
-                  calledBy: 'PROSECUTION | DEFENCE | COURT | NONE',
-                  courtRole: 'CLIENT_ACCUSED | PROSECUTION_WITNESS | DEFENCE_WITNESS | NEUTRAL_EXPERT_OR_WITNESS | OPPOSING_COUNSEL | PRESIDING_JUDGE',
+                  calledBy: 'DEFENCE',
+                  courtRole: 'CLIENT_ACCUSED',
                   publicBio: '2-sentence public dossier background (no spoilers)',
                   demeanorSummary: 'Observable personality traits',
                 },
               ],
               canonicalTimeline: [
                 {
-                  eventId: 'te_1..te_6',
+                  eventId: 'te_1',
                   inWorldTimestamp: 'Exact date & HH:MM',
                   location: 'Specific room/spot',
                   actorIds: ['ACCUSED', 'WITNESS_1'],
@@ -350,7 +354,7 @@ export function createUmpireCompilationService(options?: {
               ],
               canonicalFacts: [
                 {
-                  factId: 'f_1..f_6',
+                  factId: 'f_1',
                   statement: 'Specific objective fact',
                   certaintyInWorld: 'ESTABLISHED_TRUE',
                   misleadingApparentInference: 'Optional surface misreading',
@@ -395,9 +399,9 @@ export function createUmpireCompilationService(options?: {
             `You are The Umpire compiling the 9-item Evidentiary Dossier for "${job.blueprintDraft!.caseTitle}".`,
             `Write authentic, realistic, full-length in-world documents (each 120–260 words with concrete timestamps, serial numbers, headings, and realistic British institutional tone; multi-page where appropriate).`,
             `CRITICAL RULES:`,
-            `1. Assign IDs sequentially DOC-101 through DOC-109.`,
+            `1. Assign IDs sequentially DOC-101 through DOC-109 (exactly 9 items).`,
             `2. Include: (a) Investigator Incident Summary, (b) 2 Witness Statements on different dates with a subtle, logical discrepancy or omission, (c) 1 Forensic/Technical Report that states both its finding AND its methodological limit, (d) 2 Logs/Correspondence/Financial records (timestamps, badge/comms/receipts), (e) 2 VISUAL_EXHIBITS items (each with "visualPromptIfPhoto" describing ONLY objective camera-visible scene/object facts—no spoiler labels, no people's secret guilt!), and (f) 1 AUDIO_EXHIBITS item (e.g. short 20-second voicemail, intercom, or harbour/desk recording with verbatim transcript in pages AND "spokenScriptIfAudio").`,
-            `3. At least 1 item must be a PLAUSIBLE_RED_HERRING (logically tied to the case, looks suspicious at first glance, but has an innocent or collateral explanation discoverable elsewhere).`,
+            `3. REQUIRED TRUE-ROLE DISTRIBUTION across the 9 items: include at least 2 KEY_INCULPATORY_PROOF items, at least 2 KEY_EXCULPATORY_ANCHOR (or AMBIGUOUS_DUAL_USE) items, and at least 1 PLAUSIBLE_RED_HERRING item!`,
             `4. Set authenticityRequirement to "AGREED_DISCLOSURE" for ~6 official items, and "REQUIRES_WITNESS_AUTH" (with authenticatingSlots from ["ACCUSED","WITNESS_1","WITNESS_2","WITNESS_3"]) for ~3 contested/private items so courtroom foundation mechanics matter!`,
             `5. NEVER put secret truth labels, words like "red herring", or hidden answers inside public titles, summaries, provenanceSummary, or pages!`,
           ].join('\n'),
@@ -431,6 +435,23 @@ export function createUmpireCompilationService(options?: {
         });
 
         if ((await jobsRepo.get(jobId))?.stage === 'CANCELLED') return;
+        const itemsList = dossierDraft.items || [];
+        if (
+          itemsList.length >= 6 &&
+          !itemsList.some((i) => i.trueRole === 'PLAUSIBLE_RED_HERRING')
+        ) {
+          const candidate =
+            [...itemsList]
+              .reverse()
+              .find(
+                (i) =>
+                  i.trueRole !== 'KEY_INCULPATORY_PROOF' &&
+                  i.trueRole !== 'KEY_EXCULPATORY_ANCHOR'
+              ) || itemsList[itemsList.length - 1];
+          if (candidate) {
+            candidate.trueRole = 'PLAUSIBLE_RED_HERRING';
+          }
+        }
         job = await updateJobStage(jobId, {
           dossierDraft,
           checkpointsCompleted: [...job.checkpointsCompleted, 'COMPILING_EVIDENCE'],
@@ -758,13 +779,13 @@ export function createUmpireCompilationService(options?: {
           statusHeadline: 'Briefing independent opposing counsel & courtroom rules boundaries…',
         });
 
-        const publicDisclosedOnly = job.dossierDraft!.items.map((item) => ({
+        const publicDisclosedOnly = (job.dossierDraft!.items || []).map((item) => ({
           evidenceId: item.evidenceId,
           title: item.title,
           category: item.category,
           authenticityRequirement: item.authenticityRequirement,
           summary: item.summary,
-          excerpt: item.pages.map((p) => p.body).join(' ').slice(0, 650),
+          excerpt: (item.pages || []).map((p) => p.body).join(' ').slice(0, 650),
         }));
 
         const { parsed: oppRaw, costUsd } = await llm.callJson<{
@@ -828,7 +849,7 @@ export function createUmpireCompilationService(options?: {
           advocacyStyle: oppRaw.advocacyStyle || opponentProfile.demeanorSummary,
           caseTheoryFromDisclosedFile: oppRaw.caseTheoryFromDisclosedFile,
           priorityExhibitsToTender: (oppRaw.priorityExhibitsToTender || []).filter((eid) =>
-            job!.dossierDraft!.items.some((d) => d.evidenceId === eid)
+            (job!.dossierDraft!.items || []).some((d) => d.evidenceId === eid)
           ),
           plannedCrossExaminationAngles: oppRaw.plannedCrossExaminationAngles || [],
           exhibitsToChallengeIfOpponentTenders: oppRaw.exhibitsToChallengeIfOpponentTenders || [],
@@ -856,11 +877,15 @@ export function createUmpireCompilationService(options?: {
       const dd = job.dossierDraft!;
 
       // Assemble public dossier items (stripping trueRole, linkedFactIds, hiddenExplanation!)
-      const publicDossier: EvidenceItemPublic[] = dd.items.map((item) => {
+      const publicDossier: EvidenceItemPublic[] = (dd.items || []).map((item) => {
         const media = job!.generatedMediaMap[item.evidenceId] || {};
         const authCharIds = (item.authenticatingSlots || [])
           .map((s) => slotToCharId[s] || s)
           .filter((cid) => castProfiles.some((c) => c.characterId === cid));
+        const rawPages =
+          Array.isArray(item.pages) && item.pages.length > 0
+            ? item.pages
+            : [{ pageNumber: 1, heading: item.title, body: item.summary || 'Official record extract.' }];
 
         return {
           evidenceId: item.evidenceId,
@@ -876,10 +901,10 @@ export function createUmpireCompilationService(options?: {
               : 'AGREED_DISCLOSURE',
           authenticatingCharacterIds: authCharIds,
           summary: item.summary,
-          pages: item.pages.map((p, idx) => ({
+          pages: rawPages.map((p, idx) => ({
             pageNumber: p.pageNumber || idx + 1,
             heading: p.heading,
-            body: p.body,
+            body: p.body || item.summary || 'Record extract.',
           })),
           ...(media.imageUrl
             ? {
@@ -898,7 +923,7 @@ export function createUmpireCompilationService(options?: {
           ? 'NO_CRIME_ACCIDENT'
           : slotToCharId[bp.actualCulpritRoleSlot] || 'char_accused';
 
-      const factIdsSet = new Set(bp.canonicalFacts.map((f) => f.factId));
+      const factIdsSet = new Set((bp.canonicalFacts || []).map((f) => f.factId));
       const truthWithoutHash: Omit<CanonicalTruthPrivate, 'truthHash' | 'sealedAt'> = {
         caseId,
         schemaVersion: 1,
@@ -907,7 +932,7 @@ export function createUmpireCompilationService(options?: {
         actualCulpritCharacterId: culpritCharId,
         objectiveSummaryOfWhatReallyHappened: bp.objectiveSummaryOfWhatReallyHappened,
         hiddenMotiveExplanation: bp.hiddenMotiveExplanation,
-        canonicalTimeline: bp.canonicalTimeline.map((te, idx) => ({
+        canonicalTimeline: (bp.canonicalTimeline || []).map((te, idx) => ({
           eventId: te.eventId || `te_${idx + 1}`,
           inWorldTimestamp: te.inWorldTimestamp,
           location: te.location,
@@ -916,9 +941,9 @@ export function createUmpireCompilationService(options?: {
           observableTracesLeft: te.observableTracesLeft || [],
           isDisputedAtTrial: Boolean(te.isDisputedAtTrial),
         })),
-        canonicalFacts: bp.canonicalFacts.map((cf, idx) => {
+        canonicalFacts: (bp.canonicalFacts || []).map((cf, idx) => {
           const fid = cf.factId || `f_${idx + 1}`;
-          const supporting = dd.items
+          const supporting = (dd.items || [])
             .filter((it) => (it.linkedFactIds || []).includes(fid))
             .map((it) => it.evidenceId);
           return {
@@ -932,7 +957,7 @@ export function createUmpireCompilationService(options?: {
               : {}),
           };
         }),
-        evidenceTruthLinks: dd.items.map((it) => ({
+        evidenceTruthLinks: (dd.items || []).map((it) => ({
           evidenceId: it.evidenceId,
           trueRole: it.trueRole || 'CORROBORATING_CONTEXT',
           linkedFactIds: (it.linkedFactIds || []).filter((fid) => factIdsSet.has(fid)),

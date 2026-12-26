@@ -444,17 +444,28 @@ export function createDiversityManager(baseDir?: string) {
       } else if (params.isGuidedTutorial) {
         // Defence in Case 1 unlocks Client Privilege Interview + Witness Cross-Examination!
         playerRole = 'DEFENCE';
-      } else {
+      } else if (playerHistory.length > 0) {
         const lastRole = playerHistory[playerHistory.length - 1]?.playerRole;
         playerRole = lastRole === 'DEFENCE' ? 'PROSECUTION' : 'DEFENCE';
+      } else {
+        const defenceGlobal = all.filter((f) => f.playerRole === 'DEFENCE').length;
+        const prosGlobal = all.filter((f) => f.playerRole === 'PROSECUTION').length;
+        playerRole = defenceGlobal > prosGlobal ? 'PROSECUTION' : 'DEFENCE';
       }
 
       return {
         domain,
         topology,
         playerRole,
-        priorTitlesToAvoid: recentGlobal.map((f) => f.caseTitle).slice(-20),
-        priorNamesToAvoid: recentGlobal.map((f) => f.accusedName).slice(-20),
+        priorTitlesToAvoid: recentGlobal.map((f) => f.caseTitle).slice(-24),
+        priorNamesToAvoid: [
+          ...recentGlobal.map((f) => f.accusedName).slice(-24),
+          'Vane',
+          'Voss',
+          'Verran',
+          'Vann',
+          'Thorne',
+        ],
       };
     },
 

@@ -4,7 +4,17 @@
   "description": "Interactive WebRTC voice courtroom cross-examination game powered by GPT-Live-1.1",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:m1": "node --import tsx --test tests/m1-security-and-engine.test.ts",
+    "test:m6": "node --import tsx --test tests/m6-compilation-and-batch.test.ts",
+    "test:m7": "node --import tsx --test tests/m7-live-providers-and-e2e.test.ts",
+    "audit:20": "tsx scripts/run-20-case-diversity-batch.ts",
+    "dev": "tsx server/index.ts",
+    "build:client": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build": "npm run build:client && npm run build:server",
+    "start": "node dist/server/server/index.js",
+    "typecheck": "tsc --noEmit"
   },
   "repository": {
     "type": "git",

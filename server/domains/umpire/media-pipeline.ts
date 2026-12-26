@@ -90,7 +90,8 @@ export async function generateScopedVisualAsset(params: {
       const safePrompt = [
         `Serious cinematic British courtroom drama archival evidence photograph / editorial plate.`,
         `Fictional setting: New Albion, contemporary heritage aesthetic, natural overcast / tungsten lighting, realistic documentary texture, no text watermarks, no cartoon elements.`,
-        `Depict ONLY these strictly verified visual facts without adding unmentioned people or text:`,
+        `CRITICAL CONTINUITY GUARD: Do NOT invent or render arbitrary calendar dates, years, clock digits, or printed receipt numbers unless those exact digits are stated below; keep small paper print slightly out-of-focus archival ink so no contradictory date is introduced.`,
+        `Depict ONLY these strictly verified visual facts without adding unmentioned people:`,
         params.scopedFactualVisualPrompt,
       ].join(' ');
 

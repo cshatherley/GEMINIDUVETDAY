@@ -1,0 +1,360 @@
+/**
+ * THE RECORD STANDS — Typed Same-Origin REST Client
+ *
+ * Persists issued X-Court-Session token for mobile tab recovery and forwards
+ * optional Chambers Passcode without ever storing case secrets in localStorage.
+ */
+
+import type {
+  AdvocateRole,
+  LegalRuleSummary,
+  ObjectionGround,
+  ProceduralStage,
+} from '../src/shared/rules.js';
+import type {
+  CaseHistoryEntryPublic,
+  CasePublic,
+  PostVerdictRevealPublic,
+  UmpireJobStatusPublic,
+  VerdictLockedPublic,
+} from '../src/shared/types.js';
+
+const SESSION_TOKEN_KEY = 'trs_session_token_v1';
+const PASSCODE_SESSION_KEY = 'trs_passcode_v1';
+
+export function getSavedSessionToken(): string {
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_KEY) || localStorage.getItem(SESSION_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setSavedSessionToken(token: string): void {
+  try {
+    sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    localStorage.setItem(SESSION_TOKEN_KEY, token);
+  } catch {
+    // ignore private browsing quota errors
+  }
+}
+
+export function getSavedPasscode(): string {
+  try {
+    return sessionStorage.getItem(PASSCODE_SESSION_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setSavedPasscode(code: string): void {
+  try {
+    sessionStorage.setItem(PASSCODE_SESSION_KEY, code);
+  } catch {
+    // ignore
+  }
+}
+
+export class ApiHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string
+  ) {
+    super(message);
+    this.name = 'ApiHttpError';
+  }
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers || {});
+  if (!headers.has('Content-Type') && init.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const tok = getSavedSessionToken();
+  if (tok) headers.set('X-Court-Session', tok);
+  const pc = getSavedPasscode();
+  if (pc) headers.set('X-Court-Passcode', pc);
+
+  const res = await fetch(path, {
+    ...init,
+    headers,
+    credentials: 'same-origin',
+  });
+
+  const issued = res.headers.get('X-Court-Session-Issued');
+  if (issued) {
+    setSavedSessionToken(issued);
+  }
+
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new ApiHttpError(
+      res.status,
+      String(data.error || 'HTTP_ERROR'),
+      String(data.message || `Request failed (${res.status})`)
+    );
+  }
+  return data as T;
+}
+
+export interface GuidedPromptInfo {
+  stepTitle: string;
+  guidanceText: string;
+  suggestedNextAction: string;
+}
+
+export const apiClient = {
+  getHealth() {
+    return requestJson<{
+      ok: boolean;
+      title: string;
+      jurisdiction: string;
+      passcodeRequired: boolean;
+      providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
+    }>('/api/health');
+  },
+
+  getSession() {
+    return requestJson<{
+      playerId: string;
+      authMode: string;
+      providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
+      rules: LegalRuleSummary[];
+      activeJob: UmpireJobStatusPublic | null;
+      history: CaseHistoryEntryPublic[];
+      usage: {
+        totalEstimatedCostUsd: number;
+        callCount: number;
+        byProvider: Record<string, { calls: number; costUsd: number }>;
+      };
+    }>('/api/session');
+  },
+
+  configureVault(envText: string) {
+    return requestJson<{
+      ok: boolean;
+      providers: Record<string, { configured: boolean; pinnedModel?: string }>;
+    }>('/api/vault/configure', {
+      method: 'POST',
+      body: JSON.stringify({ envText }),
+    });
+  },
+
+  startNewGame(params?: { requestedRole?: AdvocateRole; forceGuidedTutorial?: boolean }) {
+    return requestJson<UmpireJobStatusPublic>('/api/umpire/new-game', {
+      method: 'POST',
+      body: JSON.stringify(params || {}),
+    });
+  },
+
+  getJobStatus(jobId: string) {
+    return requestJson<UmpireJobStatusPublic>(`/api/umpire/jobs/${encodeURIComponent(jobId)}`);
+  },
+
+  cancelJob(jobId: string) {
+    return requestJson<UmpireJobStatusPublic>(
+      `/api/umpire/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST' }
+    );
+  },
+
+  retryJob(jobId: string) {
+    return requestJson<UmpireJobStatusPublic>(
+      `/api/umpire/jobs/${encodeURIComponent(jobId)}/retry`,
+      { method: 'POST' }
+    );
+  },
+
+  createReplay(caseId: string, switchRoleTo?: AdvocateRole) {
+    return requestJson<CasePublic>(`/api/cases/${encodeURIComponent(caseId)}/replay`, {
+      method: 'POST',
+      body: JSON.stringify({ switchRoleTo }),
+    });
+  },
+
+  getCase(caseId: string) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}`
+    );
+  },
+
+  markRead(caseId: string, evidenceId: string) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}/dossier/${encodeURIComponent(evidenceId)}/read`,
+      { method: 'POST' }
+    );
+  },
+
+  toggleBookmark(caseId: string, evidenceId: string) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}/dossier/${encodeURIComponent(evidenceId)}/bookmark`,
+      { method: 'POST' }
+    );
+  },
+
+  saveNotebook(caseId: string, patch: Partial<CasePublic['notebook']>) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}/notebook`,
+      { method: 'PUT', body: JSON.stringify(patch) }
+    );
+  },
+
+  setTutorialOptOut(caseId: string, optOut: boolean) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}/tutorial-preference`,
+      { method: 'POST', body: JSON.stringify({ optOut }) }
+    );
+  },
+
+  consultReferee(
+    caseId: string,
+    params: {
+      mode: 'START_NEW_TOPIC' | 'CLARIFY_ACTIVE_TOPIC' | 'GUIDED_TUTORIAL';
+      confirmedSpend: boolean;
+      question: string;
+    }
+  ) {
+    return requestJson<{
+      replyText: string;
+      remainingConsultations: number;
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/consult`, {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  askProceduralHelp(caseId: string, question: string) {
+    return requestJson<{ replyText: string }>(
+      `/api/cases/${encodeURIComponent(caseId)}/procedural-help`,
+      { method: 'POST', body: JSON.stringify({ question }) }
+    );
+  },
+
+  advanceStage(caseId: string, targetStage: ProceduralStage) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}/stage`,
+      { method: 'POST', body: JSON.stringify({ targetStage }) }
+    );
+  },
+
+  submitOpening(caseId: string, transcript: string) {
+    return requestJson<{
+      caseData: CasePublic;
+      playerUtteranceId: string;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/opening`, {
+      method: 'POST',
+      body: JSON.stringify({ transcript }),
+    });
+  },
+
+  callWitness(caseId: string, characterId: string) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}/call-witness`,
+      { method: 'POST', body: JSON.stringify({ characterId }) }
+    );
+  },
+
+  triggerOpponentCross(caseId: string) {
+    return requestJson<{
+      caseData: CasePublic;
+      opponentQuestionUtteranceId: string;
+      witnessAnswerUtteranceId: string;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/opponent-cross`, {
+      method: 'POST',
+    });
+  },
+
+  raiseObjection(
+    caseId: string,
+    params: { ground: ObjectionGround; argument: string; targetUtteranceId?: string }
+  ) {
+    return requestJson<{
+      ruling: { ruling: 'SUSTAINED' | 'OVERRULED'; explanation: string };
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/object`, {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  tenderExhibit(caseId: string, evidenceId: string, foundationArgument: string) {
+    return requestJson<{
+      exhibit: CasePublic['dossier'][number];
+      challengedByOpponent: { ground: string; argument: string } | null;
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/tender-exhibit`, {
+      method: 'POST',
+      body: JSON.stringify({ evidenceId, foundationArgument }),
+    });
+  },
+
+  askTextFallback(
+    caseId: string,
+    params: { characterId: string; questionText: string; shownEvidenceId?: string }
+  ) {
+    return requestJson<{
+      replyText: string;
+      objectionRuling?: {
+        raisedBy: string;
+        ground: string;
+        argument: string;
+        ruling: 'SUSTAINED' | 'OVERRULED';
+        explanation: string;
+      };
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/ask-text`, {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  transcribeAudio(audioBase64: string, mimeType: string, caseId?: string) {
+    return requestJson<{ text: string }>('/api/transcribe', {
+      method: 'POST',
+      body: JSON.stringify({ audioBase64, mimeType, caseId }),
+    });
+  },
+
+  submitClosing(caseId: string, transcript: string) {
+    return requestJson<{
+      playerClosingUtteranceId: string;
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/closing`, {
+      method: 'POST',
+      body: JSON.stringify({ transcript }),
+    });
+  },
+
+  correctTranscriptTypo(caseId: string, utteranceId: string, correctedText: string) {
+    return requestJson<{ caseData: CasePublic }>(
+      `/api/cases/${encodeURIComponent(caseId)}/transcript/${encodeURIComponent(utteranceId)}`,
+      { method: 'PATCH', body: JSON.stringify({ correctedText }) }
+    );
+  },
+
+  requestVerdict(caseId: string) {
+    return requestJson<{
+      verdict: VerdictLockedPublic;
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/verdict`, {
+      method: 'POST',
+    });
+  },
+
+  unsealTruthReveal(caseId: string) {
+    return requestJson<{
+      reveal: PostVerdictRevealPublic;
+      caseData: CasePublic;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/reveal`);
+  },
+};

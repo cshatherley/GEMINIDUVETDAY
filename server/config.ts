@@ -51,7 +51,7 @@ export function getProviderKey(
 
 export const SERVER_CONFIG = {
   port: Number(process.env.PORT || 8080),
-  host: process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1',
+  host: process.env.HOST || '0.0.0.0',
   isCloudRun: Boolean(process.env.K_SERVICE),
   dataDir: process.env.DATA_DIR || './data',
   generatedAssetsDir: process.env.GENERATED_ASSETS_DIR || './data/generated-assets',

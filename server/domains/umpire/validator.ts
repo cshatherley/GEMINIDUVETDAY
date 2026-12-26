@@ -131,7 +131,9 @@ export function validateCompiledCasePackage(params: {
     if (!evidenceIds.has(link.evidenceId)) {
       errors.push(`Truth link references non-existent dossier evidenceId "${link.evidenceId}".`);
     }
-    if (link.trueRole === 'PLAUSIBLE_RED_HERRING') redHerringCount += 1;
+    if (link.trueRole === 'PLAUSIBLE_RED_HERRING') {
+      redHerringCount += 1;
+    }
     if (link.trueRole === 'KEY_INCULPATORY_PROOF') inculpatoryCount += 1;
     if (link.trueRole === 'KEY_EXCULPATORY_ANCHOR' || link.trueRole === 'AMBIGUOUS_DUAL_USE') {
       exculpatoryOrDualCount += 1;

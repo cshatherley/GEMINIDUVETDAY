@@ -198,16 +198,58 @@ export function createPostVerdictRevealService(
             } of ${casePublic.hints.maxConsultations}.`,
       ];
 
+      const slotReplacements: Array<[RegExp, string]> = [];
+      const slotMap: Array<{ token: string; role?: CasePublic['cast'][number]['courtRole']; idx?: number }> = [
+        { token: 'ACCUSED', role: 'CLIENT_ACCUSED' },
+        { token: 'OPPOSING_KC', role: 'OPPOSING_COUNSEL' },
+        { token: 'JUDGE', role: 'PRESIDING_JUDGE' },
+      ];
+      const nonAccusedWitnesses = casePublic.cast.filter(
+        (m) =>
+          m.courtRole === 'PROSECUTION_WITNESS' ||
+          m.courtRole === 'NEUTRAL_EXPERT_OR_WITNESS' ||
+          m.courtRole === 'DEFENCE_WITNESS'
+      );
+      nonAccusedWitnesses.forEach((w, i) => {
+        const tok = `WITNESS_${i + 1}`;
+        // If text says "WITNESS_1, night foreman Colin Mercer," drop redundant "WITNESS_1, "
+        slotReplacements.push([new RegExp(`\\b${tok},\\s+`, 'g'), '']);
+        slotReplacements.push([new RegExp(`\\(${tok}\\)`, 'g'), '']);
+        slotReplacements.push([new RegExp(`\\b${tok}\\b`, 'g'), w.fullName]);
+      });
+      for (const s of slotMap) {
+        const found = casePublic.cast.find((m) => m.courtRole === s.role);
+        if (found) {
+          slotReplacements.push([new RegExp(`\\b${s.token},\\s+`, 'g'), '']);
+          slotReplacements.push([new RegExp(`\\(${s.token}\\)`, 'g'), '']);
+          slotReplacements.push([new RegExp(`\\b${s.token}\\b`, 'g'), found.fullName]);
+        }
+      }
+      const cleanProse = (txt: string): string => {
+        let out = txt;
+        for (const [rx, rep] of slotReplacements) out = out.replace(rx, rep);
+        return out;
+      };
+
       const reveal: PostVerdictRevealPublic = {
         caseId: casePublic.caseId,
         verdictId: lockedVerdict.verdictId,
         truthHash: truth.truthHash,
         verdictVsTruthOutcome,
-        objectiveNarrativeSummary: `${truth.objectiveSummaryOfWhatReallyHappened}\n\nHidden Motive & Dynamics: ${truth.hiddenMotiveExplanation}`,
+        objectiveNarrativeSummary: `${cleanProse(truth.objectiveSummaryOfWhatReallyHappened)}\n\nHidden Motive & Dynamics: ${cleanProse(truth.hiddenMotiveExplanation)}`,
         actualAccusedGuilt,
-        canonicalTimeline,
-        witnessTruthBreakdown,
-        crucialEvidenceAudit,
+        canonicalTimeline: canonicalTimeline.map((ct) => ({
+          ...ct,
+          whatActuallyHappened: cleanProse(ct.whatActuallyHappened),
+        })),
+        witnessTruthBreakdown: witnessTruthBreakdown.map((wb) => ({
+          ...wb,
+          whatTheyHidOrMistook: cleanProse(wb.whatTheyHidOrMistook),
+        })),
+        crucialEvidenceAudit: crucialEvidenceAudit.map((ea) => ({
+          ...ea,
+          impactNote: cleanProse(ea.impactNote),
+        })),
         whereCourtDifferedFromTruth,
         advocacyReviewNotes,
       };

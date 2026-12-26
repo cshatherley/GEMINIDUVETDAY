@@ -149,7 +149,6 @@ export interface AnthropicClientLike {
     create(params: {
       model: string;
       max_tokens: number;
-      temperature: number;
       system: string;
       messages: Array<{ role: 'user' | 'assistant'; content: string }>;
     }): Promise<{
@@ -222,8 +221,7 @@ export async function renderBlindJudicialVerdict(params: {
     try {
       resp = await client.messages.create({
         model,
-        max_tokens: 3200,
-        temperature: 0.2,
+        max_tokens: 16000,
         system: systemPrompt,
         messages,
       });
@@ -261,7 +259,15 @@ export async function renderBlindJudicialVerdict(params: {
     return JudgeRawDecisionSchema.parse(parsedJson);
   };
 
-  let rawDecision = await callAnthropic();
+  let rawDecision: JudgeRawDecision;
+  try {
+    rawDecision = await callAnthropic();
+  } catch (err) {
+    if (err instanceof JudgeServiceUnavailableError) throw err;
+    rawDecision = await callAnthropic(
+      'Ensure your response is strictly a single raw RFC-8259 JSON object with properly escaped double quotes inside string fields and verdict strictly "GUILTY" or "NOT_GUILTY".'
+    );
+  }
   let citationCheck = validateJudgeCitations(rawDecision, judgeInput);
 
   if (!citationCheck.valid) {

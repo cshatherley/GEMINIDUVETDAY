@@ -1,0 +1,623 @@
+/**
+ * THE RECORD STANDS — Mobile-First Audio, Live Voice, TalkingAvatar & Ambience Engine
+ *
+ * - Captures Android/Desktop microphone with echoCancellation + noiseSuppression
+ *   and converts cleanly to 24 kHz 16-bit mono PCM chunks for `gpt-live-1.1`.
+ * - Plays 24 kHz PCM16 voice chunks gaplessly when in Audio-Only / Portrait Fallback mode,
+ *   with instant buffer flush on barge-in interruption.
+ * - Integrates `@talkingavatar/sdk/live` (`LiveAvatarView`) inline `832x468` WebRTC video
+ *   without forcing fullscreen or blocking the evidence drawer.
+ * - Provides `MediaRecorder` + browser SpeechRecognition preview for spoken Opening/Closing
+ *   monologues transcribed verbatim via `/api/transcribe` (`gpt-4o-transcribe`).
+ * - Synthesizes subtle procedural Chambers/Courtroom room tone that auto-ducks during speech
+ *   and obeys individual Voice, Ambience, and Quiet Mode controls.
+ */
+
+import { LiveAvatarView } from '@talkingavatar/sdk/live';
+import { getSavedPasscode, getSavedSessionToken } from './api-client.js';
+
+export interface AudioMixSettings {
+  quietMode: boolean;
+  voiceVolume: number; // 0..1
+  ambienceVolume: number; // 0..1
+  uiCuesEnabled: boolean;
+}
+
+function floatTo24kPcm16Base64(input: Float32Array, inputSampleRate: number): string {
+  const targetRate = 24000;
+  let samples: Float32Array;
+  if (inputSampleRate === targetRate) {
+    samples = input;
+  } else {
+    const ratio = inputSampleRate / targetRate;
+    const outLength = Math.max(1, Math.floor(input.length / ratio));
+    samples = new Float32Array(outLength);
+    for (let i = 0; i < outLength; i++) {
+      const srcIdx = i * ratio;
+      const i0 = Math.floor(srcIdx);
+      const i1 = Math.min(input.length - 1, i0 + 1);
+      const frac = srcIdx - i0;
+      samples[i] = input[i0]! * (1 - frac) + input[i1]! * frac;
+    }
+  }
+
+  const pcm16 = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]!));
+    pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+
+  const bytes = new Uint8Array(pcm16.buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64Pcm16ToFloat32(b64: string): Float32Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  const int16 = new Int16Array(bytes.buffer, 0, Math.floor(bytes.byteLength / 2));
+  const out = new Float32Array(new ArrayBuffer(int16.length * 4));
+  for (let i = 0; i < int16.length; i++) {
+    out[i] = int16[i]! / 32768;
+  }
+  return out;
+}
+
+export class CourtAudioAndAvatarController {
+  private audioCtx: AudioContext | null = null;
+  private voiceGain: GainNode | null = null;
+  private ambienceGain: GainNode | null = null;
+  private ambienceSource: AudioBufferSourceNode | null = null;
+
+  private ws: WebSocket | null = null;
+  private micStream: MediaStream | null = null;
+  private micSource: MediaStreamAudioSourceNode | null = null;
+  private micProcessor: ScriptProcessorNode | null = null;
+  private avatarView: LiveAvatarView | null = null;
+
+  private scheduledPlayTime = 0;
+  private activePlaybackNodes: AudioBufferSourceNode[] = [];
+
+  public mix: AudioMixSettings = {
+    quietMode: false,
+    voiceVolume: 0.95,
+    ambienceVolume: 0.16,
+    uiCuesEnabled: true,
+  };
+
+  public micMuted = false;
+  public pushToTalkMode = false;
+  public pushToTalkHeld = false;
+  public liveCallOpen = false;
+  public avatarVideoEnabled = true;
+
+  public ensureAudioUnlocked(): AudioContext {
+    if (!this.audioCtx) {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.audioCtx = new Ctx();
+      this.voiceGain = this.audioCtx.createGain();
+      this.voiceGain.gain.value = this.mix.quietMode ? 0 : this.mix.voiceVolume;
+      this.voiceGain.connect(this.audioCtx.destination);
+
+      this.ambienceGain = this.audioCtx.createGain();
+      this.ambienceGain.gain.value = 0;
+      this.ambienceGain.connect(this.audioCtx.destination);
+    }
+    if (this.audioCtx.state === 'suspended') {
+      void this.audioCtx.resume();
+    }
+    return this.audioCtx;
+  }
+
+  public updateMix(patch: Partial<AudioMixSettings>): void {
+    this.mix = { ...this.mix, ...patch };
+    if (this.voiceGain && this.audioCtx) {
+      this.voiceGain.gain.setTargetAtTime(
+        this.mix.quietMode ? 0 : this.mix.voiceVolume,
+        this.audioCtx.currentTime,
+        0.05
+      );
+    }
+    if (this.ambienceGain && this.audioCtx) {
+      const target =
+        this.mix.quietMode || this.liveCallOpen ? 0.015 : this.mix.ambienceVolume;
+      this.ambienceGain.gain.setTargetAtTime(
+        this.mix.quietMode ? 0 : target,
+        this.audioCtx.currentTime,
+        0.2
+      );
+    }
+  }
+
+  /**
+   * Subtle procedural Chambers rain & oak-hall room tone (zero external media files).
+   */
+  public startSubtleAmbience(): void {
+    if (this.ambienceSource || this.mix.quietMode) return;
+    const ctx = this.ensureAudioUnlocked();
+    const durationSec = 4;
+    const buf = ctx.createBuffer(1, ctx.sampleRate * durationSec, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    let lastOut = 0;
+    for (let i = 0; i < data.length; i++) {
+      const white = Math.random() * 2 - 1;
+      // Warm Brownian-filtered room tone
+      lastOut = (lastOut + 0.018 * white) / 1.018;
+      data[i] = lastOut * 0.25;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 340;
+
+    src.connect(filter);
+    filter.connect(this.ambienceGain!);
+    src.start();
+    this.ambienceSource = src;
+    this.updateMix({});
+  }
+
+  public playUiChime(kind: 'SEAL' | 'RULING' | 'READY'): void {
+    if (this.mix.quietMode || !this.mix.uiCuesEnabled) return;
+    try {
+      const ctx = this.ensureAudioUnlocked();
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = kind === 'READY' ? 528 : kind === 'RULING' ? 392 : 440;
+      g.gain.setValueAtTime(0.06, ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.35);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.36);
+    } catch {
+      // ignore if audio locked
+    }
+  }
+
+  public flushPlaybackQueue(): void {
+    for (const node of this.activePlaybackNodes) {
+      try {
+        node.stop();
+      } catch {
+        // ignore
+      }
+    }
+    this.activePlaybackNodes = [];
+    if (this.audioCtx) {
+      this.scheduledPlayTime = this.audioCtx.currentTime;
+    }
+  }
+
+  private playPcm24kChunk(b64: string, onLevel?: (rms: number) => void): void {
+    if (this.mix.quietMode) return;
+    const ctx = this.ensureAudioUnlocked();
+    const samples = base64Pcm16ToFloat32(b64);
+    if (samples.length === 0) return;
+
+    if (onLevel) {
+      let sum = 0;
+      for (let i = 0; i < samples.length; i += 8) sum += samples[i]! * samples[i]!;
+      onLevel(Math.min(1, Math.sqrt(sum / Math.max(1, samples.length / 8)) * 4));
+    }
+
+    const audioBuf = ctx.createBuffer(1, samples.length, 24000);
+    audioBuf.copyToChannel(samples, 0);
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(this.voiceGain!);
+
+    const now = ctx.currentTime;
+    if (this.scheduledPlayTime < now + 0.02) {
+      this.scheduledPlayTime = now + 0.04;
+    }
+    src.start(this.scheduledPlayTime);
+    this.scheduledPlayTime += audioBuf.duration;
+
+    this.activePlaybackNodes.push(src);
+    src.onended = () => {
+      const idx = this.activePlaybackNodes.indexOf(src);
+      if (idx >= 0) this.activePlaybackNodes.splice(idx, 1);
+      if (this.activePlaybackNodes.length === 0 && onLevel) onLevel(0);
+    };
+  }
+
+  /**
+   * Starts a live two-way `gpt-live-1.1` + `TalkingAvatar` call with a specific character.
+   */
+  public async startLiveCharacterCall(params: {
+    caseId: string;
+    characterId: string;
+    enableVideo: boolean;
+    avatarContainerEl: HTMLElement | null;
+    onStatus: (state: string, detail?: string) => void;
+    onTranscriptDelta: (ev: {
+      speaker: 'PLAYER' | 'CHARACTER';
+      speakerName?: string;
+      cumulative: string;
+    }) => void;
+    onAvatarVideoState: (state: 'CONNECTING' | 'LIVE' | 'MUTED' | 'FALLBACK', reason?: string) => void;
+    onObjectionRuled: (info: {
+      raisedBy: string;
+      ground: string;
+      argument: string;
+      ruling: 'SUSTAINED' | 'OVERRULED';
+      explanation: string;
+    }) => void;
+    onCaseSynced: () => void;
+    onVoiceLevel: (level: number) => void;
+    onLatencyMeasured: (kind: 'AUDIO' | 'AVATAR', ms: number) => void;
+  }): Promise<void> {
+    await this.stopLiveCharacterCall();
+    const ctx = this.ensureAudioUnlocked();
+
+    params.onStatus('REQUESTING_MIC', 'Requesting microphone permission…');
+    this.micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+      video: false,
+    });
+
+    this.avatarVideoEnabled = params.enableVideo;
+    this.liveCallOpen = true;
+    this.updateMix({});
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const q = new URLSearchParams({
+      caseId: params.caseId,
+      characterId: params.characterId,
+      video: params.enableVideo ? '1' : '0',
+    });
+    const tok = getSavedSessionToken();
+    if (tok) q.set('session', tok);
+    const pc = getSavedPasscode();
+    if (pc) q.set('passcode', pc);
+
+    const wsUrl = `${proto}//${window.location.host}/ws/voice?${q.toString()}`;
+    const socket = new WebSocket(wsUrl);
+    this.ws = socket;
+
+    socket.onopen = () => {
+      params.onStatus('CONNECTING_MODEL', 'Connecting to GPT-Live-1.1 (low eagerness)…');
+    };
+
+    socket.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        const type = String(msg.type || '');
+
+        if (type === 'voice_ready') {
+          this.attachMicStreaming(ctx, socket, params.onVoiceLevel);
+          params.onStatus(
+            'LISTENING',
+            this.pushToTalkMode
+              ? 'Hold "Push to Speak" when asking a question'
+              : 'Listening (Patient Guard active — pause freely to read exhibits)'
+          );
+        } else if (type === 'avatar_ready') {
+          const endpoint = String(msg.endpoint || '');
+          if (params.avatarContainerEl && endpoint && this.avatarVideoEnabled) {
+            params.onAvatarVideoState('CONNECTING');
+            params.avatarContainerEl.innerHTML = '';
+            this.avatarView = new LiveAvatarView({
+              container: params.avatarContainerEl,
+              endpoint: async (body) => {
+                const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+                if (tok) headers['X-Court-Session'] = tok;
+                if (pc) headers['X-Court-Passcode'] = pc;
+                const r = await fetch(endpoint, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify(body),
+                });
+                if (!r.ok) throw new Error(`Avatar signaling HTTP ${r.status}`);
+                return await r.json();
+              },
+              onStatus: (st) => {
+                if (st === 'live') {
+                  if (socket.readyState === WebSocket.OPEN) {
+                    socket.send(JSON.stringify({ type: 'avatar_view_connected' }));
+                  }
+                  params.onAvatarVideoState('LIVE');
+                } else if (st === 'muted') {
+                  params.onAvatarVideoState('MUTED', 'Tap Unmute Video Sound');
+                } else if (st === 'closed') {
+                  params.onAvatarVideoState('FALLBACK', 'Avatar video closed');
+                }
+              },
+              onError: (err) => {
+                params.onAvatarVideoState(
+                  'FALLBACK',
+                  err instanceof Error ? err.message : 'Video fallback'
+                );
+              },
+            });
+            if (typeof msg.startupLatencyMs === 'number') {
+              params.onLatencyMeasured('AVATAR', msg.startupLatencyMs);
+            }
+            this.avatarView.connect();
+          }
+        } else if (type === 'avatar_fallback') {
+          if (this.avatarView) {
+            try {
+              this.avatarView.disconnect();
+            } catch {
+              // ignore
+            }
+            this.avatarView = null;
+          }
+          params.onAvatarVideoState('FALLBACK', String(msg.reason || 'Portrait mode'));
+        } else if (type === 'audio_delta' && typeof msg.pcm24kBase64 === 'string') {
+          if (typeof msg.latencyFromInputMs === 'number' && msg.latencyFromInputMs < 15_000) {
+            params.onLatencyMeasured('AUDIO', msg.latencyFromInputMs);
+          }
+          this.playPcm24kChunk(msg.pcm24kBase64, params.onVoiceLevel);
+        } else if (type === 'avatar_speech_started') {
+          if (typeof msg.latencyFromInputMs === 'number' && msg.latencyFromInputMs < 15_000) {
+            params.onLatencyMeasured('AVATAR', msg.latencyFromInputMs);
+          }
+          params.onStatus('CHARACTER_SPEAKING', 'Witness speaking…');
+        } else if (type === 'avatar_speech_ended') {
+          params.onStatus('LISTENING', 'Listening…');
+        } else if (type === 'flush_audio') {
+          this.flushPlaybackQueue();
+        } else if (type === 'transcript_delta') {
+          params.onTranscriptDelta({
+            speaker: msg.speaker === 'PLAYER' ? 'PLAYER' : 'CHARACTER',
+            speakerName: typeof msg.speakerName === 'string' ? msg.speakerName : undefined,
+            cumulative: String(msg.cumulative || ''),
+          });
+        } else if (type === 'court_objection_ruled') {
+          this.playUiChime('RULING');
+          params.onObjectionRuled({
+            raisedBy: String(msg.raisedBy || 'Opposing Counsel'),
+            ground: String(msg.ground || ''),
+            argument: String(msg.argument || ''),
+            ruling: msg.ruling === 'SUSTAINED' ? 'SUSTAINED' : 'OVERRULED',
+            explanation: String(msg.explanation || ''),
+          });
+        } else if (type === 'case_state_synced') {
+          params.onCaseSynced();
+        } else if (type === 'error') {
+          params.onStatus('ERROR', String(msg.message || 'Voice error'));
+        } else if (type === 'session_closed') {
+          void this.stopLiveCharacterCall();
+          params.onStatus('IDLE', 'Call ended');
+        }
+      } catch {
+        // ignore parse errors
+      }
+    };
+
+    socket.onclose = () => {
+      this.cleanupMicAndAvatarOnly();
+      this.liveCallOpen = false;
+      this.updateMix({});
+      params.onStatus('IDLE', 'Call ended');
+    };
+  }
+
+  private attachMicStreaming(
+    ctx: AudioContext,
+    socket: WebSocket,
+    onLevel: (level: number) => void
+  ): void {
+    if (!this.micStream) return;
+    this.micSource = ctx.createMediaStreamSource(this.micStream);
+    this.micProcessor = ctx.createScriptProcessor(4096, 1, 1);
+
+    this.micProcessor.onaudioprocess = (e) => {
+      if (!this.liveCallOpen || socket.readyState !== WebSocket.OPEN) return;
+      const shouldTransmit =
+        !this.micMuted && (!this.pushToTalkMode || this.pushToTalkHeld);
+      if (!shouldTransmit) {
+        onLevel(0);
+        return;
+      }
+      const input = e.inputBuffer.getChannelData(0);
+      let sum = 0;
+      for (let i = 0; i < input.length; i += 8) sum += input[i]! * input[i]!;
+      onLevel(Math.min(1, Math.sqrt(sum / (input.length / 8)) * 5));
+
+      const b64 = floatTo24kPcm16Base64(input, ctx.sampleRate);
+      socket.send(JSON.stringify({ type: 'audio_chunk', pcm24kBase64: b64 }));
+    };
+
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
+    this.micSource.connect(this.micProcessor);
+    this.micProcessor.connect(zeroGain);
+    zeroGain.connect(ctx.destination);
+  }
+
+  public unmuteAvatarIfBlocked(): void {
+    if (this.avatarView) {
+      try {
+        this.avatarView.unmute();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public toggleAvatarVideoMidCall(enabled: boolean): void {
+    this.avatarVideoEnabled = enabled;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'set_avatar_video', enabled }));
+    }
+    if (!enabled && this.avatarView) {
+      try {
+        this.avatarView.disconnect();
+      } catch {
+        // ignore
+      }
+      this.avatarView = null;
+    }
+  }
+
+  public showExhibitOnLiveCall(evidenceId: string): boolean {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'show_exhibit', evidenceId }));
+      return true;
+    }
+    return false;
+  }
+
+  public interruptWitness(): void {
+    this.flushPlaybackQueue();
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'interrupt' }));
+    }
+  }
+
+  private cleanupMicAndAvatarOnly(): void {
+    this.flushPlaybackQueue();
+    if (this.avatarView) {
+      try {
+        this.avatarView.disconnect();
+      } catch {
+        // ignore
+      }
+      this.avatarView = null;
+    }
+    if (this.micProcessor) {
+      try {
+        this.micProcessor.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micProcessor = null;
+    }
+    if (this.micSource) {
+      try {
+        this.micSource.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micSource = null;
+    }
+    if (this.micStream) {
+      for (const t of this.micStream.getTracks()) t.stop();
+      this.micStream = null;
+    }
+  }
+
+  public async stopLiveCharacterCall(): Promise<void> {
+    this.cleanupMicAndAvatarOnly();
+    if (this.ws) {
+      const s = this.ws;
+      this.ws = null;
+      try {
+        if (s.readyState === WebSocket.OPEN) {
+          s.send(JSON.stringify({ type: 'end_call' }));
+        }
+        s.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.liveCallOpen = false;
+    this.updateMix({});
+  }
+
+  /**
+   * Monologue Recorder for Spoken Opening & Final Closing Arguments:
+   * Captures microphone audio via `MediaRecorder` (+ Web Speech API interim preview if available)
+   * and returns `{ base64, mimeType, interimPreview }` without retaining raw audio on disk.
+   */
+  public async startMonologueRecording(onInterimText: (txt: string) => void): Promise<{
+    stopAndCollect: () => Promise<{ base64: string; mimeType: string; interimText: string }>;
+  }> {
+    this.ensureAudioUnlocked();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true },
+    });
+
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : MediaRecorder.isTypeSupported('audio/mp4')
+        ? 'audio/mp4'
+        : '';
+    const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    const chunks: BlobPart[] = [];
+    recorder.ondataavailable = (e) => {
+      if (e.data.size > 0) chunks.push(e.data);
+    };
+
+    // Optional browser SpeechRecognition live preview while speaking
+    let interimText = '';
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let rec: any = null;
+    if (SpeechRec) {
+      try {
+        rec = new SpeechRec();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = 'en-GB';
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        rec.onresult = (event: any) => {
+          let built = '';
+          for (let i = 0; i < event.results.length; i++) {
+            built += event.results[i][0].transcript + ' ';
+          }
+          interimText = built.trim();
+          onInterimText(interimText);
+        };
+        rec.start();
+      } catch {
+        rec = null;
+      }
+    }
+
+    recorder.start(250);
+
+    return {
+      stopAndCollect: () =>
+        new Promise((resolve) => {
+          if (rec) {
+            try {
+              rec.stop();
+            } catch {
+              // ignore
+            }
+          }
+          recorder.onstop = async () => {
+            for (const t of stream.getTracks()) t.stop();
+            const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+            const arrBuf = await blob.arrayBuffer();
+            const bytes = new Uint8Array(arrBuf);
+            let bin = '';
+            const step = 0x8000;
+            for (let i = 0; i < bytes.length; i += step) {
+              bin += String.fromCharCode(...bytes.subarray(i, i + step));
+            }
+            resolve({
+              base64: btoa(bin),
+              mimeType: blob.type || 'audio/webm',
+              interimText,
+            });
+          };
+          recorder.stop();
+        }),
+    };
+  }
+}

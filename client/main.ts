@@ -1,0 +1,3053 @@
+/**
+ * THE RECORD STANDS — Mobile-First Interactive Courtroom Application Controller
+ *
+ * Implements the full end-to-end playable flow on Android Portrait & Desktop:
+ * A. Arrival, New Game (fresh Umpire compilation), Resume & Labelled Replay
+ * B. Umpire Background Compilation Desk with spoken greeting & durable polling
+ * C. Briefing, Searchable Dossier, Multi-Page Vellum Reader, Photo Zoom, Compare A/B & Notebook
+ * D. Live Two-Way Voice (`gpt-live-1.1` patient guard + PTT) & Talking Avatar (`832x468` WebRTC)
+ * E. Full Courtroom: Opening, Direct/Cross, Exhibit Admission, Objections, Spoken Closing,
+ *    Blind Anthropic Judgment, and Post-Lock Sealed Truth Comparison.
+ */
+
+import type {
+  AdvocateRole,
+  LegalRuleSummary,
+  ObjectionGround,
+  ProceduralStage,
+} from '../src/shared/rules.js';
+import { STAGE_LABELS } from '../src/shared/rules.js';
+import type {
+  CaseHistoryEntryPublic,
+  CasePublic,
+  EvidenceCategory,
+  EvidenceItemPublic,
+  PostVerdictRevealPublic,
+  UmpireJobStatusPublic,
+} from '../src/shared/types.js';
+import {
+  apiClient,
+  ApiHttpError,
+  setSavedPasscode,
+  type GuidedPromptInfo,
+} from './api-client.js';
+import { CourtAudioAndAvatarController } from './audio-engine.js';
+
+type ActiveView = 'ARRIVAL' | 'COMPILING' | 'CASE_WORKSPACE';
+type WorkspaceTab = 'DOSSIER' | 'SPEAK' | 'NOTEBOOK' | 'DOCKET';
+
+interface AppState {
+  view: ActiveView;
+  loadingMessage: string | null;
+  toastMessage: string | null;
+  toastTone: 'INFO' | 'WARN' | 'SUCCESS';
+  passcodeRequired: boolean;
+  passcodeUnlocked: boolean;
+
+  providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
+  rules: LegalRuleSummary[];
+  history: CaseHistoryEntryPublic[];
+  activeJob: UmpireJobStatusPublic | null;
+  selectedNewGameRole: 'AUTO' | AdvocateRole;
+  notifyWhenReady: boolean;
+
+  currentCase: CasePublic | null;
+  guidedPrompt: GuidedPromptInfo | null;
+  postVerdictReveal: PostVerdictRevealPublic | null;
+
+  // Workspace UI state
+  activeTab: WorkspaceTab;
+  theaterCollapsed: boolean;
+  selectedCategory: 'ALL' | 'BOOKMARKS' | EvidenceCategory;
+  searchQuery: string;
+  selectedEvidenceId: string | null;
+  selectedPageNumber: number;
+  comparePinA: string | null;
+  comparePinB: string | null;
+  compareModeOpen: boolean;
+  compareMobileSlot: 'A' | 'B';
+  zoomedImageUrl: string | null;
+
+  // Voice & Avatar UI state
+  selectedCharacterId: string | null;
+  voiceCallStatus: string;
+  voiceCallDetail: string;
+  avatarVideoState: 'IDLE' | 'CONNECTING' | 'LIVE' | 'MUTED' | 'FALLBACK';
+  avatarFallbackReason: string;
+  liveRollingSpeaker: string;
+  liveRollingText: string;
+  voiceLevel: number;
+  lastAudioLatencyMs: number | null;
+  lastAvatarLatencyMs: number | null;
+  shownExhibitInCall: string | null;
+  transcriptSearch: string;
+
+  // Monologue Recording (Opening & Closing)
+  monologueRecording: boolean;
+  monologueDraftText: string;
+  activeMonologueStopper:
+    | (() => Promise<{ base64: string; mimeType: string; interimText: string }>)
+    | null;
+
+  // Modals
+  activeModal:
+    | null
+    | 'RULES'
+    | 'SETTINGS'
+    | 'PASSCODE'
+    | 'TENDER_EXHIBIT'
+    | 'RAISE_OBJECTION'
+    | 'CONFIRM_CONSULTATION'
+    | 'FIX_STT_TYPO'
+    | 'PIN_NOTE';
+  modalTargetEvidenceId?: string;
+  modalTargetUtteranceId?: string;
+  modalSttDraft?: string;
+  pendingConsultationQuestion?: string;
+  proceduralHelpReply?: string;
+}
+
+const audioCtrl = new CourtAudioAndAvatarController();
+let jobPollTimer: number | null = null;
+
+const state: AppState = {
+  view: 'ARRIVAL',
+  loadingMessage: null,
+  toastMessage: null,
+  toastTone: 'INFO',
+  passcodeRequired: false,
+  passcodeUnlocked: true,
+  providers: {},
+  rules: [],
+  history: [],
+  activeJob: null,
+  selectedNewGameRole: 'AUTO',
+  notifyWhenReady: false,
+
+  currentCase: null,
+  guidedPrompt: null,
+  postVerdictReveal: null,
+
+  activeTab: 'DOSSIER',
+  theaterCollapsed: false,
+  selectedCategory: 'ALL',
+  searchQuery: '',
+  selectedEvidenceId: null,
+  selectedPageNumber: 1,
+  comparePinA: null,
+  comparePinB: null,
+  compareModeOpen: false,
+  compareMobileSlot: 'A',
+  zoomedImageUrl: null,
+
+  selectedCharacterId: null,
+  voiceCallStatus: 'IDLE',
+  voiceCallDetail: 'Tap Start Voice Call to speak via your microphone',
+  avatarVideoState: 'IDLE',
+  avatarFallbackReason: '',
+  liveRollingSpeaker: '',
+  liveRollingText: '',
+  voiceLevel: 0,
+  lastAudioLatencyMs: null,
+  lastAvatarLatencyMs: null,
+  shownExhibitInCall: null,
+  transcriptSearch: '',
+
+  monologueRecording: false,
+  monologueDraftText: '',
+  activeMonologueStopper: null,
+
+  activeModal: null,
+};
+
+function esc(s: string | undefined | null): string {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showToast(msg: string, tone: AppState['toastTone'] = 'INFO'): void {
+  state.toastMessage = msg;
+  state.toastTone = tone;
+  render();
+  window.setTimeout(() => {
+    if (state.toastMessage === msg) {
+      state.toastMessage = null;
+      render();
+    }
+  }, 5200);
+}
+
+async function bootstrap(): Promise<void> {
+  try {
+    const health = await apiClient.getHealth();
+    state.passcodeRequired = health.passcodeRequired;
+    state.providers = health.providers;
+
+    const sess = await apiClient.getSession();
+    state.passcodeUnlocked = true;
+    state.providers = sess.providers;
+    state.rules = sess.rules;
+    state.history = sess.history;
+    state.activeJob = sess.activeJob;
+
+    // Resume last case from URL hash if present (`#case=case_...`)
+    const hashMatch = window.location.hash.match(/case=([a-zA-Z0-9_-]+)/);
+    if (hashMatch?.[1]) {
+      await openCaseById(hashMatch[1]);
+      return;
+    }
+
+    if (
+      state.activeJob &&
+      state.activeJob.stage !== 'READY' &&
+      state.activeJob.stage !== 'CANCELLED'
+    ) {
+      state.view = 'COMPILING';
+      startJobPolling(state.activeJob.jobId);
+    }
+  } catch (err) {
+    if (err instanceof ApiHttpError && err.code === 'PASSCODE_REQUIRED') {
+      state.passcodeUnlocked = false;
+      state.activeModal = 'PASSCODE';
+    } else {
+      showToast(err instanceof Error ? err.message : 'Connection error', 'WARN');
+    }
+  }
+  render();
+}
+
+function startJobPolling(jobId: string): void {
+  if (jobPollTimer) window.clearInterval(jobPollTimer);
+  jobPollTimer = window.setInterval(async () => {
+    try {
+      const prevStage = state.activeJob?.stage;
+      const status = await apiClient.getJobStatus(jobId);
+      state.activeJob = status;
+      if (
+        status.stage === 'READY' ||
+        status.stage === 'FAILED' ||
+        status.stage === 'CANCELLED'
+      ) {
+        if (jobPollTimer) {
+          window.clearInterval(jobPollTimer);
+          jobPollTimer = null;
+        }
+        if (status.stage === 'READY' && prevStage !== 'READY') {
+          audioCtrl.playUiChime('READY');
+          if (state.notifyWhenReady && 'Notification' in window && Notification.permission === 'granted') {
+            new Notification('The Record Stands — Brief Ready', {
+              body: status.statusHeadline,
+            });
+          }
+          const sess = await apiClient.getSession();
+          state.history = sess.history;
+        }
+      }
+      render();
+    } catch {
+      // keep polling resilient across mobile Wi-Fi / cell handoffs
+    }
+  }, 2500);
+}
+
+async function openCaseById(caseId: string): Promise<void> {
+  await audioCtrl.stopLiveCharacterCall();
+  state.loadingMessage = 'Opening Chambers Brief…';
+  render();
+  try {
+    const { caseData, guidedPrompt } = await apiClient.getCase(caseId);
+    state.currentCase = caseData;
+    state.guidedPrompt = guidedPrompt;
+    state.postVerdictReveal = null;
+    state.view = 'CASE_WORKSPACE';
+    state.selectedEvidenceId = caseData.dossier[0]?.evidenceId || null;
+    state.selectedPageNumber = 1;
+    const defaultChar =
+      caseData.activeWitnessId ||
+      caseData.cast.find((c) => c.canInterviewPreTrial)?.characterId ||
+      caseData.cast.find((c) => c.canCallAtTrial)?.characterId ||
+      null;
+    state.selectedCharacterId = defaultChar;
+    window.location.hash = `case=${caseData.caseId}`;
+
+    if (caseData.currentStage === 'POST_TRIAL_REVEAL' && caseData.verdict) {
+      const rev = await apiClient.unsealTruthReveal(caseData.caseId);
+      state.postVerdictReveal = rev.reveal;
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not open case', 'WARN');
+  } finally {
+    state.loadingMessage = null;
+    render();
+  }
+}
+
+function getActiveSceneBackdrop(c: CasePublic): string {
+  if (c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION') {
+    return '/assets/scenes/interview-room.jpg';
+  }
+  return '/assets/scenes/assize-courtroom.jpg';
+}
+
+function getDisplayCharacter(c: CasePublic) {
+  const targetId =
+    c.currentStage === 'TRIAL_PROSECUTION_CASE' || c.currentStage === 'TRIAL_DEFENCE_CASE'
+      ? c.activeWitnessId || state.selectedCharacterId
+      : c.currentStage === 'VERDICT_DELIBERATION' || c.currentStage === 'VERDICT_LOCKED'
+        ? c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE')?.characterId
+        : state.selectedCharacterId;
+  return (
+    c.cast.find((m) => m.characterId === targetId) ||
+    c.cast.find((m) => m.canCallAtTrial) ||
+    c.cast[0]!
+  );
+}
+
+/* ==========================================================================
+   RENDER FUNCTIONS
+   ========================================================================== */
+
+function renderArrivalView(): string {
+  const resumable = state.history.find((h) => !h.verdictOutcome);
+  const archived = state.history;
+
+  return `
+    <main class="arrival-hero">
+      <header class="arrival-topbar">
+        <span class="badge badge-brass">Old St. Jude’s Sessions House</span>
+        <div style="display:flex;gap:0.45rem;">
+          <button id="btn-open-rules" class="btn btn-compact" type="button">Assize Code</button>
+          <button id="btn-open-settings" class="btn btn-compact" type="button">Audio &amp; Vault</button>
+        </div>
+      </header>
+
+      <section class="arrival-center">
+        <div class="jurisdiction-kicker">High Court of Assize · Metropolitan Circuit of New Albion</div>
+        <h1 class="hero-title">THE RECORD STANDS</h1>
+        <p class="hero-subtitle">Advocacy, Live Cross-Examination &amp; The Blind Bench</p>
+        <p class="hero-lead">
+          Every brief is compiled fresh by the Umpire around a sealed objective truth. Question witnesses naturally with your voice, decide what enters the closed Court Record, and argue before an independent Judge who never sees what really happened.
+        </p>
+
+        ${
+          state.activeJob && state.activeJob.stage !== 'CANCELLED'
+            ? `
+          <div class="chamber-card" style="border-color:var(--accent-brass);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
+              <span class="badge badge-brass">${
+                state.activeJob.stage === 'READY' ? 'Fresh Brief Sealed' : 'Umpire Compiling'
+              }</span>
+              <span style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-muted);">${state.activeJob.progressPercent}%</span>
+            </div>
+            <p style="margin:0.35rem 0 0.75rem;font-weight:600;">${esc(state.activeJob.statusHeadline)}</p>
+            ${
+              state.activeJob.stage === 'READY' && state.activeJob.readyCaseId
+                ? `<button id="btn-start-ready-job" data-case-id="${esc(state.activeJob.readyCaseId)}" class="btn btn-brass btn-block" type="button">Break Ribbon &amp; Start Compiled Case</button>`
+                : `<button id="btn-view-compile-desk" class="btn btn-brass btn-block" type="button">View Umpire Preparation Desk</button>`
+            }
+          </div>
+        `
+            : ''
+        }
+
+        <div class="chamber-card">
+          <h2 style="font-size:1.35rem;margin-bottom:0.3rem;">Commission a Fresh Case</h2>
+          <p style="margin:0 0 0.6rem;font-size:0.9rem;color:var(--text-secondary);">
+            ${
+              state.history.length === 0
+                ? 'Your first brief is a freshly compiled Guided Apprenticeship with full Senior Clerk coaching.'
+                : 'Dispatches the Umpire to construct a brand-new factual ledger, dossier, visual exhibits & live witness cast (~3–10 mins).'
+            }
+          </p>
+          <div class="role-selector-row" role="group" aria-label="Preferred Counsel Role">
+            <button type="button" class="role-chip ${state.selectedNewGameRole === 'AUTO' ? 'active' : ''}" data-role-pick="AUTO">Balanced Auto</button>
+            <button type="button" class="role-chip ${state.selectedNewGameRole === 'DEFENCE' ? 'active' : ''}" data-role-pick="DEFENCE">Defence Counsel</button>
+            <button type="button" class="role-chip ${state.selectedNewGameRole === 'PROSECUTION' ? 'active' : ''}" data-role-pick="PROSECUTION">Crown Counsel</button>
+          </div>
+          <button id="btn-new-game" class="btn btn-brass btn-block" type="button">
+            New Game — Dispatch Umpire Compiler
+          </button>
+        </div>
+
+        ${
+          resumable
+            ? `
+          <div class="chamber-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
+              <span class="badge">In-Progress Brief</span>
+              <span class="badge badge-brass">${esc(resumable.playerRole)}</span>
+            </div>
+            <h3 style="font-size:1.2rem;margin-bottom:0.25rem;">${esc(resumable.caseTitle)}</h3>
+            <p style="margin:0 0 0.7rem;font-size:0.88rem;color:var(--text-secondary);">${esc(resumable.indictmentCharge)} · ${esc(STAGE_LABELS[resumable.currentStage])}</p>
+            <button class="btn btn-block" type="button" data-open-case="${esc(resumable.caseId)}" id="btn-resume-case">
+              Resume Case
+            </button>
+          </div>
+        `
+            : ''
+        }
+
+        ${
+          archived.length > 0
+            ? `
+          <div class="chamber-card">
+            <h3 style="font-size:1.15rem;margin-bottom:0.55rem;">Chambers Case Archive &amp; Rehearsal Replay</h3>
+            <div style="display:flex;flex-direction:column;gap:0.55rem;">
+              ${archived
+                .slice(0, 8)
+                .map(
+                  (item) => `
+                <div style="padding:0.65rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--bg-panel);">
+                  <div style="display:flex;justify-content:space-between;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.25rem;">
+                    <strong>${esc(item.caseTitle)}</strong>
+                    <div style="display:flex;gap:0.3rem;">
+                      ${item.isReplayMode ? `<span class="badge badge-crimson">REPLAY</span>` : ''}
+                      <span class="badge">${esc(item.playerRole)}</span>
+                      ${
+                        item.verdictOutcome
+                          ? `<span class="badge ${item.playerSucceeded ? 'badge-admitted' : 'badge-excluded'}">${esc(item.verdictOutcome)}</span>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                  <div style="font-size:0.82rem;color:var(--text-muted);margin-bottom:0.5rem;">${esc(item.indictmentCharge)}</div>
+                  <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-compact" data-open-case="${esc(item.caseId)}">Open Record</button>
+                    <button type="button" class="btn btn-compact" data-replay-case="${esc(item.caseId)}" data-replay-role="${esc(item.playerRole)}">Replay Frozen Snapshot</button>
+                    <button type="button" class="btn btn-compact" data-replay-case="${esc(item.caseId)}" data-replay-role="${item.playerRole === 'DEFENCE' ? 'PROSECUTION' : 'DEFENCE'}">Replay as ${item.playerRole === 'DEFENCE' ? 'Crown' : 'Defence'}</button>
+                  </div>
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+            : ''
+        }
+      </section>
+
+      <footer class="fictional-footer">
+        Work of original interactive fiction · High Court of Assize of New Albion · No real cases, persons, or legal advice.
+      </footer>
+    </main>
+  `;
+}
+
+function renderCompilingView(): string {
+  const job = state.activeJob;
+  if (!job) return renderArrivalView();
+
+  const stages: Array<{ id: UmpireJobStatusPublic['stage']; label: string }> = [
+    { id: 'ESTABLISHING_CASE', label: '1. Establishing original case concept & sealed factual ledger' },
+    { id: 'COMPILING_EVIDENCE', label: '2. Drafting disclosure bundle, logs, statements & distractors' },
+    { id: 'GENERATING_MEDIA', label: '3. Developing photographic plates & recorded audio exhibits' },
+    { id: 'CASTING_PERSONAS_AND_AVATARS', label: '4. Casting witness memories, voices & Talking Avatars' },
+    { id: 'CONFIGURING_COURT_AND_TUTOR', label: '5. Briefing blind opposing counsel & courtroom boundaries' },
+    { id: 'VALIDATING_INTEGRITY', label: '6. Auditing timeline causality & blind-judge isolation' },
+  ];
+
+  const elapsedSec = Math.floor(job.elapsedMs / 1000);
+  const mins = Math.floor(elapsedSec / 60);
+  const secs = elapsedSec % 60;
+
+  return `
+    <main class="compile-screen">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.8rem;">
+        <button id="btn-back-arrival" class="btn btn-compact" type="button">← Chambers Hall</button>
+        <span class="badge badge-brass">Elapsed ${mins}m ${secs < 10 ? '0' : ''}${secs}s</span>
+      </div>
+
+      <div class="jurisdiction-kicker">Umpire Case Compilation · Fresh On-Demand Build</div>
+      <h1 style="font-size:2rem;margin-bottom:0.4rem;">Preparing Your Assize Brief</h1>
+
+      <div class="umpire-quote-box">
+        <div style="font-family:var(--font-mono);font-size:0.75rem;color:var(--accent-brass);margin-bottom:0.25rem;">CHIEF CLERK &amp; UMPIRE</div>
+        <p style="margin:0 0 0.65rem;font-family:var(--font-serif);font-size:1.22rem;font-style:italic;">
+          “${esc(job.umpireSpokenGreeting)}”
+        </p>
+        ${
+          job.umpireGreetingAudioUrl
+            ? `<audio controls preload="auto" src="${esc(job.umpireGreetingAudioUrl)}" style="width:100%;height:36px;"></audio>`
+            : `<span style="font-size:0.8rem;color:var(--text-muted);">Synthesizing Umpire voice greeting…</span>`
+        }
+      </div>
+
+      <div class="chamber-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>${esc(job.statusHeadline)}</strong>
+          <span class="badge">${job.progressPercent}%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" style="width:${job.progressPercent}%"></div>
+        </div>
+        <p style="font-size:0.85rem;color:var(--text-secondary);margin:0.4rem 0 0;">
+          This job runs durably on the server—you can lock your phone, close this tab under the duvet, and return anytime. If validation finishes early, your brief unlocks immediately.
+        </p>
+
+        <ul class="stage-checklist">
+          ${stages
+            .map((s) => {
+              const isDone = job.checkpointsCompleted.includes(s.id) || job.stage === 'READY';
+              const isActive = job.stage === s.id;
+              return `
+                <li class="${isDone ? 'done' : isActive ? 'active' : ''}">
+                  <span>${esc(s.label)}</span>
+                  <span style="font-family:var(--font-mono);font-size:0.76rem;">
+                    ${isDone ? 'VERIFIED' : isActive ? 'WORKING…' : 'PENDING'}
+                  </span>
+                </li>
+              `;
+            })
+            .join('')}
+        </ul>
+
+        ${
+          job.stage === 'FAILED'
+            ? `
+          <div role="alert" style="padding:0.75rem;background:var(--accent-crimson-soft);border:1px solid var(--accent-crimson);border-radius:var(--radius-sm);margin-bottom:0.75rem;">
+            <strong>Compilation Paused:</strong> ${esc(job.errorMessage || 'Provider interruption')}
+          </div>
+          <div style="display:flex;gap:0.5rem;">
+            <button id="btn-retry-job" class="btn btn-brass" style="flex:1;" type="button">Resume From Last Checkpoint</button>
+            <button id="btn-cancel-job" class="btn" type="button">Cancel</button>
+          </div>
+        `
+            : job.stage === 'READY' && job.readyCaseId
+              ? `
+          <button id="btn-open-compiled-case" data-case-id="${esc(job.readyCaseId)}" class="btn btn-brass btn-block" type="button">
+            Break Ribbon &amp; Start Case Now →
+          </button>
+        `
+              : `
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.6rem;">
+            <button id="btn-toggle-notify" class="btn btn-compact" style="flex:1;" type="button">
+              ${state.notifyWhenReady ? '✓ Ready Notification Armed' : 'Notify Me When Ready'}
+            </button>
+            <button id="btn-cancel-job" class="btn btn-compact" type="button">Cancel Job</button>
+          </div>
+        `
+        }
+      </div>
+    </main>
+  `;
+}
+
+function renderDossierTab(c: CasePublic): string {
+  if (state.compareModeOpen && (state.comparePinA || state.comparePinB)) {
+    const docA = c.dossier.find((d) => d.evidenceId === state.comparePinA);
+    const docB = c.dossier.find((d) => d.evidenceId === state.comparePinB);
+
+    const renderCompareCard = (doc: EvidenceItemPublic | undefined, slot: 'A' | 'B') => {
+      if (!doc) {
+        return `<div class="chamber-card"><p style="color:var(--text-muted);">Pin a second dossier item to Slot ${slot} to compare dates, quotes, and provenance side by side.</p></div>`;
+      }
+      return `
+        <article class="vellum-sheet" style="margin-top:0;">
+          <div class="vellum-meta" style="display:flex;justify-content:space-between;align-items:center;">
+            <span><strong>SLOT ${slot} · ${esc(doc.evidenceId)}</strong> (${esc(doc.documentDate)})</span>
+            <span class="badge" style="color:var(--ink-vellum);border-color:rgba(0,0,0,0.25);">${esc(doc.exhibitStatus)}</span>
+          </div>
+          <h3 style="font-size:1.25rem;margin-bottom:0.45rem;">${esc(doc.title)}</h3>
+          <div class="vellum-body" style="font-size:0.95rem;max-height:360px;overflow-y:auto;">${esc(
+            doc.pages.map((p) => p.body).join('\n\n')
+          )}</div>
+        </article>
+      `;
+    };
+
+    return `
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.75rem;flex-wrap:wrap;">
+          <h2 style="font-size:1.35rem;">Exhibit Comparison Board</h2>
+          <div style="display:flex;gap:0.4rem;">
+            <button type="button" class="btn btn-compact ${state.compareMobileSlot === 'A' ? 'btn-brass' : ''}" data-compare-slot="A">Focus A (${esc(state.comparePinA || 'Empty')})</button>
+            <button type="button" class="btn btn-compact ${state.compareMobileSlot === 'B' ? 'btn-brass' : ''}" data-compare-slot="B">Focus B (${esc(state.comparePinB || 'Empty')})</button>
+            <button type="button" class="btn btn-compact" id="btn-close-compare">Back to Filing</button>
+          </div>
+        </div>
+        <p style="font-size:0.86rem;color:var(--text-secondary);margin-top:0;">
+          Compare dates, controller timestamps, and witness accounts directly. Pin any discrepancy you uncover into your private Notebook.
+        </p>
+        <div class="compare-grid">
+          <div class="${state.compareMobileSlot === 'B' ? 'mobile-dim' : ''}">${renderCompareCard(docA, 'A')}</div>
+          <div class="${state.compareMobileSlot === 'A' ? 'mobile-dim' : ''}">${renderCompareCard(docB, 'B')}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  const q = state.searchQuery.trim().toLowerCase();
+  const readSet = new Set(c.notebook.readEvidenceIds);
+  const bookSet = new Set(c.notebook.bookmarkedEvidenceIds);
+
+  const filtered = c.dossier.filter((item) => {
+    if (state.selectedCategory === 'BOOKMARKS' && !bookSet.has(item.evidenceId)) return false;
+    if (
+      state.selectedCategory !== 'ALL' &&
+      state.selectedCategory !== 'BOOKMARKS' &&
+      item.category !== state.selectedCategory
+    ) {
+      return false;
+    }
+    if (!q) return true;
+    const hay = `${item.evidenceId} ${item.title} ${item.documentDate} ${item.sourceAttribution} ${item.summary} ${item.pages
+      .map((p) => p.body)
+      .join(' ')}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  const selectedDoc =
+    c.dossier.find((d) => d.evidenceId === state.selectedEvidenceId) || filtered[0] || null;
+  const pageCount = selectedDoc?.pages.length || 1;
+  const safePageIdx = Math.min(pageCount, Math.max(1, state.selectedPageNumber)) - 1;
+  const activePage = selectedDoc?.pages[safePageIdx];
+
+  const categories: Array<{ id: AppState['selectedCategory']; label: string }> = [
+    { id: 'ALL', label: `All (${c.dossier.length})` },
+    { id: 'BOOKMARKS', label: `★ Saved (${bookSet.size})` },
+    { id: 'INCIDENT_REPORTS', label: 'Reports' },
+    { id: 'WITNESS_STATEMENTS', label: 'Statements' },
+    { id: 'INTERVIEW_TRANSCRIPTS', label: 'Interviews' },
+    { id: 'VISUAL_EXHIBITS', label: 'Photos' },
+    { id: 'FORENSIC_AND_TECHNICAL', label: 'Forensic' },
+    { id: 'LOGS_AND_RECORDS', label: 'Logs' },
+    { id: 'CORRESPONDENCE', label: 'Comms' },
+    { id: 'AUDIO_EXHIBITS', label: 'Audio' },
+  ];
+
+  const canTenderNow =
+    c.currentStage === 'TRIAL_PROSECUTION_CASE' || c.currentStage === 'TRIAL_DEFENCE_CASE';
+
+  return `
+    <div>
+      ${
+        c.currentStage === 'BRIEFING'
+          ? `
+        <section class="chamber-card" style="border-color:var(--accent-brass);">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.4rem;">
+            <span class="badge badge-brass">Indictment &amp; Role Assignment</span>
+            <span class="badge">Truth Seal ${esc(c.truthHashCommitment.slice(0, 10))}…</span>
+          </div>
+          <h2 style="font-size:1.45rem;margin-bottom:0.3rem;">${esc(c.caseTitle)} — ${esc(c.playerRole)} BRIEF</h2>
+          <p style="margin:0.2rem 0 0.5rem;color:var(--accent-brass-strong);font-weight:600;">${esc(c.indictmentCharge)}</p>
+          <p style="margin:0 0 0.65rem;font-size:0.93rem;">${esc(c.clientBriefing)}</p>
+          <div style="font-size:0.86rem;color:var(--text-secondary);margin-bottom:0.75rem;">
+            <strong>Statutory Elements Crown Must Prove:</strong>
+            <ul style="margin:0.3rem 0 0.5rem;padding-left:1.2rem;">
+              ${c.statutoryElementsToProve.map((el) => `<li>${esc(el)}</li>`).join('')}
+            </ul>
+            <strong>Your Tactical Objectives:</strong>
+            <ul style="margin:0.3rem 0 0;padding-left:1.2rem;">
+              ${c.roleObjectives.map((ob) => `<li>${esc(ob)}</li>`).join('')}
+            </ul>
+          </div>
+          <button id="btn-begin-prep" class="btn btn-brass btn-block" type="button">Enter Chambers Case Preparation →</button>
+        </section>
+      `
+          : ''
+      }
+
+      <div class="search-row">
+        <input
+          id="input-dossier-search"
+          class="input-field"
+          type="search"
+          placeholder="Search exhibit IDs, dates, names, full text…"
+          value="${esc(state.searchQuery)}"
+        />
+        ${
+          state.comparePinA || state.comparePinB
+            ? `<button id="btn-open-compare" class="btn btn-brass btn-compact" type="button">Compare (${[state.comparePinA, state.comparePinB].filter(Boolean).length}/2)</button>`
+            : ''
+        }
+      </div>
+
+      <div class="chip-scroll-row" role="tablist">
+        ${categories
+          .map(
+            (cat) => `
+          <button type="button" class="filter-chip ${state.selectedCategory === cat.id ? 'active' : ''}" data-cat="${cat.id}">
+            ${esc(cat.label)}
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+
+      <div class="dossier-list">
+        ${
+          filtered.length === 0
+            ? `<div class="chamber-card"><p style="margin:0;color:var(--text-muted);">No dossier files match your current filter. Clear search or switch category.</p></div>`
+            : filtered
+                .map((item) => {
+                  const isUnread = !readSet.has(item.evidenceId);
+                  const isSelected = selectedDoc?.evidenceId === item.evidenceId;
+                  const statusClass =
+                    item.exhibitStatus === 'ADMITTED'
+                      ? 'badge-admitted'
+                      : item.exhibitStatus === 'EXCLUDED'
+                        ? 'badge-excluded'
+                        : '';
+                  return `
+                  <div
+                    class="dossier-item-card ${isUnread ? 'unread' : ''}"
+                    style="${isSelected ? 'border-color:var(--accent-brass);background:var(--bg-elevated);' : ''}"
+                    data-select-doc="${esc(item.evidenceId)}"
+                  >
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.2rem;">
+                      <span style="font-family:var(--font-mono);font-size:0.8rem;color:var(--accent-brass-strong);">
+                        ${bookSet.has(item.evidenceId) ? '★ ' : ''}${esc(item.evidenceId)} · ${esc(item.documentDate)}
+                      </span>
+                      <div style="display:flex;gap:0.3rem;">
+                        ${isUnread ? `<span class="badge badge-brass">UNREAD</span>` : ''}
+                        <span class="badge ${statusClass}">${esc(item.exhibitStatus.replace('_', ' '))}</span>
+                      </div>
+                    </div>
+                    <div style="font-weight:700;font-size:1rem;margin-bottom:0.2rem;">${esc(item.title)}</div>
+                    <div style="font-size:0.86rem;color:var(--text-secondary);">${esc(item.summary)}</div>
+                  </div>
+                `;
+                })
+                .join('')
+        }
+      </div>
+
+      ${
+        selectedDoc
+          ? `
+        <article class="vellum-sheet" id="active-document-viewer">
+          <div class="vellum-meta">
+            <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.4rem;">
+              <strong>${esc(selectedDoc.evidenceId)} · ${esc(selectedDoc.category.replace(/_/g, ' '))}</strong>
+              <span>Date: ${esc(selectedDoc.documentDate)}</span>
+            </div>
+            <div>Source: ${esc(selectedDoc.sourceAttribution)}</div>
+            <div>Provenance: ${esc(selectedDoc.provenanceSummary)} (${
+              selectedDoc.authenticityRequirement === 'AGREED_DISCLOSURE'
+                ? 'Agreed Disclosure'
+                : 'Requires Witness Authentication on Stand'
+            })</div>
+            ${
+              selectedDoc.exclusionReason
+                ? `<div style="color:#8b1e24;font-weight:700;margin-top:0.25rem;">RULING: ${esc(selectedDoc.exclusionReason)}</div>`
+                : ''
+            }
+          </div>
+
+          <h2 style="font-size:1.45rem;margin-bottom:0.65rem;">${esc(selectedDoc.title)}</h2>
+
+          ${
+            selectedDoc.imageUrl
+              ? `
+            <div class="exhibit-photo-frame">
+              <img src="${esc(selectedDoc.imageUrl)}" alt="${esc(selectedDoc.imageAlt || selectedDoc.title)}" data-zoom-img="${esc(selectedDoc.imageUrl)}" />
+              <div class="exhibit-caption">${esc(selectedDoc.imageCaption || selectedDoc.title)} (Tap image to zoom)</div>
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            selectedDoc.audioUrl
+              ? `
+            <div style="margin:0.75rem 0;padding:0.65rem;background:var(--bg-vellum-alt);border-radius:var(--radius-sm);">
+              <div style="font-family:var(--font-mono);font-size:0.76rem;margin-bottom:0.3rem;">RECORDED AUDIO EXHIBIT — ${esc(selectedDoc.evidenceId)}</div>
+              <audio controls preload="none" src="${esc(selectedDoc.audioUrl)}" style="width:100%;"></audio>
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            activePage?.heading
+              ? `<h3 style="font-size:1.1rem;margin-bottom:0.4rem;">${esc(activePage.heading)}</h3>`
+              : ''
+          }
+          <div class="vellum-body">${esc(activePage?.body || '')}</div>
+
+          ${
+            pageCount > 1
+              ? `
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:0.9rem;padding-top:0.65rem;border-top:1px solid rgba(0,0,0,0.15);">
+              <button type="button" class="btn btn-compact" id="btn-prev-page" ${safePageIdx === 0 ? 'disabled' : ''}>← Prev Page</button>
+              <span style="font-family:var(--font-mono);font-size:0.8rem;">Page ${safePageIdx + 1} of ${pageCount}</span>
+              <button type="button" class="btn btn-compact" id="btn-next-page" ${safePageIdx >= pageCount - 1 ? 'disabled' : ''}>Next Page →</button>
+            </div>
+          `
+              : ''
+          }
+
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:1rem;padding-top:0.8rem;border-top:1px solid rgba(0,0,0,0.18);">
+            <button type="button" class="btn btn-compact" data-bookmark-doc="${esc(selectedDoc.evidenceId)}">
+              ${bookSet.has(selectedDoc.evidenceId) ? '★ Bookmarked' : '☆ Bookmark'}
+            </button>
+            <button type="button" class="btn btn-compact" data-pin-compare="${esc(selectedDoc.evidenceId)}">
+              Pin to Compare
+            </button>
+            <button type="button" class="btn btn-compact" data-show-witness="${esc(selectedDoc.evidenceId)}">
+              Show Witness
+            </button>
+            <button type="button" class="btn btn-compact" data-quick-note="${esc(selectedDoc.evidenceId)}">
+              + Pin Note
+            </button>
+            ${
+              canTenderNow && selectedDoc.exhibitStatus !== 'ADMITTED'
+                ? `<button type="button" class="btn btn-verdigris btn-compact" id="btn-tender-exhibit" data-tender-doc="${esc(selectedDoc.evidenceId)}">Tender Exhibit to Court</button>`
+                : ''
+            }
+          </div>
+        </article>
+      `
+          : ''
+      }
+    </div>
+  `;
+}
+
+function renderSpeakTab(c: CasePublic): string {
+  const isPrep = c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION';
+  const isExam =
+    c.currentStage === 'TRIAL_PROSECUTION_CASE' || c.currentStage === 'TRIAL_DEFENCE_CASE';
+  const isOpening = c.currentStage === 'TRIAL_OPENING';
+  const isClosing = c.currentStage === 'TRIAL_CLOSING';
+
+  const callableCast = c.cast.filter((m) => m.canCallAtTrial);
+  const activeChar = getDisplayCharacter(c);
+
+  // Monologue view for Opening Address or Final Closing Speech
+  if (isOpening || isClosing) {
+    const alreadyDelivered = isOpening ? c.openingDeliveredByPlayer : c.closingDeliveredByPlayer;
+    const playerUtterance = [...c.courtTranscript]
+      .reverse()
+      .find(
+        (u) =>
+          u.stage === c.currentStage &&
+          u.speakerRole === 'PLAYER_COUNSEL' &&
+          u.isAdvocacyOnly
+      );
+
+    return `
+      <div>
+        <div class="chamber-card" style="border-color:var(--accent-brass);">
+          <span class="badge badge-brass">${isOpening ? 'Assize Opening Address' : 'Final Closing Speech to the Bench'}</span>
+          <h2 style="font-size:1.45rem;margin:0.35rem 0;">${
+            isOpening
+              ? 'Deliver Your Opening Address'
+              : 'Deliver Your Final Spoken Closing Argument'
+          }</h2>
+          <p style="font-size:0.9rem;color:var(--text-secondary);margin:0 0 0.75rem;">
+            ${
+              isOpening
+                ? 'Outline your case theory concisely into your microphone. Remember Assize Code § 5: speeches frame your advocacy, while proof requires Admitted Exhibits and Sworn Testimony.'
+                : 'Speak naturally into your microphone. Synthesize the Admitted Exhibits and Sworn Testimony against the statutory elements. You may correct speech-recognition mishearings before locking.'
+            }
+          </p>
+
+          ${
+            c.notebook.closingPrepNotes
+              ? `<div style="padding:0.65rem;background:rgba(255,255,255,0.04);border-radius:var(--radius-sm);margin-bottom:0.75rem;font-size:0.86rem;">
+                  <strong>Your Notebook Prep Notes:</strong><br/>${esc(c.notebook.closingPrepNotes)}
+                 </div>`
+              : ''
+          }
+
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.7rem;">
+            ${
+              !state.monologueRecording
+                ? `<button id="btn-start-monologue-mic" class="btn btn-crimson" style="flex:1;" type="button">● Record Speech via Microphone</button>`
+                : `<button id="btn-stop-monologue-mic" class="btn btn-brass" style="flex:1;" type="button">■ Stop &amp; Transcribe Speech</button>`
+            }
+          </div>
+
+          <label style="display:block;font-size:0.82rem;color:var(--text-muted);margin-bottom:0.25rem;" for="textarea-monologue">
+            Spoken Transcript / Accessible Speech Draft (Review before submitting to the Record):
+          </label>
+          <textarea id="textarea-monologue" class="textarea-field" rows="6" placeholder="Your transcribed speech appears here as you speak (or type directly in silent/accessibility mode)…">${esc(
+            state.monologueDraftText || (alreadyDelivered ? playerUtterance?.text || '' : '')
+          )}</textarea>
+
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.75rem;">
+            ${
+              !alreadyDelivered
+                ? `<button id="btn-deliver-closing" class="btn btn-brass btn-block" type="button">
+                    Deliver ${isOpening ? 'Opening Address' : 'Closing Argument'} to Court Record
+                  </button>`
+                : playerUtterance
+                  ? `<button type="button" class="btn btn-compact" data-fix-stt="${esc(playerUtterance.utteranceId)}">Fix STT Mishearing on Delivered Speech</button>`
+                  : ''
+            }
+          </div>
+        </div>
+
+        ${
+          isClosing && c.opponentClosingTranscript
+            ? `
+          <div class="chamber-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
+              <span class="badge badge-crimson">Opposing Counsel Closing Reply</span>
+              <span style="font-size:0.8rem;color:var(--text-muted);">Recorded as Advocacy</span>
+            </div>
+            ${
+              c.opponentClosingAudioUrl
+                ? `<audio controls preload="none" src="${esc(c.opponentClosingAudioUrl)}" style="width:100%;margin-bottom:0.6rem;"></audio>`
+                : ''
+            }
+            <p style="white-space:pre-wrap;font-size:0.95rem;margin:0 0 0.85rem;">${esc(c.opponentClosingTranscript)}</p>
+            <button id="btn-request-verdict" class="btn btn-brass btn-block" type="button">
+              Conclude Hearing &amp; Request Blind Judicial Verdict →
+            </button>
+          </div>
+        `
+            : ''
+        }
+
+        ${
+          isOpening && c.openingDeliveredByPlayer
+            ? `
+          <button id="btn-proceed-crown-case" class="btn btn-brass btn-block" type="button">
+            Proceed to Crown Case Witness Examination →
+          </button>
+        `
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  // Witness Interrogation & Examination Deck
+  const relevantTranscript = isPrep
+    ? c.interviews.find((i) => i.characterId === activeChar.characterId)?.utterances || []
+    : c.courtTranscript;
+
+  const tSearch = state.transcriptSearch.trim().toLowerCase();
+  const visibleUtterances = tSearch
+    ? relevantTranscript.filter((u) =>
+        `${u.speakerName} ${u.text} ${u.referencedEvidenceIds.join(' ')}`
+          .toLowerCase()
+          .includes(tSearch)
+      )
+    : relevantTranscript;
+
+  return `
+    <div>
+      <div class="chamber-card" style="padding:0.85rem;">
+        <div style="font-family:var(--font-mono);font-size:0.75rem;color:var(--accent-brass);margin-bottom:0.4rem;">
+          ${isPrep ? 'SELECT PARTICIPANT FOR PRE-TRIAL INTERVIEW' : 'CALL OR QUESTION WITNESS IN THE BOX'}
+        </div>
+        <div class="chip-scroll-row" style="margin-bottom:0.4rem;">
+          ${callableCast
+            .map((m) => {
+              const isSelected = activeChar.characterId === m.characterId;
+              const lockedPre = isPrep && !m.canInterviewPreTrial;
+              return `
+                <button
+                  type="button"
+                  class="filter-chip ${isSelected ? 'active' : ''}"
+                  data-pick-char="${esc(m.characterId)}"
+                  title="${esc(m.preTrialAccessReason)}"
+                >
+                  ${lockedPre ? '🔒 ' : ''}${esc(m.fullName)} (${esc(m.courtRole === 'CLIENT_ACCUSED' ? 'Accused' : m.calledBy)})
+                </button>
+              `;
+            })
+            .join('')}
+        </div>
+        <div style="font-size:0.84rem;color:var(--text-secondary);">
+          <strong>${esc(activeChar.fullName)}</strong> — ${esc(activeChar.titleOrOccupation)} ·
+          <span>${esc(isPrep ? activeChar.preTrialAccessReason : activeChar.demeanorSummary)}</span>
+        </div>
+        ${
+          isExam && c.activeWitnessId !== activeChar.characterId
+            ? `<button id="btn-call-selected-witness" data-char-id="${esc(activeChar.characterId)}" class="btn btn-brass btn-block" style="margin-top:0.65rem;" type="button">
+                Call ${esc(activeChar.fullName)} to the Witness Box (${activeChar.calledBy === c.playerRole ? 'Direct Examination' : 'Cross-Examination'})
+               </button>`
+            : ''
+        }
+      </div>
+
+      <div class="voice-control-deck">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
+          <div>
+            <span class="badge ${audioCtrl.liveCallOpen ? 'badge-admitted' : ''}">${esc(state.voiceCallStatus)}</span>
+            ${
+              state.lastAudioLatencyMs !== null
+                ? `<span class="badge">Voice ${state.lastAudioLatencyMs}ms</span>`
+                : ''
+            }
+            ${
+              state.lastAvatarLatencyMs !== null
+                ? `<span class="badge badge-brass">Avatar ${state.lastAvatarLatencyMs}ms</span>`
+                : ''
+            }
+          </div>
+          <label style="font-size:0.82rem;display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;">
+            <input id="chk-avatar-video" type="checkbox" ${audioCtrl.avatarVideoEnabled ? 'checked' : ''} />
+            Live Face Video
+          </label>
+        </div>
+        <p style="font-size:0.84rem;color:var(--text-secondary);margin:0.4rem 0 0;">
+          ${esc(state.voiceCallDetail)}
+          ${state.shownExhibitInCall ? ` · On Lectern: <strong>${esc(state.shownExhibitInCall)}</strong>` : ''}
+        </p>
+
+        <div class="voice-btn-grid">
+          ${
+            !audioCtrl.liveCallOpen
+              ? `<button id="btn-mic-toggle" class="btn btn-brass" style="grid-column:span 2;" type="button" ${
+                  (isPrep && !activeChar.canInterviewPreTrial) ||
+                  (isExam && c.activeWitnessId !== activeChar.characterId)
+                    ? 'disabled'
+                    : ''
+                }>
+                  🎙 Start Live Voice &amp; Witness Session
+                 </button>`
+              : `
+                <button id="btn-mic-mute" class="btn ${audioCtrl.micMuted ? 'btn-crimson' : ''}" type="button">
+                  ${audioCtrl.micMuted ? 'Unmute Mic' : 'Mute Mic'}
+                </button>
+                <button id="btn-interrupt-witness" class="btn" type="button">Interrupt / Barge-In</button>
+                <button id="btn-toggle-ptt-mode" class="btn btn-compact" type="button">
+                  Mode: ${audioCtrl.pushToTalkMode ? 'Hold-to-Speak' : 'Patient Auto'}
+                </button>
+                <button id="btn-end-voice-call" class="btn btn-crimson btn-compact" type="button">End Call</button>
+                ${
+                  audioCtrl.pushToTalkMode
+                    ? `<button id="btn-ptt-hold" class="btn btn-brass" style="grid-column:span 2;" type="button">Hold While Speaking Question</button>`
+                    : ''
+                }
+              `
+          }
+        </div>
+
+        ${
+          state.avatarVideoState === 'MUTED'
+            ? `<button id="btn-unmute-avatar" class="btn btn-brass btn-compact btn-block" style="margin-top:0.5rem;" type="button">🔊 Tap to Unmute Live Witness Video Audio</button>`
+            : ''
+        }
+
+        ${
+          isExam && c.activeWitnessId
+            ? `
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.7rem;padding-top:0.7rem;border-top:1px solid var(--border-subtle);">
+            <button id="btn-objection" class="btn btn-crimson btn-compact" style="flex:1;" type="button">Raise Objection!</button>
+            <button id="btn-opponent-cross" class="btn btn-compact" style="flex:1;" type="button">Let Opposing KC Question</button>
+          </div>
+        `
+            : ''
+        }
+      </div>
+
+      <!-- Accessible Text Interrogation & Outage Fallback -->
+      <form id="form-text-question" class="chamber-card" style="padding:0.8rem;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.45rem;">
+          <label for="input-text-question" style="font-size:0.76rem;font-family:var(--font-mono);color:var(--text-muted);">
+            TEXT / ACCESSIBILITY QUESTION FALLBACK
+          </label>
+          <select id="select-confront-exhibit" class="select-field" style="width:auto;max-width:100%;min-height:34px;padding:0.2rem 0.5rem;font-size:0.8rem;">
+            <option value="">Optional: Put Exhibit…</option>
+            ${c.dossier
+              .map(
+                (d) =>
+                  `<option value="${esc(d.evidenceId)}" ${
+                    state.shownExhibitInCall === d.evidenceId ? 'selected' : ''
+                  }>${esc(d.evidenceId)}: ${esc(d.title.slice(0, 26))}</option>`
+              )
+              .join('')}
+          </select>
+        </div>
+        <div style="display:flex;gap:0.45rem;">
+          <input
+            id="input-text-question"
+            class="input-field"
+            type="text"
+            placeholder="Ask ${esc(activeChar.fullName)} a question…"
+            ${
+              (isPrep && !activeChar.canInterviewPreTrial) ||
+              (isExam && c.activeWitnessId !== activeChar.characterId)
+                ? 'disabled'
+                : ''
+            }
+          />
+          <button id="btn-send-text-q" class="btn btn-brass btn-compact" type="submit" ${
+            (isPrep && !activeChar.canInterviewPreTrial) ||
+            (isExam && c.activeWitnessId !== activeChar.characterId)
+              ? 'disabled'
+              : ''
+          }>Ask</button>
+        </div>
+      </form>
+
+      <!-- Verbatim Speaker-Attributed Transcript -->
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin:0.8rem 0 0.45rem;">
+        <h3 style="font-size:1.15rem;">${isPrep ? 'Verbatim Interview Record' : 'Official Courtroom Transcript'}</h3>
+        <input
+          id="input-transcript-search"
+          class="input-field"
+          style="max-width:190px;min-height:36px;padding:0.3rem 0.6rem;font-size:0.83rem;"
+          type="search"
+          placeholder="Filter transcript…"
+          value="${esc(state.transcriptSearch)}"
+        />
+      </div>
+
+      <div class="transcript-feed">
+        ${
+          visibleUtterances.length === 0
+            ? `<div class="chamber-card"><p style="margin:0;color:var(--text-muted);font-size:0.88rem;">No recorded turns yet. Start a live microphone call or send a question above.</p></div>`
+            : visibleUtterances
+                .slice()
+                .reverse()
+                .map(
+                  (u) => `
+                <div class="utterance-card ${u.speakerRole === 'PLAYER_COUNSEL' ? 'player' : ''} ${u.struckFromRecord ? 'struck' : ''}">
+                  <div class="utterance-header">
+                    <span>#${u.sequenceNumber} · <strong>${esc(u.speakerName)}</strong> ${u.isAdvocacyOnly ? '(ADVOCACY)' : ''}</span>
+                    <span>
+                      ${u.struckFromRecord ? '<strong style="color:#e57373;">STRUCK</strong>' : ''}
+                      ${
+                        u.speakerRole === 'PLAYER_COUNSEL' && !c.verdict
+                          ? `<button type="button" class="btn btn-compact" style="min-height:26px;padding:0.1rem 0.45rem;font-size:0.72rem;" data-fix-stt="${esc(u.utteranceId)}">Fix STT</button>`
+                          : ''
+                      }
+                    </span>
+                  </div>
+                  <div style="font-size:0.94rem;">${esc(u.text)}</div>
+                  ${
+                    u.referencedEvidenceIds.length
+                      ? `<div style="margin-top:0.3rem;display:flex;gap:0.3rem;flex-wrap:wrap;">
+                          ${u.referencedEvidenceIds
+                            .map(
+                              (eid) =>
+                                `<button type="button" class="badge badge-brass" style="cursor:pointer;" data-jump-doc="${esc(eid)}">${esc(eid)}</button>`
+                            )
+                            .join('')}
+                         </div>`
+                      : ''
+                  }
+                </div>
+              `
+                )
+                .join('')
+        }
+      </div>
+
+      ${
+        c.currentStage === 'TRIAL_PROSECUTION_CASE'
+          ? `
+        <div style="margin-top:0.85rem;">
+          <button class="btn btn-brass btn-block" type="button" data-goto-stage="TRIAL_DEFENCE_CASE">
+            Rest Crown Case Examination → Proceed to Defence Case
+          </button>
+        </div>
+      `
+          : c.currentStage === 'TRIAL_DEFENCE_CASE'
+            ? `
+        <div style="margin-top:0.85rem;">
+          <button class="btn btn-brass btn-block" type="button" data-goto-stage="TRIAL_CLOSING">
+            Rest Defence Case → Proceed to Final Closing Speeches
+          </button>
+        </div>
+      `
+            : ''
+      }
+    </div>
+  `;
+}
+
+function renderNotebookTab(c: CasePublic): string {
+  return `
+    <div>
+      <div class="chamber-card">
+        <span class="badge badge-brass">Confidential Counsel Workproduct</span>
+        <h2 style="font-size:1.35rem;margin:0.35rem 0 0.2rem;">Private Case Theory &amp; Closing Prep</h2>
+        <p style="font-size:0.84rem;color:var(--text-muted);margin:0 0 0.7rem;">
+          Strictly private to your Chambers. Never visible to Opposing Counsel or the Presiding Judge.
+        </p>
+
+        <label style="display:block;font-size:0.83rem;margin-bottom:0.25rem;" for="nb-theory">Working Case Theory &amp; Contradictions:</label>
+        <textarea id="nb-theory" class="textarea-field" placeholder="Assemble your factual hypothesis, witness credibility notes, and burden analysis…">${esc(
+          c.notebook.caseTheorySummary
+        )}</textarea>
+
+        <label style="display:block;font-size:0.83rem;margin:0.7rem 0 0.25rem;" for="nb-closing">Closing Speech Outline (Visible while recording your Final Speech):</label>
+        <textarea id="nb-closing" class="textarea-field" placeholder="Key admitted exhibits to cite and statutory doubts/proofs to press…">${esc(
+          c.notebook.closingPrepNotes
+        )}</textarea>
+
+        <button id="btn-save-notebook" class="btn btn-brass btn-block" style="margin-top:0.7rem;" type="button">
+          Save Private Notebook
+        </button>
+      </div>
+
+      <div class="chamber-card">
+        <h3 style="font-size:1.2rem;margin-bottom:0.5rem;">Proposed Timeline Hypothesis</h3>
+        <form id="form-add-timeline" style="display:grid;grid-template-columns:110px 1fr;gap:0.45rem;margin-bottom:0.75rem;">
+          <input id="tl-time" class="input-field" placeholder="e.g. 21:18" required />
+          <input id="tl-desc" class="input-field" placeholder="Event &amp; Exhibit ID (e.g. DOC-105 drift)" required />
+          <button class="btn btn-compact" style="grid-column:span 2;" type="submit">+ Add Timeline Anchor</button>
+        </form>
+        <div style="display:flex;flex-direction:column;gap:0.45rem;">
+          ${
+            c.notebook.timelineEntries.length === 0
+              ? `<p style="margin:0;font-size:0.85rem;color:var(--text-muted);">No timeline anchors pinned yet.</p>`
+              : c.notebook.timelineEntries
+                  .map(
+                    (te) => `
+                  <div style="padding:0.55rem 0.7rem;background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);display:flex;justify-content:space-between;gap:0.5rem;">
+                    <div>
+                      <strong style="font-family:var(--font-mono);color:var(--accent-brass);">${esc(te.inWorldTime)}</strong> — ${esc(te.description)}
+                    </div>
+                    <button type="button" class="btn btn-compact" style="min-height:28px;padding:0.1rem 0.45rem;" data-del-tl="${esc(te.entryId)}">✕</button>
+                  </div>
+                `
+                  )
+                  .join('')
+          }
+        </div>
+      </div>
+
+      <div class="chamber-card">
+        <h3 style="font-size:1.2rem;margin-bottom:0.5rem;">Pinned Exhibit Notes (${c.notebook.annotations.length})</h3>
+        ${
+          c.notebook.annotations.length === 0
+            ? `<p style="margin:0;font-size:0.85rem;color:var(--text-muted);">Open any document in Dossier and tap "+ Pin Note" to attach clue annotations.</p>`
+            : c.notebook.annotations
+                .map(
+                  (an) => `
+                <div style="padding:0.6rem;background:var(--bg-panel);border-left:3px solid var(--accent-brass);margin-bottom:0.45rem;border-radius:0 var(--radius-sm) var(--radius-sm) 0;">
+                  <div style="font-family:var(--font-mono);font-size:0.76rem;color:var(--accent-brass-strong);">
+                    <button type="button" class="badge badge-brass" style="cursor:pointer;" data-jump-doc="${esc(an.evidenceId)}">${esc(an.evidenceId)}</button>
+                    ${an.argumentTag ? ` · ${esc(an.argumentTag)}` : ''}
+                  </div>
+                  <div style="font-size:0.9rem;margin-top:0.25rem;">${esc(an.noteText)}</div>
+                </div>
+              `
+                )
+                .join('')
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderDocketAndVerdictTab(c: CasePublic): string {
+  const admitted = c.dossier.filter((d) => d.exhibitStatus === 'ADMITTED');
+  const excluded = c.dossier.filter((d) => d.exhibitStatus === 'EXCLUDED');
+  const swornCount = c.courtTranscript.filter((u) => !u.struckFromRecord && !u.isAdvocacyOnly).length;
+
+  return `
+    <div>
+      ${
+        c.verdict
+          ? `
+        <section class="vellum-sheet" style="margin-top:0;margin-bottom:1rem;border:2px solid var(--accent-brass);">
+          <div class="vellum-meta" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.4rem;">
+            <span><strong>IN THE HIGH COURT OF ASSIZE OF NEW ALBION</strong></span>
+            <span>IMMUTABLE LOCK · ${esc(c.verdict.provider.toUpperCase())} (${esc(c.verdict.model)})</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.6rem;">
+            <h2 style="font-size:1.7rem;">VERDICT: ${esc(c.verdict.verdict.replace('_', ' '))}</h2>
+            <span class="badge ${c.verdict.playerSucceeded ? 'badge-admitted' : 'badge-excluded'}" style="font-size:0.86rem;padding:0.35rem 0.7rem;">
+              ${c.verdict.playerSucceeded ? 'COUNSEL SUCCEEDED' : 'COUNSEL DEFEATED'}
+            </span>
+          </div>
+          <p style="font-weight:700;font-size:1.05rem;margin:0 0 0.7rem;">${esc(c.verdict.headlineSummary)}</p>
+
+          ${
+            c.verdict.spokenAudioUrl
+              ? `<div style="margin-bottom:0.85rem;padding:0.6rem;background:var(--bg-vellum-alt);border-radius:var(--radius-sm);">
+                  <div style="font-family:var(--font-mono);font-size:0.75rem;margin-bottom:0.25rem;">SPOKEN JUDGMENT — ${esc(c.verdict.presidingJudgeName)}</div>
+                  <audio controls preload="auto" src="${esc(c.verdict.spokenAudioUrl)}" style="width:100%;"></audio>
+                 </div>`
+              : ''
+          }
+
+          <div style="font-size:0.92rem;margin-bottom:0.75rem;">
+            <strong>Standard Applied:</strong> ${esc(c.verdict.burdenAndStandardApplied)}
+          </div>
+
+          <div class="vellum-body" style="margin-bottom:0.9rem;">${esc(c.verdict.fullWrittenJudgment)}</div>
+
+          <div style="font-size:0.9rem;border-top:1px solid rgba(0,0,0,0.18);padding-top:0.7rem;">
+            <strong>Cited Admitted Record Weight:</strong>
+            <ul style="padding-left:1.2rem;margin:0.35rem 0;">
+              ${c.verdict.evidentiaryWeightAnalysis
+                .map(
+                  (cite) =>
+                    `<li><strong>[${esc(cite.itemType)} ${esc(cite.itemId)}]</strong>: ${esc(cite.significance)}</li>`
+                )
+                .join('')}
+            </ul>
+            <div style="font-family:var(--font-mono);font-size:0.74rem;color:var(--ink-vellum-muted);margin-top:0.5rem;">
+              Court Record SHA-256: ${esc(c.verdict.inputRecordHash.slice(0, 24))}…
+            </div>
+          </div>
+
+          ${
+            !state.postVerdictReveal
+              ? `<button id="btn-unseal-truth" class="btn btn-crimson btn-block" style="margin-top:1rem;" type="button">
+                  🔓 Break Wax Seal &amp; Reveal What Objectively Happened
+                 </button>`
+              : ''
+          }
+        </section>
+      `
+          : ''
+      }
+
+      ${
+        state.postVerdictReveal
+          ? `
+        <section class="chamber-card" style="border-color:var(--accent-crimson);">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.5rem;">
+            <span class="badge badge-crimson">UNSEALED TRUTH VAULT</span>
+            <span class="badge badge-brass">${esc(state.postVerdictReveal.verdictVsTruthOutcome.replace(/_/g, ' '))}</span>
+          </div>
+          <h2 style="font-size:1.5rem;margin-bottom:0.45rem;">Verdict vs. Objective Reality</h2>
+          <p style="white-space:pre-wrap;font-size:0.95rem;">${esc(state.postVerdictReveal.objectiveNarrativeSummary)}</p>
+
+          <h3 style="font-size:1.15rem;margin:0.9rem 0 0.4rem;">Where Court Record Differed From Truth</h3>
+          <ul style="padding-left:1.2rem;font-size:0.9rem;color:var(--text-secondary);">
+            ${state.postVerdictReveal.whereCourtDifferedFromTruth.map((w) => `<li>${esc(w)}</li>`).join('')}
+          </ul>
+
+          <h3 style="font-size:1.15rem;margin:0.9rem 0 0.4rem;">Witness Deception &amp; Mistake Audit</h3>
+          <div style="display:flex;flex-direction:column;gap:0.45rem;">
+            ${state.postVerdictReveal.witnessTruthBreakdown
+              .map(
+                (wb) => `
+              <div style="padding:0.6rem;background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);font-size:0.88rem;">
+                <div style="display:flex;justify-content:space-between;">
+                  <strong>${esc(wb.characterName)}</strong>
+                  <span class="badge">${esc(wb.wereTheyDeceptiveOrMistaken)}</span>
+                </div>
+                <div style="color:var(--text-secondary);margin-top:0.2rem;">${esc(wb.whatTheyHidOrMistook)}</div>
+                <div style="font-size:0.8rem;color:var(--text-muted);margin-top:0.15rem;">Your handling: ${esc(wb.howPlayerHandledThem)}</div>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+
+          <h3 style="font-size:1.15rem;margin:0.9rem 0 0.4rem;">Evidence Discovery Audit</h3>
+          <div style="display:flex;flex-direction:column;gap:0.4rem;">
+            ${state.postVerdictReveal.crucialEvidenceAudit
+              .map(
+                (ea) => `
+              <div style="padding:0.55rem;background:var(--bg-panel);border-radius:var(--radius-sm);font-size:0.85rem;">
+                <strong>${esc(ea.evidenceId)}: ${esc(ea.title)}</strong>
+                <span class="badge" style="margin-left:0.35rem;">${esc(ea.trueRoleInCase)}</span>
+                <span class="badge ${ea.wasAdmittedInCourt ? 'badge-admitted' : ''}" style="margin-left:0.25rem;">${ea.wasAdmittedInCourt ? 'Admitted' : ea.wasExaminedByPlayer ? 'Read Only' : 'Unread'}</span>
+                <div style="color:var(--text-secondary);margin-top:0.2rem;">${esc(ea.impactNote)}</div>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.5rem;margin-top:1.1rem;">
+            <button id="btn-postgame-new-case" class="btn btn-brass" style="grid-column:span 2;" type="button">
+              Compile Fresh Next Case (3 Consultations) →
+            </button>
+            <button type="button" class="btn btn-compact" data-replay-case="${esc(c.caseId)}" data-replay-role="${esc(c.playerRole)}">Replay Same Role</button>
+            <button type="button" class="btn btn-compact" data-replay-case="${esc(c.caseId)}" data-replay-role="${c.playerRole === 'DEFENCE' ? 'PROSECUTION' : 'DEFENCE'}">Replay Opposite Role</button>
+          </div>
+        </section>
+      `
+          : ''
+      }
+
+      <!-- Admitted Court Record Projection Summary -->
+      <div class="chamber-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
+          <h3 style="font-size:1.25rem;">Closed Court Record (What the Blind Judge Sees)</h3>
+          <span class="badge badge-admitted">${admitted.length} Admitted · ${swornCount} Sworn Turns</span>
+        </div>
+        <p style="font-size:0.84rem;color:var(--text-secondary);margin:0 0 0.65rem;">
+          Assize Code § 2: Only items listed below as ADMITTED plus non-struck courtroom testimony enter the Presiding Judge’s isolated deliberation. Excluded (${excluded.length}) and untendered files are physically omitted.
+        </p>
+        ${
+          admitted.length === 0
+            ? `<p style="font-size:0.88rem;color:var(--accent-amber-warn);margin:0 0 0.6rem;">No exhibits admitted yet. Tender key exhibits during Witness Examination!</p>`
+            : `<div style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.7rem;">
+                ${admitted
+                  .map(
+                    (a) =>
+                      `<button type="button" class="badge badge-admitted" style="cursor:pointer;padding:0.3rem 0.6rem;" data-jump-doc="${esc(a.evidenceId)}">✓ ${esc(a.evidenceId)}: ${esc(a.title.slice(0, 30))}</button>`
+                  )
+                  .join('')}
+               </div>`
+        }
+
+        ${
+          !c.verdict
+            ? `
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.5rem;">
+            ${
+              c.currentStage === 'PREPARATION' || c.currentStage === 'BRIEFING'
+                ? `<button id="btn-convene-court" class="btn btn-brass btn-block" type="button">Convene Assize Trial (Enter Courtroom) →</button>`
+                : ''
+            }
+            ${
+              c.currentStage === 'TRIAL_OPENING'
+                ? `<button class="btn btn-brass btn-compact" type="button" data-goto-stage="TRIAL_PROSECUTION_CASE">Advance to Crown Case →</button>`
+                : ''
+            }
+            ${
+              c.currentStage === 'TRIAL_PROSECUTION_CASE'
+                ? `<button class="btn btn-brass btn-compact" type="button" data-goto-stage="TRIAL_DEFENCE_CASE">Advance to Defence Case →</button>`
+                : ''
+            }
+            ${
+              c.currentStage === 'TRIAL_DEFENCE_CASE'
+                ? `<button class="btn btn-brass btn-compact" type="button" data-goto-stage="TRIAL_CLOSING">Advance to Closing Speeches →</button>`
+                : ''
+            }
+            ${
+              c.currentStage === 'TRIAL_CLOSING' || c.currentStage === 'VERDICT_DELIBERATION'
+                ? `<button id="btn-request-verdict-docket" class="btn btn-brass btn-block" type="button">Submit Admitted Record to Blind Judge for Verdict →</button>`
+                : ''
+            }
+          </div>
+        `
+            : ''
+        }
+      </div>
+
+      <!-- Senior Clerk Referee Panel (Guided Case 1 OR 3 Consultations on Case 2+) -->
+      <div class="chamber-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.4rem;">
+          <h3 style="font-size:1.2rem;">Senior Clerk Referee</h3>
+          ${
+            c.isGuidedTutorial && !c.hints.tutorialOptedOut
+              ? `<span class="badge badge-brass">Case 1 Guided Apprenticeship</span>`
+              : `<span class="badge badge-brass">${c.hints.remainingConsultations} / ${c.hints.maxConsultations} Investigative Consultations Left</span>`
+          }
+        </div>
+        <p style="font-size:0.84rem;color:var(--text-secondary);margin:0 0 0.65rem;">
+          ${
+            c.isGuidedTutorial && !c.hints.tutorialOptedOut
+              ? 'Full interactive coaching is active for Case 1 (zero deduction). Ask any investigative or procedural question below.'
+              : 'Consultations derive strictly from your disclosed files—pointing out unread angles or comparisons without knowing hidden truth. Available during Preparation only.'
+          }
+        </p>
+
+        ${
+          c.isGuidedTutorial
+            ? `<button id="btn-toggle-tutorial-opt" class="btn btn-compact" style="margin-bottom:0.65rem;" type="button">
+                ${c.hints.tutorialOptedOut ? 'Re-enable Guided Apprenticeship' : 'Experienced Lawyer: Minimize Tutorial Banner'}
+               </button>`
+            : ''
+        }
+
+        <form id="form-referee-consult" style="margin-bottom:0.75rem;">
+          <textarea id="input-consult-q" class="textarea-field" style="min-height:72px;" placeholder="${
+            c.isGuidedTutorial
+              ? 'Ask your pupil-master Clerk what to compare or examine next…'
+              : c.hints.activeConsultationId
+                ? 'Ask a follow-up clarification on your active topic (free) or start a new consultation topic…'
+                : 'Describe your investigative question (will prompt confirmation before spending 1 of 3 consultations)…'
+          }" ${
+            !c.isGuidedTutorial &&
+            c.currentStage !== 'PREPARATION' &&
+            c.currentStage !== 'BRIEFING'
+              ? 'disabled'
+              : ''
+          }></textarea>
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.45rem;">
+            ${
+              c.isGuidedTutorial && !c.hints.tutorialOptedOut
+                ? `<button class="btn btn-brass btn-compact" type="submit" data-consult-mode="GUIDED_TUTORIAL">Ask Apprentice Guide</button>`
+                : `
+                  ${
+                    c.hints.activeConsultationId
+                      ? `<button class="btn btn-compact" type="submit" data-consult-mode="CLARIFY_ACTIVE_TOPIC">Clarify Current Topic (0 Cost)</button>`
+                      : ''
+                  }
+                  <button class="btn btn-brass btn-compact" type="submit" data-consult-mode="START_NEW_TOPIC" ${
+                    c.hints.remainingConsultations <= 0 ||
+                    (c.currentStage !== 'PREPARATION' && c.currentStage !== 'BRIEFING')
+                      ? 'disabled'
+                      : ''
+                  }>New Investigative Consultation (Costs 1)</button>
+                `
+            }
+          </div>
+        </form>
+
+        ${c.hints.consultations
+          .slice()
+          .reverse()
+          .map(
+            (topic) => `
+            <div style="padding:0.65rem;background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);margin-bottom:0.5rem;">
+              <div style="font-family:var(--font-mono);font-size:0.74rem;color:var(--accent-brass);margin-bottom:0.3rem;">TOPIC: ${esc(topic.topicSummary)}</div>
+              ${topic.messages
+                .map(
+                  (m) => `
+                <div style="font-size:0.88rem;margin-bottom:0.35rem;">
+                  <strong>${m.sender === 'PLAYER' ? 'You' : 'Senior Clerk'}:</strong> ${esc(m.text)}
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          `
+          )
+          .join('')}
+
+        <hr style="border:none;border-top:1px solid var(--border-subtle);margin:0.85rem 0;" />
+        <form id="form-procedural-help">
+          <label for="input-proc-q" style="display:block;font-size:0.78rem;font-family:var(--font-mono);color:var(--text-muted);margin-bottom:0.3rem;">
+            UNLIMITED FREE PROCEDURAL &amp; ASSIZE RULES HELP
+          </label>
+          <div style="display:flex;gap:0.45rem;">
+            <input id="input-proc-q" class="input-field" placeholder="e.g. How do I authenticate an exhibit?" />
+            <button class="btn btn-compact" type="submit">Rules Help</button>
+          </div>
+        </form>
+        ${
+          state.proceduralHelpReply
+            ? `<div style="margin-top:0.55rem;padding:0.65rem;background:rgba(255,255,255,0.04);border-radius:var(--radius-sm);font-size:0.86rem;white-space:pre-wrap;">${esc(state.proceduralHelpReply)}</div>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderWorkspaceView(): string {
+  const c = state.currentCase;
+  if (!c) return renderArrivalView();
+
+  const char = getDisplayCharacter(c);
+  const backdrop = getActiveSceneBackdrop(c);
+  const admittedCount = c.dossier.filter((d) => d.exhibitStatus === 'ADMITTED').length;
+
+  return `
+    <div style="display:flex;flex-direction:column;min-height:100dvh;">
+      <header class="workspace-header">
+        <button id="btn-exit-chambers" class="btn btn-compact" style="padding:0.35rem 0.6rem;" type="button" aria-label="Return to Chambers">←</button>
+        <div class="header-title-col">
+          <div class="header-case-title">${esc(c.caseTitle)} ${c.isReplayMode ? '· [REPLAY]' : ''}</div>
+          <div class="header-meta-row">
+            <span class="badge badge-brass">${esc(c.playerRole)}</span>
+            <span class="badge">${esc(STAGE_LABELS[c.currentStage])}</span>
+            <span class="badge ${c.isGuidedTutorial ? 'badge-brass' : ''}">
+              ${c.isGuidedTutorial ? 'Guided' : `Hints ${c.hints.remainingConsultations}/3`}
+            </span>
+          </div>
+        </div>
+        <button id="btn-open-settings" class="btn btn-compact" style="padding:0.35rem 0.65rem;" type="button">
+          ${audioCtrl.mix.quietMode ? '🔇 Quiet' : '🔊 Audio'}
+        </button>
+      </header>
+
+      ${
+        state.guidedPrompt
+          ? `
+        <aside class="guided-banner" aria-label="Senior Clerk Apprenticeship Guidance">
+          <div class="guided-banner-head">
+            <span>⚖ ${esc(state.guidedPrompt.stepTitle)}</span>
+          </div>
+          <div style="color:var(--text-primary);margin-bottom:0.2rem;">${esc(state.guidedPrompt.guidanceText)}</div>
+          <div style="color:var(--accent-brass-strong);font-size:0.83rem;">Next: ${esc(state.guidedPrompt.suggestedNextAction)}</div>
+        </aside>
+      `
+          : ''
+      }
+
+      <div class="workspace-grid">
+        <!-- Upper Stage Theater (Inline Witness Box + Portrait Fallback) -->
+        <section
+          class="stage-theater ${state.theaterCollapsed ? 'collapsed' : ''}"
+          style="background-image:linear-gradient(180deg,rgba(14,11,8,0.55),rgba(14,11,8,0.88)),url('${esc(backdrop)}');"
+        >
+          <div class="witness-box-shell">
+            <div class="voice-ring-indicator">
+              <span class="mic-dot ${audioCtrl.liveCallOpen && !audioCtrl.micMuted ? 'live' : ''}"></span>
+              <span>${
+                audioCtrl.liveCallOpen
+                  ? audioCtrl.micMuted
+                    ? 'MIC MUTED'
+                    : 'LIVE MICROPHONE · LISTENING'
+                  : esc(char.courtRole.replace(/_/g, ' '))
+              }</span>
+            </div>
+
+            <div class="portrait-fallback-layer">
+              <img
+                class="portrait-img"
+                src="${esc(char.avatarConfig.fallbackPortraitUrl)}"
+                alt="${esc(char.fullName)}"
+              />
+            </div>
+
+            <div
+              id="talking-avatar-mount"
+              class="avatar-video-mount"
+              style="display:${state.avatarVideoState === 'LIVE' || state.avatarVideoState === 'MUTED' ? 'block' : 'none'};"
+            ></div>
+
+            <div class="live-caption-strip">
+              <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                ${(() => {
+                  const spkName = state.liveRollingSpeaker || char.fullName;
+                  const matchedMember = state.liveRollingSpeaker
+                    ? c.cast.find((m) => m.fullName === state.liveRollingSpeaker)
+                    : char;
+                  const roleTitle = matchedMember
+                    ? matchedMember.titleOrOccupation
+                    : spkName.includes('(You)')
+                      ? `${c.playerRole} Counsel`
+                      : char.titleOrOccupation;
+                  return `${esc(spkName)} · ${esc(roleTitle)}`;
+                })()}
+              </div>
+              <div class="live-caption-text">
+                ${esc(
+                  state.liveRollingText ||
+                    (c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION'
+                      ? 'Chambers Preparation — inspect dossier exhibits or begin a live pre-trial interview.'
+                      : c.verdict
+                        ? `Judgment locked: ${c.verdict.verdict.replace('_', ' ')}.`
+                        : c.activeWitnessId
+                          ? 'Sworn in the Witness Box — ready for your examination.'
+                          : 'Court in session — select an action below.')
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div class="theater-mini-bar">
+            <span style="font-size:0.8rem;color:var(--text-secondary);">
+              ${esc(char.fullName)} ${state.avatarVideoState === 'LIVE' ? '· Live Video' : '· Portrait View'}
+            </span>
+            <div style="display:flex;gap:0.4rem;">
+              ${
+                c.currentStage === 'PREPARATION'
+                  ? `<button id="btn-header-convene" class="btn btn-brass btn-compact" style="min-height:34px;padding:0.2rem 0.6rem;font-size:0.78rem;" type="button">Convene Trial →</button>`
+                  : ''
+              }
+              <button id="btn-collapse-theater" class="btn btn-compact" style="min-height:34px;padding:0.2rem 0.6rem;font-size:0.78rem;" type="button">
+                ${state.theaterCollapsed ? 'Show Court View' : 'Maximize Reader'}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Active Workspace Pane -->
+        <main class="workspace-pane">
+          ${
+            state.activeTab === 'DOSSIER'
+              ? renderDossierTab(c)
+              : state.activeTab === 'SPEAK'
+                ? renderSpeakTab(c)
+                : state.activeTab === 'NOTEBOOK'
+                  ? renderNotebookTab(c)
+                  : renderDocketAndVerdictTab(c)
+          }
+        </main>
+      </div>
+
+      <!-- Mobile Thumb-Zone Bottom Tab Bar -->
+      <nav class="bottom-tab-bar" aria-label="Lawyer Workspace Navigation">
+        <button id="tab-dossier" type="button" class="tab-btn ${state.activeTab === 'DOSSIER' ? 'active' : ''}" data-tab="DOSSIER">
+          <span>📁 Dossier</span>
+          <span style="font-family:var(--font-mono);font-size:0.68rem;">${c.notebook.readEvidenceIds.length}/${c.dossier.length}</span>
+        </button>
+        <button id="tab-speak" type="button" class="tab-btn ${state.activeTab === 'SPEAK' ? 'active' : ''}" data-tab="SPEAK">
+          <span>🎙 Speak</span>
+          <span style="font-family:var(--font-mono);font-size:0.68rem;">${audioCtrl.liveCallOpen ? 'LIVE' : 'Voice'}</span>
+        </button>
+        <button id="tab-notebook" type="button" class="tab-btn ${state.activeTab === 'NOTEBOOK' ? 'active' : ''}" data-tab="NOTEBOOK">
+          <span>✒ Notebook</span>
+          <span style="font-family:var(--font-mono);font-size:0.68rem;">${c.notebook.annotations.length + c.notebook.timelineEntries.length}</span>
+        </button>
+        <button id="tab-docket" type="button" class="tab-btn ${state.activeTab === 'DOCKET' ? 'active' : ''}" data-tab="DOCKET">
+          <span>⚖ Court</span>
+          <span style="font-family:var(--font-mono);font-size:0.68rem;">${c.verdict ? 'VERDICT' : `${admittedCount} Adm`}</span>
+        </button>
+      </nav>
+    </div>
+  `;
+}
+
+function renderModal(): string {
+  if (state.zoomedImageUrl) {
+    return `
+      <div class="modal-backdrop" id="lightbox-close" style="align-items:center;">
+        <div style="max-width:96vw;max-height:92dvh;text-align:center;">
+          <img src="${esc(state.zoomedImageUrl)}" alt="Zoomed Forensic Plate" style="max-width:95vw;max-height:82dvh;object-fit:contain;border-radius:var(--radius-sm);border:1px solid var(--accent-brass);" />
+          <div style="margin-top:0.6rem;">
+            <button type="button" class="btn btn-brass btn-compact" id="btn-close-zoom">Close Exhibit Plate</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (!state.activeModal) return '';
+
+  if (state.activeModal === 'PASSCODE') {
+    return `
+      <div class="modal-backdrop">
+        <form id="form-passcode" class="modal-sheet">
+          <h2 style="font-size:1.45rem;margin-bottom:0.4rem;">Chambers Private Access</h2>
+          <p style="font-size:0.9rem;color:var(--text-secondary);">Enter the personal Chambers Passcode to unlock live voice, Umpire compilation, and avatar sessions.</p>
+          <input id="input-passcode" type="password" class="input-field" placeholder="Access passcode…" required />
+          <button class="btn btn-brass btn-block" style="margin-top:0.75rem;" type="submit">Unlock Chambers</button>
+        </form>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'RULES') {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.7rem;">
+            <h2 style="font-size:1.5rem;">The New Albion Assize Code</h2>
+            <button type="button" class="btn btn-compact" data-close-modal="1">Close</button>
+          </div>
+          ${state.rules
+            .map(
+              (r) => `
+            <div style="margin-bottom:0.8rem;padding-bottom:0.75rem;border-bottom:1px solid var(--border-subtle);">
+              <div style="font-family:var(--font-mono);font-size:0.76rem;color:var(--accent-brass);">${esc(r.codeSection)} — ${esc(r.title)}</div>
+              <div style="font-size:0.92rem;margin:0.2rem 0;">${esc(r.summary)}</div>
+              <div style="font-size:0.84rem;color:var(--text-secondary);"><em>In practice:</em> ${esc(r.practicalEffect)}</div>
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'SETTINGS') {
+    const provEntries = Object.entries(state.providers);
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.7rem;">
+            <h2 style="font-size:1.45rem;">Audio Mix &amp; Live Service Status</h2>
+            <button type="button" class="btn btn-compact" data-close-modal="1">Done</button>
+          </div>
+
+          <div style="margin-bottom:1rem;">
+            <label style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.6rem;">
+              <span><strong>Quiet Mode</strong> (Mute all audio &amp; ambience)</span>
+              <input id="chk-quiet-mode" type="checkbox" ${audioCtrl.mix.quietMode ? 'checked' : ''} />
+            </label>
+            <label style="display:block;font-size:0.85rem;margin-bottom:0.45rem;">
+              Voice Volume (${Math.round(audioCtrl.mix.voiceVolume * 100)}%)
+              <input id="rng-voice-vol" type="range" min="0" max="100" value="${Math.round(audioCtrl.mix.voiceVolume * 100)}" style="width:100%;" />
+            </label>
+            <label style="display:block;font-size:0.85rem;">
+              Chambers Ambience (${Math.round(audioCtrl.mix.ambienceVolume * 100)}%)
+              <input id="rng-amb-vol" type="range" min="0" max="50" value="${Math.round(audioCtrl.mix.ambienceVolume * 100)}" style="width:100%;" />
+            </label>
+          </div>
+
+          <h3 style="font-size:1.15rem;margin-bottom:0.4rem;">Authorized Live Providers</h3>
+          <div style="display:flex;flex-direction:column;gap:0.35rem;margin-bottom:0.9rem;">
+            ${provEntries
+              .map(
+                ([k, v]) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:0.45rem 0.6rem;background:var(--bg-elevated);border-radius:var(--radius-sm);font-size:0.84rem;">
+                <span><strong>${esc(k)}</strong> ${v.pinnedModel ? `· <span style="color:var(--text-muted);">${esc(v.pinnedModel)}</span>` : ''}</span>
+                <span class="badge ${v.configured ? 'badge-admitted' : 'badge-excluded'}">${v.configured ? 'ACTIVE' : 'UNSET'}</span>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+
+          <details>
+            <summary style="cursor:pointer;font-size:0.86rem;color:var(--accent-brass);">Server Provider Vault (Paste .env keys over HTTPS if deploying to fresh Cloud Run)</summary>
+            <form id="form-vault-env" style="margin-top:0.55rem;">
+              <textarea id="textarea-vault-env" class="textarea-field" rows="4" placeholder="OPENAI_API_KEY=...\nANTHROPIC_API_KEY=...\nTALKINGAVATAR_API_KEY=...\nFISH_API_KEY=..."></textarea>
+              <button class="btn btn-brass btn-compact btn-block" style="margin-top:0.45rem;" type="submit">Encrypt &amp; Save Server Keys</button>
+            </form>
+          </details>
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'TENDER_EXHIBIT' && state.currentCase) {
+    const doc = state.currentCase.dossier.find((d) => d.evidenceId === state.modalTargetEvidenceId);
+    return `
+      <div class="modal-backdrop">
+        <form id="form-tender-exhibit" class="modal-sheet">
+          <h2 style="font-size:1.4rem;margin-bottom:0.35rem;">Tender Exhibit ${esc(doc?.evidenceId)}</h2>
+          <p style="font-size:0.88rem;color:var(--text-secondary);margin:0 0 0.65rem;">
+            <strong>${esc(doc?.title)}</strong><br/>
+            Authentication Rule: ${
+              doc?.authenticityRequirement === 'AGREED_DISCLOSURE'
+                ? 'Agreed Disclosure — admissible upon stating relevance to an element in issue.'
+                : 'Requires an authenticating witness with personal knowledge in the Witness Box (Assize Code § 3).'
+            }
+          </p>
+          <label for="input-foundation" style="display:block;font-size:0.83rem;margin-bottom:0.25rem;">State Relevance &amp; Foundation to the Bench:</label>
+          <textarea id="input-foundation" class="textarea-field" required>My Lady, we tender ${esc(doc?.evidenceId)} (${esc(doc?.title)}) on agreed provenance as directly probative of the timeline and statutory elements.</textarea>
+          <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+            <button type="button" class="btn" data-close-modal="1">Cancel</button>
+            <button type="submit" class="btn btn-verdigris" style="flex:1;">Submit Exhibit to Court Record</button>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'RAISE_OBJECTION') {
+    return `
+      <div class="modal-backdrop">
+        <form id="form-raise-objection" class="modal-sheet">
+          <h2 style="font-size:1.4rem;margin-bottom:0.4rem;">Raise Courtroom Objection</h2>
+          <label for="sel-obj-ground" style="display:block;font-size:0.83rem;margin-bottom:0.25rem;">Assize Code Ground:</label>
+          <select id="sel-obj-ground" class="select-field" style="margin-bottom:0.65rem;">
+            <option value="SPECULATION">Speculation Outside Personal Knowledge (§ 4)</option>
+            <option value="LEADING_ON_DIRECT">Leading Witness on Direct Examination (§ 4)</option>
+            <option value="MISSTATES_THE_RECORD">Misstates the Admitted Record (§ 4)</option>
+            <option value="ASSUMES_FACTS_NOT_IN_EVIDENCE">Assumes Facts Not in Evidence (§ 2)</option>
+            <option value="LACKS_FOUNDATION_OR_PROVENANCE">Lacks Foundation or Provenance (§ 3)</option>
+            <option value="HARASSMENT_OR_BADGERING">Badgering or Argumentative (§ 4)</option>
+          </select>
+          <label for="input-obj-arg" style="display:block;font-size:0.83rem;margin-bottom:0.25rem;">Submission to Presiding Bench:</label>
+          <textarea id="input-obj-arg" class="textarea-field" required>My Lady, my learned friend’s question invites improper conjecture contrary to Assize Code § 4.</textarea>
+          <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+            <button type="button" class="btn" data-close-modal="1">Withdraw</button>
+            <button type="submit" class="btn btn-crimson" style="flex:1;">Stand &amp; Object</button>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'CONFIRM_CONSULTATION' && state.currentCase) {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <h2 style="font-size:1.4rem;margin-bottom:0.4rem;">Spend 1 Investigative Consultation?</h2>
+          <p style="font-size:0.92rem;color:var(--text-secondary);">
+            You have <strong>${state.currentCase.hints.remainingConsultations} of 3</strong> consultations remaining for this case. Confirming will deduct 1 consultation (and allow up to 2 free follow-up clarifications on this same topic). If a service error occurs, nothing is deducted.
+          </p>
+          <div style="display:flex;gap:0.5rem;margin-top:0.85rem;">
+            <button type="button" class="btn" data-close-modal="1">Cancel (Keep ${state.currentCase.hints.remainingConsultations})</button>
+            <button type="button" id="btn-confirm-spend-consult" class="btn btn-brass" style="flex:1;">Confirm &amp; Consult Clerk</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'FIX_STT_TYPO') {
+    return `
+      <div class="modal-backdrop">
+        <form id="form-fix-stt" class="modal-sheet">
+          <h2 style="font-size:1.35rem;margin-bottom:0.35rem;">Correct Speech-Recognition Mishearing</h2>
+          <p style="font-size:0.85rem;color:var(--text-secondary);">
+            Fix misheard names, numbers, or exhibit IDs (e.g. "dock one zero two" → "DOC-102"). Substantive rewrites exceeding word-similarity bounds are rejected.
+          </p>
+          <textarea id="input-stt-fix" class="textarea-field" rows="5" required>${esc(state.modalSttDraft)}</textarea>
+          <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+            <button type="button" class="btn" data-close-modal="1">Cancel</button>
+            <button type="submit" class="btn btn-brass" style="flex:1;">Save Verbatim Correction</button>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'PIN_NOTE' && state.currentCase) {
+    const doc = state.currentCase.dossier.find((d) => d.evidenceId === state.modalTargetEvidenceId);
+    return `
+      <div class="modal-backdrop">
+        <form id="form-pin-note" class="modal-sheet">
+          <h2 style="font-size:1.4rem;margin-bottom:0.35rem;">Pin Counsel Note · ${esc(doc?.evidenceId)}</h2>
+          <p style="font-size:0.86rem;color:var(--text-secondary);margin:0 0 0.65rem;">
+            <strong>${esc(doc?.title)}</strong> — Saved privately to your Chambers Notebook.
+          </p>
+          <label for="sel-note-tag" style="display:block;font-size:0.82rem;margin-bottom:0.25rem;">Argument Tag:</label>
+          <select id="sel-note-tag" class="select-field" style="margin-bottom:0.65rem;">
+            <option value="Timeline &amp; Chronology">Timeline &amp; Chronology</option>
+            <option value="Witness Credibility / Contradiction">Witness Credibility / Contradiction</option>
+            <option value="Forensic &amp; Methodological Limit">Forensic &amp; Methodological Limit</option>
+            <option value="Admissibility &amp; Provenance">Admissibility &amp; Provenance</option>
+            <option value="Exculpatory Anchor">Exculpatory Anchor</option>
+            <option value="Inculpatory Proof">Inculpatory Proof</option>
+          </select>
+          <label for="input-pin-note-text" style="display:block;font-size:0.82rem;margin-bottom:0.25rem;">Private Observation or Contradiction:</label>
+          <textarea id="input-pin-note-text" class="textarea-field" rows="4" placeholder="Note exact timestamps, quotes, or questions to press on the stand…" required></textarea>
+          <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+            <button type="button" class="btn" data-close-modal="1">Cancel</button>
+            <button type="submit" class="btn btn-brass" style="flex:1;">Pin to Private Notebook</button>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
+  return '';
+}
+
+function render(): void {
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  // Preserve active search input DOM element if focused so mobile IME / keystrokes never detach!
+  const activeEl = document.activeElement;
+  const preserveInputId =
+    activeEl instanceof HTMLInputElement &&
+    (activeEl.id === 'input-dossier-search' || activeEl.id === 'input-transcript-search')
+      ? activeEl.id
+      : null;
+  const preservedInput: HTMLInputElement | null =
+    preserveInputId && activeEl instanceof HTMLInputElement ? activeEl : null;
+
+  // Preserve active TalkingAvatar video DOM node across UI re-renders so live WebRTC stream never flickers!
+  const existingAvatarMount = document.getElementById('talking-avatar-mount');
+  const preservedChildren = existingAvatarMount
+    ? Array.from(existingAvatarMount.childNodes)
+    : [];
+
+  const viewHtml =
+    state.view === 'COMPILING'
+      ? renderCompilingView()
+      : state.view === 'CASE_WORKSPACE'
+        ? renderWorkspaceView()
+        : renderArrivalView();
+
+  const toastHtml = state.toastMessage
+    ? `<div role="status" style="position:fixed;top:0.8rem;left:50%;transform:translateX(-50%);z-index:200;max-width:92vw;padding:0.65rem 1rem;border-radius:var(--radius-sm);background:${
+        state.toastTone === 'WARN'
+          ? 'hsl(356,58%,34%)'
+          : state.toastTone === 'SUCCESS'
+            ? 'hsl(158,42%,28%)'
+            : 'hsl(26,22%,18%)'
+      };border:1px solid var(--accent-brass);box-shadow:var(--shadow-soft);font-size:0.88rem;">${esc(
+        state.toastMessage
+      )}</div>`
+    : '';
+
+  const loadingHtml = state.loadingMessage
+    ? `<div style="position:fixed;inset:0;z-index:180;background:rgba(12,9,7,0.72);display:flex;align-items:center;justify-content:center;padding:1rem;">
+        <div class="chamber-card" style="text-align:center;max-width:340px;border-color:var(--accent-brass);">
+          <div class="jurisdiction-kicker">High Court of Assize</div>
+          <div style="font-size:1.05rem;font-weight:600;">${esc(state.loadingMessage)}</div>
+        </div>
+       </div>`
+    : '';
+
+  root.innerHTML = `${toastHtml}${loadingHtml}${viewHtml}${renderModal()}`;
+
+  if (preservedInput && preserveInputId) {
+    const replacementSlot = document.getElementById(preserveInputId);
+    if (replacementSlot && replacementSlot !== preservedInput) {
+      replacementSlot.replaceWith(preservedInput);
+      preservedInput.focus();
+    }
+  }
+
+  if (preservedChildren.length > 0) {
+    const newMount = document.getElementById('talking-avatar-mount');
+    if (newMount) {
+      newMount.innerHTML = '';
+      for (const child of preservedChildren) newMount.appendChild(child);
+    }
+  }
+
+  bindDomEvents();
+}
+
+/* ==========================================================================
+   DOM EVENT WIRING
+   ========================================================================== */
+function bindDomEvents(): void {
+  // Role chips on Arrival
+  document.querySelectorAll<HTMLElement>('[data-role-pick]').forEach((btn) => {
+    btn.onclick = () => {
+      state.selectedNewGameRole = btn.dataset.rolePick as AppState['selectedNewGameRole'];
+      render();
+    };
+  });
+
+  // New Game (Fresh Umpire Compilation!)
+  const btnNewGame = document.getElementById('btn-new-game');
+  if (btnNewGame) {
+    btnNewGame.onclick = async () => {
+      audioCtrl.ensureAudioUnlocked();
+      audioCtrl.startSubtleAmbience();
+      state.loadingMessage = 'Dispatching The Umpire…';
+      render();
+      try {
+        const job = await apiClient.startNewGame({
+          requestedRole:
+            state.selectedNewGameRole === 'AUTO' ? undefined : state.selectedNewGameRole,
+        });
+        state.activeJob = job;
+        state.view = 'COMPILING';
+        startJobPolling(job.jobId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to start compilation', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const btnViewDesk = document.getElementById('btn-view-compile-desk');
+  if (btnViewDesk && state.activeJob) {
+    btnViewDesk.onclick = () => {
+      state.view = 'COMPILING';
+      startJobPolling(state.activeJob!.jobId);
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('#btn-start-ready-job, #btn-open-compiled-case').forEach((b) => {
+    b.onclick = () => {
+      const cid = b.dataset.caseId;
+      if (cid) void openCaseById(cid);
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-open-case]').forEach((b) => {
+    b.onclick = () => {
+      const cid = b.dataset.openCase;
+      if (cid) void openCaseById(cid);
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-replay-case]').forEach((b) => {
+    b.onclick = async () => {
+      const cid = b.dataset.replayCase;
+      const role = b.dataset.replayRole as AdvocateRole | undefined;
+      if (!cid) return;
+      state.loadingMessage = 'Cloning Frozen Rehearsal Snapshot…';
+      render();
+      try {
+        const replay = await apiClient.createReplay(cid, role);
+        const sess = await apiClient.getSession();
+        state.history = sess.history;
+        await openCaseById(replay.caseId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Replay failed', 'WARN');
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  });
+
+  const btnBackArrival = document.getElementById('btn-back-arrival');
+  if (btnBackArrival) {
+    btnBackArrival.onclick = () => {
+      state.view = 'ARRIVAL';
+      render();
+    };
+  }
+
+  const btnExitChambers = document.getElementById('btn-exit-chambers');
+  if (btnExitChambers) {
+    btnExitChambers.onclick = async () => {
+      await audioCtrl.stopLiveCharacterCall();
+      window.location.hash = '';
+      const sess = await apiClient.getSession();
+      state.history = sess.history;
+      state.activeJob = sess.activeJob;
+      state.view = 'ARRIVAL';
+      render();
+    };
+  }
+
+  const btnCancelJob = document.getElementById('btn-cancel-job');
+  if (btnCancelJob && state.activeJob) {
+    btnCancelJob.onclick = async () => {
+      state.activeJob = await apiClient.cancelJob(state.activeJob!.jobId);
+      state.view = 'ARRIVAL';
+      render();
+    };
+  }
+
+  const btnRetryJob = document.getElementById('btn-retry-job');
+  if (btnRetryJob && state.activeJob) {
+    btnRetryJob.onclick = async () => {
+      state.activeJob = await apiClient.retryJob(state.activeJob!.jobId);
+      startJobPolling(state.activeJob.jobId);
+      render();
+    };
+  }
+
+  const btnNotify = document.getElementById('btn-toggle-notify');
+  if (btnNotify) {
+    btnNotify.onclick = async () => {
+      if ('Notification' in window && Notification.permission === 'default') {
+        await Notification.requestPermission();
+      }
+      state.notifyWhenReady = !state.notifyWhenReady;
+      render();
+    };
+  }
+
+  // Top modals
+  const btnRules = document.getElementById('btn-open-rules');
+  if (btnRules) btnRules.onclick = () => { state.activeModal = 'RULES'; render(); };
+
+  const btnSettings = document.getElementById('btn-open-settings');
+  if (btnSettings) btnSettings.onclick = () => { state.activeModal = 'SETTINGS'; render(); };
+
+  document.querySelectorAll<HTMLElement>('[data-close-modal]').forEach((b) => {
+    b.onclick = () => {
+      state.activeModal = null;
+      render();
+    };
+  });
+
+  // Passcode form
+  const formPasscode = document.getElementById('form-passcode') as HTMLFormElement | null;
+  if (formPasscode) {
+    formPasscode.onsubmit = async (e) => {
+      e.preventDefault();
+      const val = (document.getElementById('input-passcode') as HTMLInputElement).value.trim();
+      setSavedPasscode(val);
+      state.activeModal = null;
+      await bootstrap();
+    };
+  }
+
+  // Audio Settings & Server Vault
+  const chkQuiet = document.getElementById('chk-quiet-mode') as HTMLInputElement | null;
+  if (chkQuiet) {
+    chkQuiet.onchange = () => {
+      audioCtrl.updateMix({ quietMode: chkQuiet.checked });
+      render();
+    };
+  }
+  const rngVoice = document.getElementById('rng-voice-vol') as HTMLInputElement | null;
+  if (rngVoice) {
+    rngVoice.oninput = () => {
+      audioCtrl.updateMix({ voiceVolume: Number(rngVoice.value) / 100 });
+    };
+  }
+  const rngAmb = document.getElementById('rng-amb-vol') as HTMLInputElement | null;
+  if (rngAmb) {
+    rngAmb.oninput = () => {
+      audioCtrl.updateMix({ ambienceVolume: Number(rngAmb.value) / 100 });
+    };
+  }
+  const formVault = document.getElementById('form-vault-env') as HTMLFormElement | null;
+  if (formVault) {
+    formVault.onsubmit = async (e) => {
+      e.preventDefault();
+      const txt = (document.getElementById('textarea-vault-env') as HTMLTextAreaElement).value;
+      const out = await apiClient.configureVault(txt);
+      state.providers = out.providers;
+      showToast('Encrypted server keys updated & verified.', 'SUCCESS');
+      render();
+    };
+  }
+
+  // Workspace Navigation Tabs
+  document.querySelectorAll<HTMLElement>('[data-tab]').forEach((b) => {
+    b.onclick = () => {
+      state.activeTab = b.dataset.tab as WorkspaceTab;
+      render();
+    };
+  });
+
+  const btnCollapse = document.getElementById('btn-collapse-theater');
+  if (btnCollapse) {
+    btnCollapse.onclick = () => {
+      state.theaterCollapsed = !state.theaterCollapsed;
+      render();
+    };
+  }
+
+  // Case workspace bindings
+  const c = state.currentCase;
+  if (!c) return;
+
+  const btnBeginPrep = document.getElementById('btn-begin-prep');
+  if (btnBeginPrep) {
+    btnBeginPrep.onclick = async () => {
+      const r = await apiClient.advanceStage(c.caseId, 'PREPARATION');
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      render();
+    };
+  }
+
+  const searchInput = document.getElementById('input-dossier-search') as HTMLInputElement | null;
+  if (searchInput) {
+    searchInput.oninput = () => {
+      state.searchQuery = searchInput.value;
+      render();
+      const el = document.getElementById('input-dossier-search') as HTMLInputElement | null;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-cat]').forEach((b) => {
+    b.onclick = () => {
+      state.selectedCategory = b.dataset.cat as AppState['selectedCategory'];
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-select-doc]').forEach((card) => {
+    card.onclick = async () => {
+      const eid = card.dataset.selectDoc!;
+      state.selectedEvidenceId = eid;
+      state.selectedPageNumber = 1;
+      render();
+      document.getElementById('active-document-viewer')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      if (!c.notebook.readEvidenceIds.includes(eid)) {
+        const r = await apiClient.markRead(c.caseId, eid);
+        state.currentCase = r.caseData;
+        state.guidedPrompt = r.guidedPrompt;
+        render();
+      }
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-jump-doc]').forEach((b) => {
+    b.onclick = () => {
+      state.selectedEvidenceId = b.dataset.jumpDoc!;
+      state.selectedPageNumber = 1;
+      state.activeTab = 'DOSSIER';
+      state.compareModeOpen = false;
+      render();
+    };
+  });
+
+  const btnPrevPage = document.getElementById('btn-prev-page');
+  if (btnPrevPage) btnPrevPage.onclick = () => { state.selectedPageNumber -= 1; render(); };
+  const btnNextPage = document.getElementById('btn-next-page');
+  if (btnNextPage) btnNextPage.onclick = () => { state.selectedPageNumber += 1; render(); };
+
+  document.querySelectorAll<HTMLElement>('[data-zoom-img]').forEach((img) => {
+    img.onclick = () => {
+      state.zoomedImageUrl = img.dataset.zoomImg!;
+      render();
+    };
+  });
+  const btnCloseZoom = document.getElementById('btn-close-zoom');
+  const lbClose = document.getElementById('lightbox-close');
+  if (btnCloseZoom) btnCloseZoom.onclick = () => { state.zoomedImageUrl = null; render(); };
+  if (lbClose) {
+    lbClose.onclick = (e) => {
+      if (e.target === lbClose) {
+        state.zoomedImageUrl = null;
+        render();
+      }
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-bookmark-doc]').forEach((b) => {
+    b.onclick = async () => {
+      const r = await apiClient.toggleBookmark(c.caseId, b.dataset.bookmarkDoc!);
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-pin-compare]').forEach((b) => {
+    b.onclick = () => {
+      const eid = b.dataset.pinCompare!;
+      if (!state.comparePinA || state.comparePinA === eid) {
+        state.comparePinA = eid;
+        showToast(`Pinned ${eid} to Compare Slot A. Pin a second item to compare.`, 'INFO');
+      } else {
+        state.comparePinB = eid;
+        state.compareModeOpen = true;
+      }
+      render();
+    };
+  });
+
+  const btnOpenCompare = document.getElementById('btn-open-compare');
+  if (btnOpenCompare) btnOpenCompare.onclick = () => { state.compareModeOpen = true; render(); };
+  const btnCloseCompare = document.getElementById('btn-close-compare');
+  if (btnCloseCompare) btnCloseCompare.onclick = () => { state.compareModeOpen = false; render(); };
+
+  document.querySelectorAll<HTMLElement>('[data-compare-slot]').forEach((b) => {
+    b.onclick = () => {
+      state.compareMobileSlot = b.dataset.compareSlot as 'A' | 'B';
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-show-witness]').forEach((b) => {
+    b.onclick = () => {
+      const eid = b.dataset.showWitness!;
+      state.shownExhibitInCall = eid;
+      const sentLive = audioCtrl.showExhibitOnLiveCall(eid);
+      if (sentLive) {
+        showToast(`Placed ${eid} on the witness lectern in your live call.`, 'SUCCESS');
+      } else {
+        state.activeTab = 'SPEAK';
+        showToast(`Selected ${eid} to put to the witness in Speak.`, 'INFO');
+      }
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-quick-note]').forEach((b) => {
+    b.onclick = () => {
+      state.modalTargetEvidenceId = b.dataset.quickNote!;
+      state.activeModal = 'PIN_NOTE';
+      render();
+    };
+  });
+
+  const formPinNote = document.getElementById('form-pin-note') as HTMLFormElement | null;
+  if (formPinNote && state.modalTargetEvidenceId) {
+    formPinNote.onsubmit = async (e) => {
+      e.preventDefault();
+      const eid = state.modalTargetEvidenceId!;
+      const argumentTag = (document.getElementById('sel-note-tag') as HTMLSelectElement).value;
+      const noteText = (document.getElementById('input-pin-note-text') as HTMLTextAreaElement).value.trim();
+      if (!noteText) return;
+      const nextAnn = [
+        ...c.notebook.annotations,
+        {
+          annotationId: `ann_${Date.now()}`,
+          evidenceId: eid,
+          noteText,
+          argumentTag,
+          pinnedToBoard: true,
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      const r = await apiClient.saveNotebook(c.caseId, { annotations: nextAnn });
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      state.activeModal = null;
+      showToast(`Pinned note on ${eid} to Private Notebook.`, 'SUCCESS');
+      render();
+    };
+  }
+
+  const btnTender = document.getElementById('btn-tender-exhibit');
+  if (btnTender) {
+    btnTender.onclick = () => {
+      state.modalTargetEvidenceId = btnTender.dataset.tenderDoc;
+      state.activeModal = 'TENDER_EXHIBIT';
+      render();
+    };
+  }
+
+  const formTender = document.getElementById('form-tender-exhibit') as HTMLFormElement | null;
+  if (formTender && state.modalTargetEvidenceId) {
+    formTender.onsubmit = async (e) => {
+      e.preventDefault();
+      const arg = (document.getElementById('input-foundation') as HTMLTextAreaElement).value.trim();
+      state.loadingMessage = 'Adjudicating Exhibit Foundation…';
+      render();
+      try {
+        const r = await apiClient.tenderExhibit(c.caseId, state.modalTargetEvidenceId!, arg);
+        state.currentCase = r.caseData;
+        state.guidedPrompt = r.guidedPrompt;
+        state.activeModal = null;
+        audioCtrl.playUiChime('RULING');
+        showToast(
+          r.exhibit.exhibitStatus === 'ADMITTED'
+            ? `${r.exhibit.evidenceId} ADMITTED into the Court Record.`
+            : `${r.exhibit.evidenceId} EXCLUDED: ${r.exhibit.exclusionReason || 'Foundation required.'}`,
+          r.exhibit.exhibitStatus === 'ADMITTED' ? 'SUCCESS' : 'WARN'
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Tender failed', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  // Speak Tab — Character Picker & Call Witness
+  document.querySelectorAll<HTMLElement>('[data-pick-char]').forEach((b) => {
+    b.onclick = async () => {
+      const cid = b.dataset.pickChar!;
+      if (state.selectedCharacterId !== cid && audioCtrl.liveCallOpen) {
+        await audioCtrl.stopLiveCharacterCall();
+      }
+      state.selectedCharacterId = cid;
+      render();
+    };
+  });
+
+  const btnCallWitness = document.getElementById('btn-call-selected-witness');
+  if (btnCallWitness) {
+    btnCallWitness.onclick = async () => {
+      const cid = btnCallWitness.dataset.charId!;
+      await audioCtrl.stopLiveCharacterCall();
+      state.loadingMessage = 'Swearing Witness into the Box…';
+      render();
+      try {
+        const r = await apiClient.callWitness(c.caseId, cid);
+        state.currentCase = r.caseData;
+        state.guidedPrompt = r.guidedPrompt;
+        state.selectedCharacterId = cid;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not call witness', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  // Live GPT-Live-1.1 + TalkingAvatar Controls
+  const chkVideo = document.getElementById('chk-avatar-video') as HTMLInputElement | null;
+  if (chkVideo) {
+    chkVideo.onchange = () => {
+      audioCtrl.toggleAvatarVideoMidCall(chkVideo.checked);
+      if (!chkVideo.checked) state.avatarVideoState = 'FALLBACK';
+      render();
+    };
+  }
+
+  const btnMicToggle = document.getElementById('btn-mic-toggle');
+  if (btnMicToggle) {
+    btnMicToggle.onclick = async () => {
+      const char = getDisplayCharacter(c);
+      const mountEl = document.getElementById('talking-avatar-mount');
+      state.theaterCollapsed = false;
+      render();
+      try {
+        await audioCtrl.startLiveCharacterCall({
+          caseId: c.caseId,
+          characterId: char.characterId,
+          enableVideo: audioCtrl.avatarVideoEnabled,
+          avatarContainerEl: document.getElementById('talking-avatar-mount') || mountEl,
+          onStatus: (st, detail) => {
+            state.voiceCallStatus = st;
+            if (detail) state.voiceCallDetail = detail;
+            render();
+          },
+          onTranscriptDelta: (ev) => {
+            state.liveRollingSpeaker =
+              ev.speaker === 'PLAYER' ? `${c.playerRole} Counsel (You)` : ev.speakerName || char.fullName;
+            state.liveRollingText = ev.cumulative;
+            const strip = document.querySelector('.live-caption-strip div:last-child');
+            if (strip) strip.textContent = ev.cumulative;
+          },
+          onAvatarVideoState: (avSt, reason) => {
+            state.avatarVideoState = avSt;
+            state.avatarFallbackReason = reason || '';
+            render();
+          },
+          onObjectionRuled: (obj) => {
+            showToast(
+              `Objection by ${obj.raisedBy} (${obj.ground}) — ${obj.ruling}: ${obj.explanation}`,
+              obj.ruling === 'SUSTAINED' ? 'WARN' : 'INFO'
+            );
+          },
+          onCaseSynced: async () => {
+            const latest = await apiClient.getCase(c.caseId);
+            state.currentCase = latest.caseData;
+            state.guidedPrompt = latest.guidedPrompt;
+            render();
+          },
+          onVoiceLevel: (lvl) => {
+            state.voiceLevel = lvl;
+          },
+          onLatencyMeasured: (kind, ms) => {
+            if (kind === 'AUDIO') state.lastAudioLatencyMs = ms;
+            else state.lastAvatarLatencyMs = ms;
+          },
+        });
+      } catch (err) {
+        state.voiceCallStatus = 'MIC_UNAVAILABLE';
+        state.voiceCallDetail =
+          'Microphone permission denied or unavailable — use Text Fallback below.';
+        showToast(
+          err instanceof Error
+            ? `Microphone access failed (${err.message}). Text interrogation fallback is ready below.`
+            : 'Microphone unavailable.',
+          'WARN'
+        );
+        render();
+      }
+    };
+  }
+
+  const btnMute = document.getElementById('btn-mic-mute');
+  if (btnMute) {
+    btnMute.onclick = () => {
+      audioCtrl.micMuted = !audioCtrl.micMuted;
+      render();
+    };
+  }
+
+  const btnInterrupt = document.getElementById('btn-interrupt-witness');
+  if (btnInterrupt) {
+    btnInterrupt.onclick = () => {
+      audioCtrl.interruptWitness();
+      showToast('Interrupted witness response.', 'INFO');
+    };
+  }
+
+  const btnPttMode = document.getElementById('btn-toggle-ptt-mode');
+  if (btnPttMode) {
+    btnPttMode.onclick = () => {
+      audioCtrl.pushToTalkMode = !audioCtrl.pushToTalkMode;
+      audioCtrl.pushToTalkHeld = false;
+      render();
+    };
+  }
+
+  const btnPttHold = document.getElementById('btn-ptt-hold');
+  if (btnPttHold) {
+    const press = () => {
+      audioCtrl.pushToTalkHeld = true;
+      btnPttHold.textContent = '● Transmitting Question… (Release when done)';
+    };
+    const release = () => {
+      audioCtrl.pushToTalkHeld = false;
+      btnPttHold.textContent = 'Hold While Speaking Question';
+    };
+    btnPttHold.onpointerdown = press;
+    btnPttHold.onpointerup = release;
+    btnPttHold.onpointerleave = release;
+  }
+
+  const btnEndCall = document.getElementById('btn-end-voice-call');
+  if (btnEndCall) {
+    btnEndCall.onclick = async () => {
+      await audioCtrl.stopLiveCharacterCall();
+      state.avatarVideoState = 'IDLE';
+      const latest = await apiClient.getCase(c.caseId);
+      state.currentCase = latest.caseData;
+      state.guidedPrompt = latest.guidedPrompt;
+      render();
+    };
+  }
+
+  const btnUnmuteAv = document.getElementById('btn-unmute-avatar');
+  if (btnUnmuteAv) {
+    btnUnmuteAv.onclick = () => {
+      audioCtrl.unmuteAvatarIfBlocked();
+      state.avatarVideoState = 'LIVE';
+      render();
+    };
+  }
+
+  // Text Interrogation Fallback
+  const formTextQ = document.getElementById('form-text-question') as HTMLFormElement | null;
+  if (formTextQ) {
+    formTextQ.onsubmit = async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('input-text-question') as HTMLInputElement;
+      const selEx = document.getElementById('select-confront-exhibit') as HTMLSelectElement;
+      const q = input.value.trim();
+      if (!q) return;
+      const char = getDisplayCharacter(c);
+      state.loadingMessage = `${char.fullName} is responding…`;
+      render();
+      try {
+        const out = await apiClient.askTextFallback(c.caseId, {
+          characterId: char.characterId,
+          questionText: q,
+          shownEvidenceId: selEx?.value || undefined,
+        });
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+        state.liveRollingSpeaker = char.fullName;
+        state.liveRollingText = out.replyText;
+        if (out.objectionRuling) {
+          showToast(
+            `Objection (${out.objectionRuling.ground}) — ${out.objectionRuling.ruling}: ${out.objectionRuling.explanation}`,
+            out.objectionRuling.ruling === 'SUSTAINED' ? 'WARN' : 'INFO'
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Question failed', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const inputTSearch = document.getElementById('input-transcript-search') as HTMLInputElement | null;
+  if (inputTSearch) {
+    inputTSearch.oninput = () => {
+      state.transcriptSearch = inputTSearch.value;
+      render();
+      const el = document.getElementById('input-transcript-search') as HTMLInputElement | null;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    };
+  }
+
+  // Objections & Opponent Cross
+  const btnObjection = document.getElementById('btn-objection');
+  if (btnObjection) {
+    btnObjection.onclick = () => {
+      state.activeModal = 'RAISE_OBJECTION';
+      render();
+    };
+  }
+
+  const formObj = document.getElementById('form-raise-objection') as HTMLFormElement | null;
+  if (formObj) {
+    formObj.onsubmit = async (e) => {
+      e.preventDefault();
+      const ground = (document.getElementById('sel-obj-ground') as HTMLSelectElement)
+        .value as ObjectionGround;
+      const argument = (document.getElementById('input-obj-arg') as HTMLTextAreaElement).value.trim();
+      state.loadingMessage = 'Bench Ruling on Objection…';
+      render();
+      try {
+        const out = await apiClient.raiseObjection(c.caseId, { ground, argument });
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+        state.activeModal = null;
+        audioCtrl.playUiChime('RULING');
+        showToast(`${out.ruling.ruling}: ${out.ruling.explanation}`, 'SUCCESS');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Objection failed', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const btnOppCross = document.getElementById('btn-opponent-cross');
+  if (btnOppCross) {
+    btnOppCross.onclick = async () => {
+      state.loadingMessage = 'Opposing Counsel examining witness…';
+      render();
+      try {
+        const out = await apiClient.triggerOpponentCross(c.caseId);
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+        const lastTwo = out.caseData.courtTranscript.slice(-2);
+        if (lastTwo[0]) {
+          state.liveRollingSpeaker = lastTwo[0].speakerName;
+          state.liveRollingText = lastTwo[0].text;
+        }
+        showToast('Opposing Counsel questioned the witness. You may Object if improper!', 'INFO');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Opponent turn error', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  // Opening & Closing Speech Monologue Recording + Delivery
+  const textareaMono = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
+  if (textareaMono) {
+    textareaMono.oninput = () => {
+      state.monologueDraftText = textareaMono.value;
+    };
+  }
+
+  const btnStartMono = document.getElementById('btn-start-monologue-mic');
+  if (btnStartMono) {
+    btnStartMono.onclick = async () => {
+      try {
+        const rec = await audioCtrl.startMonologueRecording((interim) => {
+          state.monologueDraftText = interim;
+          const ta = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
+          if (ta) ta.value = interim;
+        });
+        state.monologueRecording = true;
+        state.activeMonologueStopper = rec.stopAndCollect;
+        render();
+      } catch (err) {
+        showToast(
+          `Microphone unavailable (${err instanceof Error ? err.message : 'denied'}). Type your speech directly below.`,
+          'WARN'
+        );
+      }
+    };
+  }
+
+  const btnStopMono = document.getElementById('btn-stop-monologue-mic');
+  if (btnStopMono && state.activeMonologueStopper) {
+    btnStopMono.onclick = async () => {
+      const stopper = state.activeMonologueStopper!;
+      state.monologueRecording = false;
+      state.activeMonologueStopper = null;
+      state.loadingMessage = 'Transcribing spoken address verbatim…';
+      render();
+      try {
+        const captured = await stopper();
+        try {
+          const tr = await apiClient.transcribeAudio(captured.base64, captured.mimeType, c.caseId);
+          if (tr.text) state.monologueDraftText = tr.text;
+        } catch {
+          if (captured.interimText) state.monologueDraftText = captured.interimText;
+        }
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const btnDeliverSpeech = document.getElementById('btn-deliver-closing');
+  if (btnDeliverSpeech) {
+    btnDeliverSpeech.onclick = async () => {
+      const ta = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
+      const text = (ta?.value || state.monologueDraftText).trim();
+      if (!text) {
+        showToast('Record or enter your speech before submitting.', 'WARN');
+        return;
+      }
+      state.loadingMessage =
+        c.currentStage === 'TRIAL_OPENING'
+          ? 'Recording Opening Address & hearing Opposing Counsel…'
+          : 'Recording Final Argument & hearing Opposing Counsel Reply…';
+      render();
+      try {
+        if (c.currentStage === 'TRIAL_OPENING') {
+          const out = await apiClient.submitOpening(c.caseId, text);
+          state.currentCase = out.caseData;
+          state.guidedPrompt = out.guidedPrompt;
+        } else {
+          const out = await apiClient.submitClosing(c.caseId, text);
+          state.currentCase = out.caseData;
+          state.guidedPrompt = out.guidedPrompt;
+        }
+        state.monologueDraftText = '';
+        showToast('Speech entered into the Record (tagged as Advocacy).', 'SUCCESS');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not record speech', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const btnProceedCrown = document.getElementById('btn-proceed-crown-case');
+  if (btnProceedCrown) {
+    btnProceedCrown.onclick = async () => {
+      const r = await apiClient.advanceStage(c.caseId, 'TRIAL_PROSECUTION_CASE');
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      render();
+    };
+  }
+
+  // STT Typo Correction Modal
+  document.querySelectorAll<HTMLElement>('[data-fix-stt]').forEach((b) => {
+    b.onclick = () => {
+      const uid = b.dataset.fixStt!;
+      const allUtts = [
+        ...c.courtTranscript,
+        ...c.interviews.flatMap((i) => i.utterances),
+      ];
+      const found = allUtts.find((u) => u.utteranceId === uid);
+      if (!found) return;
+      state.modalTargetUtteranceId = uid;
+      state.modalSttDraft = found.text;
+      state.activeModal = 'FIX_STT_TYPO';
+      render();
+    };
+  });
+
+  const formFixStt = document.getElementById('form-fix-stt') as HTMLFormElement | null;
+  if (formFixStt && state.modalTargetUtteranceId) {
+    formFixStt.onsubmit = async (e) => {
+      e.preventDefault();
+      const txt = (document.getElementById('input-stt-fix') as HTMLTextAreaElement).value;
+      try {
+        const out = await apiClient.correctTranscriptTypo(
+          c.caseId,
+          state.modalTargetUtteranceId!,
+          txt
+        );
+        state.currentCase = out.caseData;
+        state.activeModal = null;
+        showToast('Speech-recognition correction saved.', 'SUCCESS');
+        render();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Correction rejected', 'WARN');
+      }
+    };
+  }
+
+  // Notebook Tab Actions
+  const btnSaveNb = document.getElementById('btn-save-notebook');
+  if (btnSaveNb) {
+    btnSaveNb.onclick = async () => {
+      const caseTheorySummary = (document.getElementById('nb-theory') as HTMLTextAreaElement).value;
+      const closingPrepNotes = (document.getElementById('nb-closing') as HTMLTextAreaElement).value;
+      const r = await apiClient.saveNotebook(c.caseId, {
+        caseTheorySummary,
+        closingPrepNotes,
+      });
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      showToast('Private Notebook saved.', 'SUCCESS');
+      render();
+    };
+  }
+
+  const formTl = document.getElementById('form-add-timeline') as HTMLFormElement | null;
+  if (formTl) {
+    formTl.onsubmit = async (e) => {
+      e.preventDefault();
+      const inWorldTime = (document.getElementById('tl-time') as HTMLInputElement).value.trim();
+      const description = (document.getElementById('tl-desc') as HTMLInputElement).value.trim();
+      if (!inWorldTime || !description) return;
+      const nextTl = [
+        ...c.notebook.timelineEntries,
+        {
+          entryId: `tl_${Date.now()}`,
+          inWorldTime,
+          description,
+          linkedEvidenceIds: [],
+          disputed: false,
+        },
+      ];
+      const r = await apiClient.saveNotebook(c.caseId, { timelineEntries: nextTl });
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-del-tl]').forEach((b) => {
+    b.onclick = async () => {
+      const nextTl = c.notebook.timelineEntries.filter((t) => t.entryId !== b.dataset.delTl);
+      const r = await apiClient.saveNotebook(c.caseId, { timelineEntries: nextTl });
+      state.currentCase = r.caseData;
+      render();
+    };
+  });
+
+  // Stage Transitions, Verdict & Sealed Truth Reveal
+  const conveneHandler = async () => {
+    await audioCtrl.stopLiveCharacterCall();
+    state.loadingMessage = 'Convening High Court of Assize…';
+    render();
+    try {
+      const r = await apiClient.advanceStage(c.caseId, 'TRIAL_OPENING');
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      state.liveRollingSpeaker = '';
+      state.liveRollingText = '';
+      state.activeTab = 'SPEAK';
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not convene trial', 'WARN');
+    } finally {
+      state.loadingMessage = null;
+      render();
+    }
+  };
+
+  const btnConvene = document.getElementById('btn-convene-court');
+  const btnHeaderConvene = document.getElementById('btn-header-convene');
+  if (btnConvene) btnConvene.onclick = conveneHandler;
+  if (btnHeaderConvene) btnHeaderConvene.onclick = conveneHandler;
+
+  document.querySelectorAll<HTMLElement>('[data-goto-stage]').forEach((b) => {
+    b.onclick = async () => {
+      await audioCtrl.stopLiveCharacterCall();
+      const target = b.dataset.gotoStage as ProceduralStage;
+      const r = await apiClient.advanceStage(c.caseId, target);
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      state.liveRollingSpeaker = '';
+      state.liveRollingText = '';
+      state.activeTab = 'SPEAK';
+      render();
+    };
+  });
+
+  const requestVerdictHandler = async () => {
+    await audioCtrl.stopLiveCharacterCall();
+    state.loadingMessage =
+      'Presiding Judge retiring to deliberate strictly upon the Admitted Court Record…';
+    render();
+    try {
+      const out = await apiClient.requestVerdict(c.caseId);
+      state.currentCase = out.caseData;
+      state.guidedPrompt = out.guidedPrompt;
+      state.liveRollingSpeaker = out.verdict.presidingJudgeName;
+      state.liveRollingText = out.verdict.headlineSummary;
+      state.activeTab = 'DOCKET';
+      audioCtrl.playUiChime('SEAL');
+      showToast(`Judgment delivered & locked: ${out.verdict.verdict}`, 'SUCCESS');
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Judicial deliberation paused — retry when Judge service is available.',
+        'WARN'
+      );
+    } finally {
+      state.loadingMessage = null;
+      render();
+    }
+  };
+
+  const btnVerdict1 = document.getElementById('btn-request-verdict');
+  const btnVerdict2 = document.getElementById('btn-request-verdict-docket');
+  if (btnVerdict1) btnVerdict1.onclick = requestVerdictHandler;
+  if (btnVerdict2) btnVerdict2.onclick = requestVerdictHandler;
+
+  const btnUnseal = document.getElementById('btn-unseal-truth');
+  if (btnUnseal) {
+    btnUnseal.onclick = async () => {
+      state.loadingMessage = 'Unsealing Canonical Truth Vault & auditing trial record…';
+      render();
+      try {
+        const out = await apiClient.unsealTruthReveal(c.caseId);
+        state.postVerdictReveal = out.reveal;
+        state.currentCase = out.caseData;
+        audioCtrl.playUiChime('SEAL');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Truth Vault remained sealed', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const btnPostNew = document.getElementById('btn-postgame-new-case');
+  if (btnPostNew) {
+    btnPostNew.onclick = async () => {
+      state.loadingMessage = 'Dispatching Umpire for Next Case…';
+      render();
+      try {
+        const job = await apiClient.startNewGame({ forceGuidedTutorial: false });
+        state.activeJob = job;
+        state.currentCase = null;
+        state.postVerdictReveal = null;
+        window.location.hash = '';
+        state.view = 'COMPILING';
+        startJobPolling(job.jobId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not start next case', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  // Referee Consultations & Procedural Help
+  const btnTutOpt = document.getElementById('btn-toggle-tutorial-opt');
+  if (btnTutOpt) {
+    btnTutOpt.onclick = async () => {
+      const r = await apiClient.setTutorialOptOut(c.caseId, !c.hints.tutorialOptedOut);
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      render();
+    };
+  }
+
+  const formConsult = document.getElementById('form-referee-consult') as HTMLFormElement | null;
+  if (formConsult) {
+    formConsult.onsubmit = async (e) => {
+      e.preventDefault();
+      const submitter = (e as SubmitEvent).submitter as HTMLElement | null;
+      const mode =
+        (submitter?.dataset.consultMode as
+          | 'START_NEW_TOPIC'
+          | 'CLARIFY_ACTIVE_TOPIC'
+          | 'GUIDED_TUTORIAL') || 'START_NEW_TOPIC';
+      const q = (document.getElementById('input-consult-q') as HTMLTextAreaElement).value.trim();
+      if (!q) return;
+
+      if (mode === 'START_NEW_TOPIC' && (!c.isGuidedTutorial || c.hints.tutorialOptedOut)) {
+        state.pendingConsultationQuestion = q;
+        state.activeModal = 'CONFIRM_CONSULTATION';
+        render();
+        return;
+      }
+
+      state.loadingMessage = 'Consulting Senior Clerk Referee…';
+      render();
+      try {
+        const out = await apiClient.consultReferee(c.caseId, {
+          mode,
+          confirmedSpend: false,
+          question: q,
+        });
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Consultation error', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const btnConfirmSpend = document.getElementById('btn-confirm-spend-consult');
+  if (btnConfirmSpend && state.pendingConsultationQuestion) {
+    btnConfirmSpend.onclick = async () => {
+      const q = state.pendingConsultationQuestion!;
+      state.activeModal = null;
+      state.loadingMessage = 'Deducting 1 Consultation & analyzing disclosed files…';
+      render();
+      try {
+        const out = await apiClient.consultReferee(c.caseId, {
+          mode: 'START_NEW_TOPIC',
+          confirmedSpend: true,
+          question: q,
+        });
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+        state.pendingConsultationQuestion = undefined;
+        showToast(
+          `Consultation recorded (${out.remainingConsultations} remaining).`,
+          'SUCCESS'
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? `${err.message} (No consultation deducted)` : 'Failed',
+          'WARN'
+        );
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const formProc = document.getElementById('form-procedural-help') as HTMLFormElement | null;
+  if (formProc) {
+    formProc.onsubmit = async (e) => {
+      e.preventDefault();
+      const q = (document.getElementById('input-proc-q') as HTMLInputElement).value.trim();
+      if (!q) return;
+      const out = await apiClient.askProceduralHelp(c.caseId, q);
+      state.proceduralHelpReply = out.replyText;
+      render();
+    };
+  }
+}
+
+window.addEventListener('pagehide', () => {
+  void audioCtrl.stopLiveCharacterCall();
+});
+
+void bootstrap();
