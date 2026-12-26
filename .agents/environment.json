@@ -1,0 +1,20 @@
+{
+  "name": "The Record Stands — Gemini Duvet Day Courtroom",
+  "runtime": "node-22",
+  "setupScript": "npm install && npm run typecheck && npm run build",
+  "startCommand": "npm start",
+  "testCommand": "npm test",
+  "port": 8080,
+  "requiredEnvVars": [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY"
+  ],
+  "optionalEnvVars": [
+    "TALKINGAVATAR_API_KEY",
+    "FISH_API_KEY",
+    "QWEN_API_KEY",
+    "ACCESS_PASSCODE",
+    "SESSION_HMAC_SECRET",
+    "GOOGLE_CLOUD_PROJECT"
+  ]
+}
