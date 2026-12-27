@@ -655,6 +655,17 @@ export function createUmpireCompilationService(options?: {
             title: vItem.title,
             scopedFactualVisualPrompt:
               vItem.visualPromptIfPhoto || `${vItem.title}: ${vItem.summary}`,
+            documentarySource: {
+              evidenceId: vItem.evidenceId,
+              title: vItem.title,
+              category: vItem.category,
+              documentDate: vItem.documentDate,
+              sourceAttribution: vItem.sourceAttribution,
+              provenanceSummary: vItem.provenanceSummary,
+              visualPrompt: vItem.visualPromptIfPhoto,
+              visualCaption: vItem.visualCaptionIfPhoto,
+              pages: vItem.pages,
+            },
             aspect: '1024x1024',
             skipExternalForUnitTest: options?.skipExternalMediaForTest,
           });
@@ -839,20 +850,24 @@ export function createUmpireCompilationService(options?: {
               jsonSchema: PERSONAS_JSON_SCHEMA,
               schemaName: 'umpire_personas',
               systemPrompt: [
-                `You are The Umpire projecting INDIVIDUALIZED SCOPED KNOWLEDGE for each callable witness/accused in "${job!.blueprintDraft!.caseTitle}".`,
-                `CRITICAL EPISTEMIC ISOLATION:`,
+                `You are The Umpire projecting INDIVIDUALIZED SCOPED KNOWLEDGE PROFILES for each callable witness/accused in "${job!.blueprintDraft!.caseTitle}".`,
+                `CRITICAL EPISTEMIC ISOLATION & STRUCTURED PROFILE RULES:`,
                 `- Each character ONLY knows what they personally saw, did, heard second-hand, or reasonably inferred.`,
-                `- Give EVERY character at least 2 verifiedPersonalObservations AND at least 1 genuineMemoryGapsAndBlindSpots (things they could NOT know because they were absent or lacked access).`,
-                `- Where consistent with the blueprint, give 1-2 characters specific deliberateConcealmentsOrLies (including embarrassing non-criminal secrets or self-protective half-truths, NOT cartoon confessions) and/or honestMistakesInRecollection.`,
-                `- Give each character a vivid British/New Albion speaking cadence, temperament, and emotional triggers.`,
+                `- STATEMENT CONSISTENCY: Carefully read every WITNESS_STATEMENTS, FORENSIC_AND_TECHNICAL, and LOGS_AND_RECORDS item in dossierFull below. Every detail a character personally signed or compiled in their statement MUST be reflected in their profile — either as a certain fact in verifiedPersonalObservations, an honestMistakesInRecollection (if mistakenly recalled), or a deliberateConcealmentsOrLies coverStory (if intentionally false). Never let a witness accidentally forget paragraphs of their own signed statement!`,
+                `- STRUCTURED RESISTANCE: Populate verifiedPersonalObservations (certain bedrock facts they will NOT abandon under repeated/leading questions), genuineMemoryGapsAndBlindSpots (things they are uncertain about or could not know), honestMistakesInRecollection (mistaken beliefs they defend until confronted with concrete contradictory evidence), hearsayOrThingsToldByOthers, and deliberateConcealmentsOrLies (with specific pressureOrEvidenceThatShiftsThem conditions).`,
+                `- SPEECH CADENCE: Give each character a vivid, natural British/New Albion speaking cadence and varied verbal mannerisms, avoiding repetitive single-word turn openers like "Yeah" or "Yeah, no".`,
                 ...(prevHint ? [prevHint] : []),
               ].join('\n'),
               userPrompt: JSON.stringify({
                 blueprint: job!.blueprintDraft,
-                dossierSummary: job!.dossierDraft!.items.map((i) => ({
+                dossierFull: job!.dossierDraft!.items.map((i) => ({
                   evidenceId: i.evidenceId,
                   title: i.title,
+                  category: i.category,
+                  sourceAttribution: i.sourceAttribution,
+                  documentDate: i.documentDate,
                   summary: i.summary,
+                  fullText: (i.pages || []).map((p) => p.body).join('\n\n'),
                 })),
                 targetParticipants: witnessCast.map((w) => ({
                   characterId: w.characterId,

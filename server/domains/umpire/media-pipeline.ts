@@ -19,6 +19,11 @@ import OpenAI from 'openai';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
 import { persistGeneratedMediaBlob, rehydrateGeneratedMediaBlob } from '../../storage/store.js';
+import {
+  isTextCriticalDocumentaryExhibit,
+  renderProgrammaticDocumentarySvg,
+  type AuthoritativeDocumentarySource,
+} from './documentary-renderer.js';
 
 function opaqueHash(seed: string): string {
   return crypto
@@ -95,11 +100,34 @@ export async function generateScopedVisualAsset(params: {
   exhibitCode: string;
   title: string;
   scopedFactualVisualPrompt: string;
+  documentarySource?: AuthoritativeDocumentarySource;
   aspect?: '1024x1024' | '1536x1024' | '1024x1536';
   skipExternalForUnitTest?: boolean;
-}): Promise<{ publicUrl: string; generatedLive: boolean }> {
+}): Promise<{
+  publicUrl: string;
+  generatedLive: boolean;
+  renderedProgrammatically?: boolean;
+}> {
   const outDir = path.resolve(SERVER_CONFIG.generatedAssetsDir);
   await fs.mkdir(outDir, { recursive: true });
+
+  // M13 Item 10 (New Cases Only): Text-critical documentary exhibits (receipts, bills,
+  // signing books, registers, ledgers, schedules, certificates) are rendered programmatically
+  // from authoritative structured dossier text so names, figures, dates, and times match 100%.
+  if (
+    params.documentarySource &&
+    isTextCriticalDocumentaryExhibit(params.documentarySource)
+  ) {
+    const filename = `asset_${opaqueHash(params.exhibitCode)}.svg`;
+    const { svg } = renderProgrammaticDocumentarySvg(params.documentarySource);
+    await writeBufferAtomically(path.join(outDir, filename), svg);
+    await persistGeneratedMediaBlob(filename, 'image/svg+xml', Buffer.from(svg, 'utf8'));
+    return {
+      publicUrl: `/generated-assets/${filename}`,
+      generatedLive: false,
+      renderedProgrammatically: true,
+    };
+  }
 
   const openAiKey = getProviderKey('OPENAI_API_KEY');
   if (!params.skipExternalForUnitTest && openAiKey) {

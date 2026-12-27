@@ -36,7 +36,17 @@ export function renderPostCaseScoringAndAnalysis(
     <section id="post-case-analysis-root" class="chamber-card" style="border-color:var(--accent-brass);padding:1rem;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.6rem;">
         <span class="badge badge-brass">POST-TRIAL ADVOCACY REVIEW &amp; UNSEALED RECORD</span>
-        <span class="badge badge-crimson">${esc(rev.verdictVsTruthOutcome.replace(/_/g, ' '))}</span>
+        <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+          <button
+            id="btn-copy-postcase-report"
+            type="button"
+            class="btn-copy-chip"
+            data-copy-postcase="1"
+          >
+            📋 Copy Full Report
+          </button>
+          <span class="badge badge-crimson">${esc(rev.verdictVsTruthOutcome.replace(/_/g, ' '))}</span>
+        </div>
       </div>
 
       ${

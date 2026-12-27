@@ -37,21 +37,85 @@ function extractJsonObject<T>(rawText: string): T {
   }
 }
 
+/**
+ * Removes physical stage directions enclosed in asterisks (`*...*`) from spoken voice output
+ * while collapsing leftover double whitespace cleanly, so gestures/actions are NEVER spoken aloud.
+ */
+export function stripStageDirectionsForSpeech(text: string): string {
+  return text
+    .replace(/\*[^*\n]{1,280}\*/g, ' ')
+    .replace(/\*/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * Stateful streaming filter that strips `*stage directions*` across arbitrary LLM token delta
+ * boundaries so partial asterisk spans can NEVER leak into live Fish Live 3 `replyText` chunks.
+ */
+export function createStreamingStageDirectionStripper(): {
+  pushDelta: (delta: string) => string;
+  flushRemainder: () => string;
+} {
+  let insideAsterisk = false;
+  let bufferedInside = '';
+
+  return {
+    pushDelta(delta: string): string {
+      let out = '';
+      for (let i = 0; i < delta.length; i += 1) {
+        const ch = delta[i]!;
+        if (ch === '*') {
+          if (insideAsterisk) {
+            // Closing asterisk — drop the buffered stage direction and emit a clean space if needed
+            insideAsterisk = false;
+            bufferedInside = '';
+            if (out.length > 0 && !/\s$/.test(out)) {
+              out += ' ';
+            }
+          } else {
+            insideAsterisk = true;
+            bufferedInside = '';
+          }
+        } else if (insideAsterisk) {
+          bufferedInside += ch;
+          // Safety escape: if an unclosed literal '*' exceeds 280 chars or hits a newline without closing,
+          // drop a single-line stage cue at newline or flush if clearly non-stage text
+          if (ch === '\n' && bufferedInside.length > 3) {
+            insideAsterisk = false;
+            bufferedInside = '';
+          } else if (bufferedInside.length > 300) {
+            out += bufferedInside;
+            insideAsterisk = false;
+            bufferedInside = '';
+          }
+        } else {
+          out += ch;
+        }
+      }
+      return out.replace(/[ \t]{2,}/g, ' ');
+    },
+    flushRemainder(): string {
+      // If stream ended while inside an unclosed `*stage direction`, discard the trailing action cue
+      insideAsterisk = false;
+      bufferedInside = '';
+      return '';
+    },
+  };
+}
+
 export function buildFishLive3SpokenFormattingDirective(rules?: DuplexTextRules): string {
   const lines = [
     'SPOKEN FULL-DUPLEX VOICE FORMATTING RULES (FISH LIVE 3):',
-    '- Output ONLY the natural spoken words coming out of your mouth. Never write stage directions, asterisks, brackets, markdown, bullet lists, or speaker prefixes.',
-    '- Keep courtroom and interview answers natural, human, and concise (typically 1 to 4 spoken sentences unless Counsel asks you to walk through a document in detail).',
+    '- Output ONLY the natural spoken words coming out of your mouth. NEVER write stage directions, asterisks (*...*), brackets, markdown, bullet lists, or speaker prefixes.',
+    '- Aim for 2 to 5 spoken sentences during ordinary single-topic questioning, with full flexibility to answer multi-part questions completely and finish every sentence naturally.',
+    '- VARY how you begin answers. NEVER begin consecutive answers with "Yeah", NEVER say "Yeah, no", and do NOT prepend repetitive filler acknowledgements ("Okay,", "Sure,", "Yeah,"). Start directly with your natural in-character answer.',
   ];
-  if (rules?.ack_in_t === false) {
-    lines.push(
-      '- Do NOT begin replies with filler acknowledgements such as "Okay,", "Sure,", "Right,", or "Well," — the Fish Live 3 voice layer adds natural breath and conversational acknowledgements automatically.'
-    );
-  }
   if (rules?.numbers === 'written') {
-    lines.push('- Write numbers in standard written form.');
+    lines.push('- Write numbers in standard written form, preserving exact figures and timestamps.');
   } else if (rules?.numbers === 'spoken') {
-    lines.push('- Spell numbers out as spoken English words.');
+    lines.push('- Spell numbers out clearly as spoken English words while preserving exact figures and timestamps (e.g. 08:12 is eight twelve or twelve minutes past eight, never eight minutes past eight).');
   }
   if (rules?.avoid?.length) {
     lines.push(
@@ -65,14 +129,21 @@ export function buildFishLive3SpokenFormattingDirective(rules?: DuplexTextRules)
   return lines.join('\n');
 }
 
+function endsWithCompleteSentence(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return /[.?!]["'”’)]?$/.test(trimmed);
+}
+
 /**
  * Streams a role-scoped witness/client reply from `claude-haiku-5-5` (thinking disabled for ~450ms TTFT)
- * directly into Fish Live 3 `call.replyText(...)`, supporting instant `AbortSignal` cancellation on barge-in.
+ * directly into Fish Live 3 `call.replyText(...)`, supporting instant `AbortSignal` cancellation on barge-in,
+ * physical stage-direction stripping, and automatic sentence completion so replies NEVER cut off mid-sentence.
  */
 export async function streamClaudeDuplexWitnessReply(params: {
   caseId: string;
   basePersonaInstructions: string;
-  shownExhibitDigests: string[];
+  shownExhibitDigests?: string[];
   textRules?: DuplexTextRules;
   history: ConversationTurnMessage[];
   currentUserQuestion: string;
@@ -84,30 +155,32 @@ export async function streamClaudeDuplexWitnessReply(params: {
     throw new Error('ANTHROPIC_API_KEY is not configured for Fish Live 3 + Claude mode.');
   }
 
-  const client = new Anthropic({ apiKey, timeout: 35_000, maxRetries: 1 });
+  const client = new Anthropic({ apiKey, timeout: 45_000, maxRetries: 1 });
   const systemBlocks = [
     params.basePersonaInstructions,
     buildFishLive3SpokenFormattingDirective(params.textRules),
-    ...(params.shownExhibitDigests.length > 0
+    ...(params.shownExhibitDigests && params.shownExhibitDigests.length > 0
       ? [
-          `EXHIBITS CURRENTLY PLACED ON THE WITNESS LECTERN BEFORE YOU:\n${params.shownExhibitDigests.join('\n\n')}`,
+          `ADDITIONAL EXHIBITS PLACED ON THE WITNESS LECTERN:\n${params.shownExhibitDigests.join('\n\n')}`,
         ]
       : []),
   ].join('\n\n');
 
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
-    ...params.history.slice(-14),
+    ...params.history.slice(-20),
     { role: 'user', content: params.currentUserQuestion },
   ];
 
   const startMs = Date.now();
-  let fullGeneratedText = '';
+  const stageStripper = createStreamingStageDirectionStripper();
+  let fullSpokenText = '';
+  let rawModelText = '';
   let pendingClause = '';
 
   const stream = client.messages.stream(
     {
       model: SERVER_CONFIG.models.claudeCharacterFastModel,
-      max_tokens: 280,
+      max_tokens: 1050,
       thinking: { type: 'disabled' },
       system: systemBlocks,
       messages,
@@ -118,10 +191,14 @@ export async function streamClaudeDuplexWitnessReply(params: {
   for await (const ev of stream) {
     if (params.abortSignal.aborted) break;
     if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
-      const piece = ev.delta.text;
-      if (!piece) continue;
-      fullGeneratedText += piece;
-      pendingClause += piece;
+      const rawPiece = ev.delta.text;
+      if (!rawPiece) continue;
+      rawModelText += rawPiece;
+      const cleanPiece = stageStripper.pushDelta(rawPiece);
+      if (!cleanPiece) continue;
+
+      fullSpokenText += cleanPiece;
+      pendingClause += cleanPiece;
 
       // Flush on natural word/clause boundaries (<= 900 bytes, well inside Fish 4096-byte limit)
       if (
@@ -135,35 +212,169 @@ export async function streamClaudeDuplexWitnessReply(params: {
     }
   }
 
-  if (!params.abortSignal.aborted && pendingClause.length > 0) {
+  stageStripper.flushRemainder();
+
+  let totalInTok = 0;
+  let totalOutTok = 0;
+  let hitMaxTokens = false;
+
+  if (!params.abortSignal.aborted) {
+    try {
+      const finalMsg = await stream.finalMessage();
+      totalInTok += finalMsg.usage?.input_tokens ?? 0;
+      totalOutTok += finalMsg.usage?.output_tokens ?? 0;
+      hitMaxTokens = finalMsg.stop_reason === 'max_tokens';
+    } catch {
+      // ignore if aborted
+    }
+  }
+
+  // If a very long multi-part spoken reply hit max_tokens mid-sentence, seamlessly finish the final sentence!
+  if (
+    !params.abortSignal.aborted &&
+    (hitMaxTokens || !endsWithCompleteSentence(fullSpokenText)) &&
+    fullSpokenText.trim().length > 40 &&
+    !endsWithCompleteSentence(fullSpokenText)
+  ) {
+    try {
+      const tailResp = await client.messages.create(
+        {
+          model: SERVER_CONFIG.models.claudeCharacterFastModel,
+          max_tokens: 150,
+          thinking: { type: 'disabled' },
+          system: systemBlocks,
+          messages: [
+            ...messages,
+            { role: 'assistant', content: rawModelText.trimEnd() },
+            {
+              role: 'user',
+              content:
+                '[SYSTEM CONTINUATION: Your previous spoken sentence cut off mid-thought. Output ONLY the remaining words needed to finish that final sentence naturally in character, with no repetition and no stage directions.]',
+            },
+          ],
+        },
+        { signal: params.abortSignal }
+      );
+      totalInTok += tailResp.usage?.input_tokens ?? 0;
+      totalOutTok += tailResp.usage?.output_tokens ?? 0;
+      const tailBlock = tailResp.content.find((b) => b.type === 'text');
+      const tailClean = stripStageDirectionsForSpeech(
+        tailBlock && tailBlock.type === 'text' ? tailBlock.text : ''
+      );
+      if (tailClean) {
+        const sep = /\s$/.test(fullSpokenText) || /^[,.;:?!]/.test(tailClean) ? '' : ' ';
+        fullSpokenText += `${sep}${tailClean}`;
+        pendingClause += `${sep}${tailClean}`;
+      }
+    } catch {
+      // ignore continuation error if aborted
+    }
+  }
+
+  if (!params.abortSignal.aborted && pendingClause.trim().length > 0) {
     await params.onTextChunk(pendingClause);
     pendingClause = '';
   }
 
-  // Record Anthropic token usage asynchronously without blocking audio completion
-  void stream
-    .finalMessage()
-    .then((finalMsg) => {
-      const inTok = finalMsg.usage?.input_tokens ?? 0;
-      const outTok = finalMsg.usage?.output_tokens ?? 0;
-      return recordProviderUsage({
-        caseId: params.caseId,
-        provider: 'anthropic',
-        operation: 'fish_live3_claude_witness_turn',
-        model: SERVER_CONFIG.models.claudeCharacterFastModel,
-        inputTokens: inTok,
-        outputTokens: outTok,
-        estimatedCostUsd: Number(((inTok * 1.0 + outTok * 5.0) / 1_000_000).toFixed(6)),
-        latencyMs: Date.now() - startMs,
-      });
-    })
-    .catch(() => undefined);
+  if (totalInTok > 0 || totalOutTok > 0) {
+    void recordProviderUsage({
+      caseId: params.caseId,
+      provider: 'anthropic',
+      operation: 'fish_live3_claude_witness_turn',
+      model: SERVER_CONFIG.models.claudeCharacterFastModel,
+      inputTokens: totalInTok,
+      outputTokens: totalOutTok,
+      estimatedCostUsd: Number(((totalInTok * 1.0 + totalOutTok * 5.0) / 1_000_000).toFixed(6)),
+      latencyMs: Date.now() - startMs,
+    }).catch(() => undefined);
+  }
 
-  return { fullGeneratedText };
+  return { fullGeneratedText: fullSpokenText.trim() };
 }
 
 /**
- * Stateless Non-Judge Claude Text Completion (`claude-haiku-5-5` fast character/advocacy turns).
+ * Multi-turn Character Text Interview / Examination Completion (`claude-haiku-5-5`).
+ * Preserves expressive `*stage directions*` in text mode while guaranteeing complete answers
+ * across multi-part questions with automatic sentence-completion continuation if needed.
+ */
+export async function generateCompleteCharacterTextReply(params: {
+  caseId: string;
+  systemPrompt: string;
+  history: ConversationTurnMessage[];
+  currentUserQuestion: string;
+  maxTokens?: number;
+}): Promise<string> {
+  const apiKey = getProviderKey('ANTHROPIC_API_KEY');
+  if (!apiKey) {
+    throw new Error('ANTHROPIC_API_KEY is not configured.');
+  }
+
+  const client = new Anthropic({ apiKey, timeout: 60_000, maxRetries: 1 });
+  const startMs = Date.now();
+  const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
+    ...params.history.slice(-20),
+    { role: 'user', content: params.currentUserQuestion },
+  ];
+
+  const resp = await client.messages.create({
+    model: SERVER_CONFIG.models.claudeCharacterFastModel,
+    max_tokens: params.maxTokens || 1250,
+    thinking: { type: 'disabled' },
+    system: params.systemPrompt,
+    messages,
+  });
+
+  const textBlock = resp.content.find((b) => b.type === 'text');
+  let outText = (textBlock && textBlock.type === 'text' ? textBlock.text : '').trim();
+  let inTok = resp.usage?.input_tokens ?? 0;
+  let outTok = resp.usage?.output_tokens ?? 0;
+
+  if (
+    (resp.stop_reason === 'max_tokens' || !endsWithCompleteSentence(outText)) &&
+    outText.length > 40 &&
+    !endsWithCompleteSentence(outText)
+  ) {
+    const cont = await client.messages.create({
+      model: SERVER_CONFIG.models.claudeCharacterFastModel,
+      max_tokens: 200,
+      thinking: { type: 'disabled' },
+      system: params.systemPrompt,
+      messages: [
+        ...messages,
+        { role: 'assistant', content: outText },
+        {
+          role: 'user',
+          content:
+            '[SYSTEM CONTINUATION: Finish your final incomplete sentence cleanly and naturally in character without repeating prior text.]',
+        },
+      ],
+    });
+    inTok += cont.usage?.input_tokens ?? 0;
+    outTok += cont.usage?.output_tokens ?? 0;
+    const contBlock = cont.content.find((b) => b.type === 'text');
+    const tail = (contBlock && contBlock.type === 'text' ? contBlock.text : '').trim();
+    if (tail) {
+      const sep = /^[,.;:?!'")]/.test(tail) ? '' : ' ';
+      outText = `${outText}${sep}${tail}`.trim();
+    }
+  }
+
+  await recordProviderUsage({
+    caseId: params.caseId,
+    provider: 'anthropic',
+    operation: 'persona_text_fallback_turn',
+    model: SERVER_CONFIG.models.claudeCharacterFastModel,
+    inputTokens: inTok,
+    outputTokens: outTok,
+    estimatedCostUsd: Number(((inTok * 1.0 + outTok * 5.0) / 1_000_000).toFixed(6)),
+    latencyMs: Date.now() - startMs,
+  });
+
+  return outText;
+}
+
+/**
+ * Stateless Non-Judge Claude Text Completion (`claude-haiku-5-5` fast advocacy / referee turns).
  */
 export async function callClaudeNonJudgeText(params: {
   caseId?: string;
@@ -181,7 +392,7 @@ export async function callClaudeNonJudgeText(params: {
   const startMs = Date.now();
   const resp = await client.messages.create({
     model: SERVER_CONFIG.models.claudeCharacterFastModel,
-    max_tokens: params.maxTokens || 550,
+    max_tokens: params.maxTokens || 850,
     thinking: { type: 'disabled' },
     system: params.systemPrompt,
     messages: [{ role: 'user', content: params.userPrompt }],

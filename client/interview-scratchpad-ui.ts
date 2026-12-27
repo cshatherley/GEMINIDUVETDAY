@@ -49,14 +49,24 @@ function renderInlineExhibitWordingCard(
             ${esc(doc.title)}
           </div>
         </div>
-        <button
-          type="button"
-          class="btn btn-compact"
-          style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.74rem;background:rgba(20,15,10,0.88);color:#f5ede0;"
-          data-close-peek-exhibit="1"
-        >
-          Close Wording ✕
-        </button>
+        <div style="display:flex;gap:0.3rem;align-items:center;">
+          <button
+            type="button"
+            class="btn-copy-chip"
+            data-copy-doc="${esc(doc.evidenceId)}"
+            title="Copy full exhibit document or transcript"
+          >
+            📋 Copy Exhibit
+          </button>
+          <button
+            type="button"
+            class="btn btn-compact"
+            style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.74rem;background:rgba(20,15,10,0.88);color:#f5ede0;"
+            data-close-peek-exhibit="1"
+          >
+            Close ✕
+          </button>
+        </div>
       </div>
 
       <div style="font-family:var(--font-mono);font-size:0.73rem;color:var(--ink-vellum-muted);margin-bottom:0.45rem;padding-bottom:0.35rem;border-bottom:1px solid rgba(0,0,0,0.16);">
@@ -340,8 +350,18 @@ function renderPreparedQuestionsPane(params: {
 
   return `
     <div>
-      <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--text-muted);margin-bottom:0.3rem;">
-        QUESTION SHEET BY WITNESS ${liveCallOpen ? '(SWITCHING SHEET KEEPS MIC &amp; AVATAR LIVE)' : ''}
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;">
+        <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--text-muted);">
+          QUESTION SHEET BY WITNESS ${liveCallOpen ? '(SWITCHING SHEET KEEPS MIC &amp; AVATAR LIVE)' : ''}
+        </div>
+        <button
+          type="button"
+          class="btn-copy-chip"
+          data-copy-q-sheet="${esc(targetChar.characterId)}"
+          title="Copy ${esc(targetChar.fullName)} question sheet"
+        >
+          📋 Copy Q Sheet
+        </button>
       </div>
       <div class="chip-scroll-row" style="margin-bottom:0.55rem;">
         ${callableCast
@@ -544,14 +564,24 @@ function renderPinnedEvidencePane(params: {
         <span style="font-family:var(--font-mono);font-size:0.71rem;color:var(--text-muted);">
           PINNED CLUES, TIMESTAMPS &amp; INLINE VERBATIM WORDING (${totalPinnedCount})
         </span>
-        <input
-          id="input-scratchpad-pin-filter"
-          class="input-field"
-          type="search"
-          style="max-width:190px;min-height:34px;padding:0.25rem 0.55rem;font-size:0.8rem;"
-          placeholder="Filter DOC, time, clue…"
-          value="${esc(pinFilterQuery)}"
-        />
+        <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+          <button
+            type="button"
+            class="btn-copy-chip"
+            data-copy-all-pins="1"
+            title="Copy all pinned evidence notes"
+          >
+            📋 Copy Pins
+          </button>
+          <input
+            id="input-scratchpad-pin-filter"
+            class="input-field"
+            type="search"
+            style="max-width:170px;min-height:32px;padding:0.2rem 0.5rem;font-size:0.79rem;"
+            placeholder="Filter DOC, time…"
+            value="${esc(pinFilterQuery)}"
+          />
+        </div>
       </div>
 
       ${
@@ -580,11 +610,22 @@ function renderPinnedEvidencePane(params: {
                               : ''
                           }
                         </div>
-                        ${
-                          doc?.documentDate
-                            ? `<span style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);">🕒 ${esc(doc.documentDate)}</span>`
-                            : ''
-                        }
+                        <div style="display:flex;align-items:center;gap:0.35rem;">
+                          ${
+                            doc?.documentDate
+                              ? `<span style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);">🕒 ${esc(doc.documentDate)}</span>`
+                              : ''
+                          }
+                          <button
+                            type="button"
+                            class="btn-copy-chip"
+                            style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;"
+                            data-copy-pin="${esc(an.annotationId)}"
+                            title="Copy this pinned note"
+                          >
+                            📋 Copy
+                          </button>
+                        </div>
                       </div>
 
                       ${
@@ -667,6 +708,13 @@ function renderPinnedEvidencePane(params: {
                           data-show-witness="${esc(doc.evidenceId)}"
                         >
                           ${liveCallOpen ? 'Put on Lectern' : 'Select Exhibit'}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-copy-chip"
+                          data-copy-doc="${esc(doc.evidenceId)}"
+                        >
+                          📋 Copy Doc
                         </button>
                       </div>
                     </div>
@@ -775,7 +823,15 @@ function renderLiveNotesPane(params: {
         <span style="font-family:var(--font-mono);font-size:0.71rem;color:var(--text-muted);">
           LOGGED LIVE OBSERVATIONS (${displayedNotes.length})
         </span>
-        <div style="display:flex;gap:0.3rem;">
+        <div style="display:flex;gap:0.3rem;align-items:center;flex-wrap:wrap;">
+          <button
+            type="button"
+            class="btn-copy-chip"
+            data-copy-live-notes="1"
+            title="Copy live observations and rough pad"
+          >
+            📋 Copy Notes
+          </button>
           <button
             type="button"
             class="filter-chip ${liveNotesFilterMode === 'CURRENT_WITNESS' ? 'active' : ''}"

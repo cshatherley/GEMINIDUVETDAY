@@ -58,6 +58,20 @@ import {
   renderPostCaseScoringAndAnalysis,
   renderVaultAndDevSettingsBlock,
 } from './postcase-and-dev-ui.js';
+import {
+  copyTextToClipboard,
+  formatAllPinnedNotesForCopy,
+  formatDossierDocumentForCopy,
+  formatFullNotebookForCopy,
+  formatFullTranscriptForCopy,
+  formatJudgmentAndVerdictForCopy,
+  formatLiveNotesForCopy,
+  formatPinnedNoteForCopy,
+  formatPostCaseReportForCopy,
+  formatSingleUtteranceForCopy,
+  formatWitnessQuestionSheetForCopy,
+  renderFormattedUtteranceHtml,
+} from './copy-utils.js';
 
 type ActiveView = 'ARRIVAL' | 'COMPILING' | 'CASE_WORKSPACE';
 type WorkspaceTab = 'DOSSIER' | 'SPEAK' | 'NOTEBOOK' | 'DOCKET';
@@ -127,7 +141,10 @@ interface AppState {
   lastAudioLatencyMs: number | null;
   lastAvatarLatencyMs: number | null;
   shownExhibitInCall: string | null;
+  liveExhibitPickerOpen: boolean;
+  liveExhibitFilter: string;
   transcriptSearch: string;
+  lastCopiedBadgeKey: string | null;
 
   // Interview & Cross-Examination Preparation Scratchpad UI state
   scratchpadExpanded: boolean;
@@ -164,12 +181,15 @@ interface AppState {
     | 'RAISE_OBJECTION'
     | 'CONFIRM_CONSULTATION'
     | 'FIX_STT_TYPO'
-    | 'PIN_NOTE';
+    | 'PIN_NOTE'
+    | 'COPY_FALLBACK';
   modalTargetEvidenceId?: string;
   modalTargetUtteranceId?: string;
   modalSttDraft?: string;
   pendingConsultationQuestion?: string;
   proceduralHelpReply?: string;
+  copyFallbackTitle?: string;
+  copyFallbackText?: string;
 }
 
 const audioCtrl = new CourtAudioAndAvatarController();
@@ -177,6 +197,7 @@ let jobPollTimer: number | null = null;
 let scratchpadSaveChain: Promise<void> = Promise.resolve();
 let scratchpadInFlightCount = 0;
 let freeformSaveTimer: number | null = null;
+let copyFlashTimer: number | null = null;
 let lastRenderedView: AppState['view'] = 'ARRIVAL';
 let lastRenderedTab: WorkspaceTab = 'DOSSIER';
 
@@ -242,7 +263,10 @@ const state: AppState = {
   lastAudioLatencyMs: null,
   lastAvatarLatencyMs: null,
   shownExhibitInCall: null,
+  liveExhibitPickerOpen: false,
+  liveExhibitFilter: '',
   transcriptSearch: '',
+  lastCopiedBadgeKey: null,
 
   scratchpadExpanded: true,
   scratchpadSubTab: 'QUESTIONS',
@@ -290,7 +314,75 @@ function showToast(msg: string, tone: AppState['toastTone'] = 'INFO'): void {
       state.toastMessage = null;
       render();
     }
-  }, 5200);
+  }, 4200);
+}
+
+async function triggerCopyWithFeedback(
+  text: string,
+  label: string,
+  badgeKey?: string
+): Promise<void> {
+  const outcome = await copyTextToClipboard(text);
+  if (outcome.ok) {
+    if (badgeKey) {
+      state.lastCopiedBadgeKey = badgeKey;
+      if (copyFlashTimer !== null) window.clearTimeout(copyFlashTimer);
+      copyFlashTimer = window.setTimeout(() => {
+        copyFlashTimer = null;
+        if (state.lastCopiedBadgeKey === badgeKey) {
+          state.lastCopiedBadgeKey = null;
+          render();
+        }
+      }, 1800);
+    }
+    showToast(`Copied ${label} to clipboard.`, 'SUCCESS');
+    return;
+  }
+
+  state.copyFallbackTitle = label;
+  state.copyFallbackText = text;
+  state.activeModal = 'COPY_FALLBACK';
+  render();
+  const fallbackTa = document.getElementById('textarea-copy-fallback') as HTMLTextAreaElement | null;
+  if (fallbackTa) {
+    fallbackTa.focus({ preventScroll: true });
+    fallbackTa.select();
+  }
+}
+
+/**
+ * Atomically switches the active participant/witness across portrait, TalkingAvatar mount,
+ * live caption strip, transcript feed, and scratchpad so stale dialogue or names from a
+ * previous witness can NEVER linger over the new witness's portrait (Item 9).
+ */
+async function switchActiveCharacter(c: CasePublic, nextCharId: string): Promise<void> {
+  const isDifferent = state.selectedCharacterId !== nextCharId;
+  if (isDifferent && audioCtrl.liveCallOpen) {
+    await audioCtrl.stopLiveCharacterCall();
+  }
+  if (isDifferent) {
+    const existingMount = document.getElementById('talking-avatar-mount');
+    if (existingMount) {
+      existingMount.innerHTML = '';
+    }
+    state.liveRollingSpeaker = '';
+    state.liveRollingText = '';
+    state.shownExhibitInCall = null;
+    state.liveExhibitPickerOpen = false;
+    state.liveExhibitFilter = '';
+    state.avatarVideoState = 'IDLE';
+    state.avatarFallbackReason = '';
+    state.voiceCallStatus = 'IDLE';
+    state.voiceCallDetail = 'Tap Start Voice Call to speak via your microphone';
+    state.transcriptSearch = '';
+    if (state.devAuthorized) {
+      state.devSelectedWitnessId = nextCharId;
+    }
+  }
+  state.selectedCharacterId = nextCharId;
+  state.scratchpadCharacterId = nextCharId;
+  state.scratchpadEditingQuestionId = null;
+  render();
 }
 
 function enqueueScratchpadSave(
@@ -491,6 +583,13 @@ async function openCaseById(caseId: string): Promise<void> {
     state.scratchpadPeekEvidenceId = null;
     state.scratchpadEditingQuestionId = null;
     state.scratchpadSyncStatus = 'IDLE';
+    state.liveRollingSpeaker = '';
+    state.liveRollingText = '';
+    state.shownExhibitInCall = null;
+    state.liveExhibitPickerOpen = false;
+    state.liveExhibitFilter = '';
+    state.avatarVideoState = 'IDLE';
+    state.avatarFallbackReason = '';
     state.devSelectedWitnessId = defaultChar;
     window.location.hash = `case=${caseData.caseId}`;
 
@@ -725,11 +824,17 @@ function renderDossierTab(c: CasePublic): string {
       if (!doc) {
         return `<div class="chamber-card"><p style="color:var(--text-muted);">Pin a second dossier item to Slot ${slot} to compare dates, quotes, and provenance side by side.</p></div>`;
       }
+      const copyKey = `doc:${doc.evidenceId}`;
       return `
         <article class="vellum-sheet" style="margin-top:0;">
-          <div class="vellum-meta" style="display:flex;justify-content:space-between;align-items:center;">
+          <div class="vellum-meta" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.35rem;">
             <span><strong>SLOT ${slot} · ${esc(doc.evidenceId)}</strong> (${esc(doc.documentDate)})</span>
-            <span class="badge" style="color:var(--ink-vellum);border-color:rgba(0,0,0,0.25);">${esc(doc.exhibitStatus)}</span>
+            <div style="display:flex;gap:0.35rem;align-items:center;">
+              <button type="button" class="btn-copy-chip ${state.lastCopiedBadgeKey === copyKey ? 'copied-flash' : ''}" data-copy-doc="${esc(doc.evidenceId)}">
+                ${state.lastCopiedBadgeKey === copyKey ? '✓ Copied' : '📋 Copy'}
+              </button>
+              <span class="badge" style="color:var(--ink-vellum);border-color:rgba(0,0,0,0.25);">${esc(doc.exhibitStatus)}</span>
+            </div>
           </div>
           <h3 style="font-size:1.25rem;margin-bottom:0.45rem;">${esc(doc.title)}</h3>
           <div class="vellum-body" style="font-size:0.95rem;max-height:360px;overflow-y:auto;">${esc(
@@ -898,12 +1003,26 @@ function renderDossierTab(c: CasePublic): string {
 
       ${
         selectedDoc
-          ? `
+          ? (() => {
+              const docCopyKey = `doc:${selectedDoc.evidenceId}`;
+              const isDocCopied = state.lastCopiedBadgeKey === docCopyKey;
+              return `
         <article class="vellum-sheet" id="active-document-viewer">
           <div class="vellum-meta">
-            <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.4rem;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
               <strong>${esc(selectedDoc.evidenceId)} · ${esc(selectedDoc.category.replace(/_/g, ' '))}</strong>
-              <span>Date: ${esc(selectedDoc.documentDate)}</span>
+              <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                <span>Date: ${esc(selectedDoc.documentDate)}</span>
+                <button
+                  type="button"
+                  id="btn-copy-active-doc-top"
+                  class="btn-copy-chip ${isDocCopied ? 'copied-flash' : ''}"
+                  data-copy-doc="${esc(selectedDoc.evidenceId)}"
+                  title="Copy full document with reference ID, date, provenance &amp; all pages"
+                >
+                  ${isDocCopied ? '✓ Copied' : `📋 Copy ${pageCount > 1 ? `All ${pageCount} Pages` : 'Document'}`}
+                </button>
+              </div>
             </div>
             <div>Source: ${esc(selectedDoc.sourceAttribution)}</div>
             <div>Provenance: ${esc(selectedDoc.provenanceSummary)} (${
@@ -937,17 +1056,26 @@ function renderDossierTab(c: CasePublic): string {
             <div style="margin:0.75rem 0;padding:0.65rem;background:var(--bg-vellum-alt);border-radius:var(--radius-sm);">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.4rem;flex-wrap:wrap;">
                 <div style="font-family:var(--font-mono);font-size:0.76rem;">RECORDED AUDIO EXHIBIT — ${esc(selectedDoc.evidenceId)}</div>
-                <button
-                  type="button"
-                  class="btn btn-compact btn-brass"
-                  data-play-recorded-clip="${esc(selectedDoc.audioUrl)}"
-                >
-                  ${
-                    audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === selectedDoc.audioUrl
-                      ? '⏹ Stop Audio'
-                      : '🔊 Play Exhibit'
-                  }
-                </button>
+                <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">
+                  <button
+                    type="button"
+                    class="btn-copy-chip ${isDocCopied ? 'copied-flash' : ''}"
+                    data-copy-doc="${esc(selectedDoc.evidenceId)}"
+                  >
+                    ${isDocCopied ? '✓ Copied' : '📋 Copy Transcript'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-compact btn-brass"
+                    data-play-recorded-clip="${esc(selectedDoc.audioUrl)}"
+                  >
+                    ${
+                      audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === selectedDoc.audioUrl
+                        ? '⏹ Stop Audio'
+                        : '🔊 Play Exhibit'
+                    }
+                  </button>
+                </div>
               </div>
               <audio
                 controls
@@ -982,6 +1110,14 @@ function renderDossierTab(c: CasePublic): string {
           }
 
           <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:1rem;padding-top:0.8rem;border-top:1px solid rgba(0,0,0,0.18);">
+            <button
+              type="button"
+              id="btn-copy-active-doc-bottom"
+              class="btn-copy-chip ${isDocCopied ? 'copied-flash' : ''}"
+              data-copy-doc="${esc(selectedDoc.evidenceId)}"
+            >
+              ${isDocCopied ? '✓ Copied' : '📋 Copy Document'}
+            </button>
             <button type="button" class="btn btn-compact" data-bookmark-doc="${esc(selectedDoc.evidenceId)}">
               ${bookSet.has(selectedDoc.evidenceId) ? '★ Bookmarked' : '☆ Bookmark'}
             </button>
@@ -1001,7 +1137,8 @@ function renderDossierTab(c: CasePublic): string {
             }
           </div>
         </article>
-      `
+      `;
+            })()
           : ''
       }
     </div>
@@ -1033,7 +1170,14 @@ function renderSpeakTab(c: CasePublic): string {
     return `
       <div>
         <div class="chamber-card" style="border-color:var(--accent-brass);">
-          <span class="badge badge-brass">${isOpening ? 'Assize Opening Address' : 'Final Closing Speech to the Bench'}</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+            <span class="badge badge-brass">${isOpening ? 'Assize Opening Address' : 'Final Closing Speech to the Bench'}</span>
+            ${
+              playerUtterance
+                ? `<button type="button" class="btn-copy-chip" data-copy-utterance="${esc(playerUtterance.utteranceId)}">📋 Copy Delivered Speech</button>`
+                : ''
+            }
+          </div>
           <h2 style="font-size:1.45rem;margin:0.35rem 0;">${
             isOpening
               ? 'Deliver Your Opening Address'
@@ -1087,9 +1231,12 @@ function renderSpeakTab(c: CasePublic): string {
           isClosing && c.opponentClosingTranscript
             ? `
           <div class="chamber-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.4rem;">
               <span class="badge badge-crimson">Opposing Counsel Closing Reply</span>
-              <span style="font-size:0.8rem;color:var(--text-muted);">Recorded as Advocacy</span>
+              <div style="display:flex;align-items:center;gap:0.4rem;">
+                <button type="button" class="btn-copy-chip" data-copy-opponent-closing="1">📋 Copy Reply</button>
+                <span style="font-size:0.8rem;color:var(--text-muted);">Recorded as Advocacy</span>
+              </div>
             </div>
             ${
               c.opponentClosingAudioUrl
@@ -1152,6 +1299,26 @@ function renderSpeakTab(c: CasePublic): string {
           .includes(tSearch)
       )
     : relevantTranscript;
+
+  const canQuestionCurrentChar =
+    !(isPrep && !activeChar.canInterviewPreTrial) &&
+    !(isExam && c.activeWitnessId !== activeChar.characterId);
+
+  const liveExFilter = state.liveExhibitFilter.trim().toLowerCase();
+  const liveFilteredDossier = liveExFilter
+    ? c.dossier.filter((d) =>
+        `${d.evidenceId} ${d.title} ${d.documentDate} ${d.category}`
+          .toLowerCase()
+          .includes(liveExFilter)
+      )
+    : c.dossier;
+  const shownDoc = state.shownExhibitInCall
+    ? c.dossier.find((d) => d.evidenceId === state.shownExhibitInCall) || null
+    : null;
+
+  const fullTranscriptCopyKey = isPrep
+    ? `full-transcript:${activeChar.characterId}`
+    : 'full-transcript:court';
 
   return `
     <div>
@@ -1228,10 +1395,7 @@ function renderSpeakTab(c: CasePublic): string {
           ${
             !audioCtrl.liveCallOpen
               ? `<button id="btn-mic-toggle" class="btn btn-brass" style="grid-column:span 2;" type="button" ${
-                  (isPrep && !activeChar.canInterviewPreTrial) ||
-                  (isExam && c.activeWitnessId !== activeChar.characterId)
-                    ? 'disabled'
-                    : ''
+                  !canQuestionCurrentChar ? 'disabled' : ''
                 }>
                   🎙 Start Live Voice &amp; Witness Session
                  </button>`
@@ -1250,6 +1414,101 @@ function renderSpeakTab(c: CasePublic): string {
                     : ''
                 }
               `
+          }
+        </div>
+
+        <!-- M13 Item 5: Mobile-Friendly Live Voice Exhibit Presentation (No Disconnection!) -->
+        <div class="live-exhibit-bar">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.45rem;flex-wrap:wrap;">
+            <button
+              id="btn-toggle-live-exhibit-picker"
+              data-testid="btn-toggle-live-exhibit-picker"
+              type="button"
+              class="btn ${audioCtrl.liveCallOpen ? 'btn-brass' : ''} btn-compact"
+              style="flex:1;min-height:40px;"
+              aria-expanded="${state.liveExhibitPickerOpen ? 'true' : 'false'}"
+              ${!canQuestionCurrentChar ? 'disabled' : ''}
+            >
+              📄 Put Exhibit to Witness ${state.liveExhibitPickerOpen ? '▲' : '▼'}
+            </button>
+            ${
+              shownDoc
+                ? `<span class="badge badge-brass" title="${esc(shownDoc.title)}">Lectern: ${esc(shownDoc.evidenceId)}</span>`
+                : ''
+            }
+          </div>
+
+          ${
+            state.liveExhibitPickerOpen
+              ? `
+                <div class="live-exhibit-drawer" data-testid="live-exhibit-drawer">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.4rem;">
+                    <span style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);">
+                      ${
+                        audioCtrl.liveCallOpen
+                          ? `LIVE VOICE PRESENTATION TO ${esc(activeChar.fullName.toUpperCase())}`
+                          : `STAGE EXHIBIT FOR ${esc(activeChar.fullName.toUpperCase())}`
+                      }
+                    </span>
+                    <input
+                      id="input-live-exhibit-filter"
+                      class="input-field"
+                      type="search"
+                      style="max-width:175px;min-height:32px;padding:0.2rem 0.5rem;font-size:0.79rem;"
+                      placeholder="Filter DOC, date…"
+                      value="${esc(state.liveExhibitFilter)}"
+                    />
+                  </div>
+                  <p style="font-size:0.77rem;color:var(--text-muted);margin:0 0 0.5rem;">
+                    ${
+                      audioCtrl.liveCallOpen
+                        ? 'Witness receives full exhibit contents immediately without disconnecting your voice call, acknowledges aloud, and responds naturally. Private presentation does not auto-admit courtroom evidence.'
+                        : 'Select an exhibit to place on the lectern (or start your live voice call first to hear the witness acknowledge it aloud).'
+                    }
+                  </p>
+                  ${
+                    liveFilteredDossier.length === 0
+                      ? `<div style="font-size:0.82rem;color:var(--text-muted);">No exhibits match that filter.</div>`
+                      : liveFilteredDossier
+                          .map((doc) => {
+                            const isOnLectern = state.shownExhibitInCall === doc.evidenceId;
+                            return `
+                              <div class="live-exhibit-row ${isOnLectern ? 'on-lectern' : ''}">
+                                <div style="min-width:0;flex:1;">
+                                  <div style="font-family:var(--font-mono);font-size:0.73rem;color:var(--accent-brass-strong);">
+                                    ${esc(doc.evidenceId)} · ${esc(doc.documentDate)}
+                                    ${isOnLectern ? ' · <strong>ON LECTERN</strong>' : ''}
+                                  </div>
+                                  <div style="font-size:0.85rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                                    ${esc(doc.title)}
+                                  </div>
+                                </div>
+                                <div style="display:flex;gap:0.3rem;flex-shrink:0;">
+                                  <button
+                                    type="button"
+                                    class="btn btn-compact"
+                                    style="min-height:32px;padding:0.15rem 0.48rem;font-size:0.73rem;"
+                                    data-peek-exhibit="${esc(doc.evidenceId)}"
+                                  >
+                                    👁 Peek
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn btn-brass btn-compact"
+                                    style="min-height:32px;padding:0.15rem 0.6rem;font-size:0.74rem;"
+                                    data-put-live-exhibit="${esc(doc.evidenceId)}"
+                                  >
+                                    ${audioCtrl.liveCallOpen ? 'Put Live' : 'Stage'}
+                                  </button>
+                                </div>
+                              </div>
+                            `;
+                          })
+                          .join('')
+                  }
+                </div>
+              `
+              : ''
           }
         </div>
 
@@ -1317,57 +1576,76 @@ function renderSpeakTab(c: CasePublic): string {
             class="input-field"
             type="text"
             placeholder="Ask ${esc(activeChar.fullName)} a question…"
-            ${
-              (isPrep && !activeChar.canInterviewPreTrial) ||
-              (isExam && c.activeWitnessId !== activeChar.characterId)
-                ? 'disabled'
-                : ''
-            }
+            ${!canQuestionCurrentChar ? 'disabled' : ''}
           />
           <button id="btn-send-text-q" class="btn btn-brass btn-compact" type="submit" ${
-            (isPrep && !activeChar.canInterviewPreTrial) ||
-            (isExam && c.activeWitnessId !== activeChar.characterId)
-              ? 'disabled'
-              : ''
+            !canQuestionCurrentChar ? 'disabled' : ''
           }>Ask</button>
         </div>
       </form>
 
       <!-- Verbatim Speaker-Attributed Transcript -->
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin:0.8rem 0 0.45rem;">
-        <h3 style="font-size:1.15rem;">${isPrep ? 'Verbatim Interview Record' : 'Official Courtroom Transcript'}</h3>
-        <input
-          id="input-transcript-search"
-          class="input-field"
-          style="max-width:190px;min-height:36px;padding:0.3rem 0.6rem;font-size:0.83rem;"
-          type="search"
-          placeholder="Filter transcript…"
-          value="${esc(state.transcriptSearch)}"
-        />
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin:0.8rem 0 0.45rem;">
+        <h3 style="font-size:1.15rem;">${isPrep ? `Verbatim Interview Record (${relevantTranscript.length})` : `Official Courtroom Transcript (${relevantTranscript.length})`}</h3>
+        <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+          <button
+            id="btn-copy-full-transcript"
+            type="button"
+            class="btn-copy-chip ${state.lastCopiedBadgeKey === fullTranscriptCopyKey ? 'copied-flash' : ''}"
+            data-copy-full-transcript="${isPrep ? 'INTERVIEW' : 'COURT'}"
+            ${relevantTranscript.length === 0 ? 'disabled' : ''}
+          >
+            ${state.lastCopiedBadgeKey === fullTranscriptCopyKey ? '✓ Copied Full Transcript' : '📋 Copy Full Transcript'}
+          </button>
+          <input
+            id="input-transcript-search"
+            class="input-field"
+            style="max-width:175px;min-height:34px;padding:0.25rem 0.55rem;font-size:0.81rem;"
+            type="search"
+            placeholder="Filter transcript…"
+            value="${esc(state.transcriptSearch)}"
+          />
+        </div>
       </div>
 
       <div class="transcript-feed">
         ${
           visibleUtterances.length === 0
-            ? `<div class="chamber-card"><p style="margin:0;color:var(--text-muted);font-size:0.88rem;">No recorded turns yet. Start a live microphone call or send a question above.</p></div>`
+            ? `<div class="chamber-card"><p style="margin:0;color:var(--text-muted);font-size:0.88rem;">No recorded turns yet for ${esc(activeChar.fullName)}. Start a live microphone call or send a question above.</p></div>`
             : visibleUtterances
                 .slice()
                 .reverse()
-                .map(
-                  (u) => `
+                .map((u) => {
+                  const turnCopyKey = `utt:${u.utteranceId}`;
+                  const qaCopyKey = `qa:${u.utteranceId}`;
+                  return `
                 <div class="utterance-card ${u.speakerRole === 'PLAYER_COUNSEL' ? 'player' : ''} ${u.struckFromRecord ? 'struck' : ''}">
                   <div class="utterance-header">
                     <span>#${u.sequenceNumber} · <strong>${esc(u.speakerName)}</strong> ${u.isAdvocacyOnly ? '(ADVOCACY)' : ''}</span>
-                    <span>
+                    <span style="display:inline-flex;align-items:center;gap:0.28rem;flex-wrap:wrap;">
                       ${u.struckFromRecord ? '<strong style="color:#e57373;">STRUCK</strong>' : ''}
                       ${
+                        u.speakerRole !== 'PLAYER_COUNSEL'
+                          ? `<button type="button" class="btn-copy-chip ${state.lastCopiedBadgeKey === qaCopyKey ? 'copied-flash' : ''}" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;" data-copy-qa="${esc(u.utteranceId)}" title="Copy Counsel question + Witness answer">${state.lastCopiedBadgeKey === qaCopyKey ? '✓ Q&amp;A' : '📋 Q&amp;A'}</button>`
+                          : ''
+                      }
+                      <button
+                        type="button"
+                        class="btn-copy-chip ${state.lastCopiedBadgeKey === turnCopyKey ? 'copied-flash' : ''}"
+                        style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;"
+                        data-copy-utterance="${esc(u.utteranceId)}"
+                        title="Copy Turn #${u.sequenceNumber}"
+                      >
+                        ${state.lastCopiedBadgeKey === turnCopyKey ? '✓ Copied' : '📋 Copy'}
+                      </button>
+                      ${
                         u.speakerRole === 'PLAYER_COUNSEL' && !c.verdict
-                          ? `<button type="button" class="btn btn-compact" style="min-height:26px;padding:0.1rem 0.45rem;font-size:0.72rem;" data-fix-stt="${esc(u.utteranceId)}">Fix STT</button>`
+                          ? `<button type="button" class="btn btn-compact" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.7rem;" data-fix-stt="${esc(u.utteranceId)}">Fix STT</button>`
                           : ''
                       }
                     </span>
                   </div>
-                  <div style="font-size:0.94rem;">${esc(u.text)}</div>
+                  <div style="font-size:0.94rem;line-height:1.45;">${renderFormattedUtteranceHtml(u.text)}</div>
                   ${
                     u.referencedEvidenceIds.length
                       ? `<div style="margin-top:0.3rem;display:flex;gap:0.3rem;flex-wrap:wrap;">
@@ -1381,8 +1659,8 @@ function renderSpeakTab(c: CasePublic): string {
                       : ''
                   }
                 </div>
-              `
-                )
+              `;
+                })
                 .join('')
         }
       </div>
@@ -1414,7 +1692,17 @@ function renderNotebookTab(c: CasePublic): string {
   return `
     <div>
       <div class="chamber-card">
-        <span class="badge badge-brass">Confidential Counsel Workproduct</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+          <span class="badge badge-brass">Confidential Counsel Workproduct</span>
+          <button
+            id="btn-copy-full-notebook"
+            type="button"
+            class="btn-copy-chip ${state.lastCopiedBadgeKey === 'notebook:full' ? 'copied-flash' : ''}"
+            data-copy-full-notebook="1"
+          >
+            ${state.lastCopiedBadgeKey === 'notebook:full' ? '✓ Copied Notebook' : '📋 Copy Full Notebook'}
+          </button>
+        </div>
         <h2 style="font-size:1.35rem;margin:0.35rem 0 0.2rem;">Private Case Theory &amp; Closing Prep</h2>
         <p style="font-size:0.84rem;color:var(--text-muted);margin:0 0 0.7rem;">
           Strictly private to your Chambers. Never visible to Opposing Counsel or the Presiding Judge.
@@ -1463,7 +1751,17 @@ function renderNotebookTab(c: CasePublic): string {
       </div>
 
       <div class="chamber-card">
-        <h3 style="font-size:1.2rem;margin-bottom:0.5rem;">Pinned Exhibit Notes (${c.notebook.annotations.length})</h3>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.5rem;">
+          <h3 style="font-size:1.2rem;margin:0;">Pinned Exhibit Notes (${c.notebook.annotations.length})</h3>
+          <button
+            type="button"
+            class="btn-copy-chip ${state.lastCopiedBadgeKey === 'pins:all' ? 'copied-flash' : ''}"
+            data-copy-all-pins="1"
+            ${c.notebook.annotations.length === 0 ? 'disabled' : ''}
+          >
+            ${state.lastCopiedBadgeKey === 'pins:all' ? '✓ Copied All Pins' : '📋 Copy All Pins'}
+          </button>
+        </div>
         ${
           c.notebook.annotations.length === 0
             ? `<p style="margin:0;font-size:0.85rem;color:var(--text-muted);">Open any document in Dossier and tap "+ Pin Note" to attach clue annotations.</p>`
@@ -1471,11 +1769,21 @@ function renderNotebookTab(c: CasePublic): string {
                 .map(
                   (an) => `
                 <div style="padding:0.6rem;background:var(--bg-panel);border-left:3px solid var(--accent-brass);margin-bottom:0.45rem;border-radius:0 var(--radius-sm) var(--radius-sm) 0;">
-                  <div style="font-family:var(--font-mono);font-size:0.76rem;color:var(--accent-brass-strong);">
-                    <button type="button" class="badge badge-brass" style="cursor:pointer;" data-jump-doc="${esc(an.evidenceId)}">${esc(an.evidenceId)}</button>
-                    ${an.argumentTag ? ` · ${esc(an.argumentTag)}` : ''}
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;font-family:var(--font-mono);font-size:0.76rem;color:var(--accent-brass-strong);">
+                    <div>
+                      <button type="button" class="badge badge-brass" style="cursor:pointer;" data-jump-doc="${esc(an.evidenceId)}">${esc(an.evidenceId)}</button>
+                      ${an.argumentTag ? ` · ${esc(an.argumentTag)}` : ''}
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-copy-chip ${state.lastCopiedBadgeKey === `pin:${an.annotationId}` ? 'copied-flash' : ''}"
+                      style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;"
+                      data-copy-pin="${esc(an.annotationId)}"
+                    >
+                      ${state.lastCopiedBadgeKey === `pin:${an.annotationId}` ? '✓ Copied' : '📋 Copy'}
+                    </button>
                   </div>
-                  <div style="font-size:0.9rem;margin-top:0.25rem;">${esc(an.noteText)}</div>
+                  <div style="font-size:0.9rem;margin-top:0.25rem;white-space:pre-wrap;">${esc(an.noteText)}</div>
                 </div>
               `
                 )
@@ -1506,6 +1814,7 @@ function renderNotebookTab(c: CasePublic): string {
               const lNotes = (c.notebook.liveWitnessNotes || []).filter(
                 (n) => n.characterId === m.characterId
               );
+              const qCopyKey = `qsheet:${m.characterId}`;
               return `
                 <div style="padding:0.55rem 0.7rem;background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.45rem;">
                   <div>
@@ -1514,14 +1823,23 @@ function renderNotebookTab(c: CasePublic): string {
                       ${done}/${qs.length} questions ticked · ${lNotes.length} live observations
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    class="btn btn-brass btn-compact"
-                    style="min-height:32px;padding:0.2rem 0.65rem;font-size:0.76rem;"
-                    data-jump-scratchpad-char="${esc(m.characterId)}"
-                  >
-                    Open Pad →
-                  </button>
+                  <div style="display:flex;gap:0.35rem;align-items:center;">
+                    <button
+                      type="button"
+                      class="btn-copy-chip ${state.lastCopiedBadgeKey === qCopyKey ? 'copied-flash' : ''}"
+                      data-copy-q-sheet="${esc(m.characterId)}"
+                    >
+                      ${state.lastCopiedBadgeKey === qCopyKey ? '✓ Copied' : '📋 Copy Qs'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-brass btn-compact"
+                      style="min-height:32px;padding:0.2rem 0.65rem;font-size:0.76rem;"
+                      data-jump-scratchpad-char="${esc(m.characterId)}"
+                    >
+                      Open Pad →
+                    </button>
+                  </div>
                 </div>
               `;
             })
@@ -1543,9 +1861,19 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
         c.verdict
           ? `
         <section class="vellum-sheet" style="margin-top:0;margin-bottom:1rem;border:2px solid var(--accent-brass);">
-          <div class="vellum-meta" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.4rem;">
+          <div class="vellum-meta" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
             <span><strong>IN THE HIGH COURT OF ASSIZE OF NEW ALBION</strong></span>
-            <span>IMMUTABLE LOCK · ${esc(c.verdict.provider.toUpperCase())} (${esc(c.verdict.model)})</span>
+            <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+              <span>IMMUTABLE LOCK · ${esc(c.verdict.provider.toUpperCase())} (${esc(c.verdict.model)})</span>
+              <button
+                id="btn-copy-verdict"
+                type="button"
+                class="btn-copy-chip ${state.lastCopiedBadgeKey === 'verdict:judgment' ? 'copied-flash' : ''}"
+                data-copy-verdict="1"
+              >
+                ${state.lastCopiedBadgeKey === 'verdict:judgment' ? '✓ Copied Judgment' : '📋 Copy Judgment'}
+              </button>
+            </div>
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.6rem;">
             <h2 style="font-size:1.7rem;">VERDICT: ${esc(c.verdict.verdict.replace('_', ' '))}</h2>
@@ -1874,37 +2202,54 @@ function renderWorkspaceView(): string {
 
             <div
               id="talking-avatar-mount"
+              data-avatar-char="${esc(char.characterId)}"
               class="avatar-video-mount"
               style="display:${state.avatarVideoState === 'LIVE' || state.avatarVideoState === 'MUTED' ? 'block' : 'none'};"
             ></div>
 
             <div class="live-caption-strip">
-              <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                ${(() => {
-                  const spkName = state.liveRollingSpeaker || char.fullName;
-                  const matchedMember = state.liveRollingSpeaker
-                    ? c.cast.find((m) => m.fullName === state.liveRollingSpeaker)
-                    : char;
-                  const roleTitle = matchedMember
-                    ? matchedMember.titleOrOccupation
-                    : spkName.includes('(You)')
+              ${(() => {
+                const isPrepStage =
+                  c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION';
+                const matchedRollingMember = state.liveRollingSpeaker
+                  ? c.cast.find((m) => m.fullName === state.liveRollingSpeaker)
+                  : undefined;
+                // Safety guard (Item 9): during Pre-Trial Preparation, never display another cast member's
+                // stale speaker label or dialogue over the currently selected witness's portrait!
+                const staleOtherWitness =
+                  isPrepStage &&
+                  Boolean(matchedRollingMember && matchedRollingMember.characterId !== char.characterId);
+                const effectiveSpeaker = staleOtherWitness
+                  ? char.fullName
+                  : state.liveRollingSpeaker || char.fullName;
+                const effectiveText = staleOtherWitness ? '' : state.liveRollingText;
+                const roleTitle =
+                  !staleOtherWitness && matchedRollingMember
+                    ? matchedRollingMember.titleOrOccupation
+                    : effectiveSpeaker.includes('(You)')
                       ? `${c.playerRole} Counsel`
                       : char.titleOrOccupation;
-                  return `${esc(spkName)} · ${esc(roleTitle)}`;
-                })()}
-              </div>
-              <div class="live-caption-text">
-                ${esc(
-                  state.liveRollingText ||
-                    (c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION'
-                      ? 'Chambers Preparation — inspect dossier exhibits or begin a live pre-trial interview.'
-                      : c.verdict
-                        ? `Judgment locked: ${c.verdict.verdict.replace('_', ' ')}.`
-                        : c.activeWitnessId
-                          ? 'Sworn in the Witness Box — ready for your examination.'
-                          : 'Court in session — select an action below.')
-                )}
-              </div>
+                const charPrepTurns =
+                  c.interviews.find((i) => i.characterId === char.characterId)?.utterances.length || 0;
+                const defaultCaption = isPrepStage
+                  ? charPrepTurns > 0
+                    ? `${char.fullName} — ${charPrepTurns} recorded pre-trial turn${charPrepTurns === 1 ? '' : 's'}. Ready to continue questioning.`
+                    : `${char.fullName} — Chambers Preparation. Inspect dossier exhibits or begin questioning.`
+                  : c.verdict
+                    ? `Judgment locked: ${c.verdict.verdict.replace('_', ' ')}.`
+                    : c.activeWitnessId
+                      ? `${char.fullName} sworn in the Witness Box — ready for your examination.`
+                      : 'Court in session — select an action below.';
+
+                return `
+                  <div data-testid="live-caption-speaker" style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                    ${esc(effectiveSpeaker)} · ${esc(roleTitle)}
+                  </div>
+                  <div class="live-caption-text" data-testid="live-caption-text">
+                    ${effectiveText ? renderFormattedUtteranceHtml(effectiveText) : esc(defaultCaption)}
+                  </div>
+                `;
+              })()}
             </div>
           </div>
 
@@ -2202,6 +2547,33 @@ function renderModal(): string {
     `;
   }
 
+  if (state.activeModal === 'COPY_FALLBACK') {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.45rem;">
+            <h2 style="font-size:1.3rem;">Copy ${esc(state.copyFallbackTitle || 'Text')}</h2>
+            <button type="button" class="btn btn-compact" data-close-modal="1">Close</button>
+          </div>
+          <p style="font-size:0.83rem;color:var(--text-secondary);margin:0 0 0.5rem;">
+            Automatic clipboard access was restricted by this browser view. Tap <strong>Select All</strong> below, then tap Copy on your device menu.
+          </p>
+          <textarea
+            id="textarea-copy-fallback"
+            class="textarea-field"
+            rows="10"
+            readonly
+            style="font-family:var(--font-mono);font-size:0.78rem;"
+          >${esc(state.copyFallbackText || '')}</textarea>
+          <div style="display:flex;gap:0.5rem;margin-top:0.65rem;">
+            <button type="button" id="btn-select-fallback-copy" class="btn btn-brass" style="flex:1;">Select All Text</button>
+            <button type="button" class="btn" data-close-modal="1">Done</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   return '';
 }
 
@@ -2224,6 +2596,7 @@ function render(): void {
   const PRESERVABLE_FIELD_IDS = new Set([
     'input-dossier-search',
     'input-transcript-search',
+    'input-live-exhibit-filter',
     'input-scratchpad-question',
     'input-scratchpad-edit-q',
     'input-scratchpad-pin-filter',
@@ -2246,8 +2619,9 @@ function render(): void {
       ? activeEl
       : null;
 
-  // Preserve active TalkingAvatar video DOM node across UI re-renders so live WebRTC stream never flickers!
+  // Preserve active TalkingAvatar video DOM node across UI re-renders ONLY when displaying the exact same character!
   const existingAvatarMount = document.getElementById('talking-avatar-mount');
+  const preservedAvatarCharId = existingAvatarMount?.dataset.avatarChar || '';
   const preservedChildren = existingAvatarMount
     ? Array.from(existingAvatarMount.childNodes)
     : [];
@@ -2332,7 +2706,7 @@ function render(): void {
 
   if (preservedChildren.length > 0) {
     const newMount = document.getElementById('talking-avatar-mount');
-    if (newMount) {
+    if (newMount && newMount.dataset.avatarChar === preservedAvatarCharId) {
       newMount.innerHTML = '';
       for (const child of preservedChildren) newMount.appendChild(child);
     }
@@ -3142,17 +3516,11 @@ function bindDomEvents(): void {
     };
   }
 
-  // Speak Tab — Character Picker & Call Witness
+  // Speak Tab — Character Picker & Call Witness (Item 9 atomic witness switch)
   document.querySelectorAll<HTMLElement>('[data-pick-char]').forEach((b) => {
     b.onclick = async () => {
       const cid = b.dataset.pickChar!;
-      if (state.selectedCharacterId !== cid && audioCtrl.liveCallOpen) {
-        await audioCtrl.stopLiveCharacterCall();
-      }
-      state.selectedCharacterId = cid;
-      state.scratchpadCharacterId = cid;
-      state.scratchpadEditingQuestionId = null;
-      render();
+      await switchActiveCharacter(c, cid);
     };
   });
 
@@ -3160,9 +3528,10 @@ function bindDomEvents(): void {
     b.onclick = async () => {
       const cid = b.dataset.jumpScratchpadChar!;
       if (!audioCtrl.liveCallOpen) {
-        state.selectedCharacterId = cid;
+        await switchActiveCharacter(c, cid);
+      } else {
+        state.scratchpadCharacterId = cid;
       }
-      state.scratchpadCharacterId = cid;
       state.scratchpadExpanded = true;
       state.scratchpadSubTab = 'QUESTIONS';
       state.activeTab = 'SPEAK';
@@ -3183,6 +3552,10 @@ function bindDomEvents(): void {
         state.guidedPrompt = r.guidedPrompt;
         state.selectedCharacterId = cid;
         state.scratchpadCharacterId = cid;
+        state.liveRollingSpeaker = '';
+        state.liveRollingText = '';
+        state.shownExhibitInCall = null;
+        state.liveExhibitPickerOpen = false;
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not call witness', 'WARN');
       } finally {
@@ -3191,6 +3564,271 @@ function bindDomEvents(): void {
       }
     };
   }
+
+  // ==========================================================================
+  // M13 Item 5: Live Voice Exhibit Presentation Controls (Zero Disconnection!)
+  // ==========================================================================
+  const btnToggleLiveExPicker = document.getElementById('btn-toggle-live-exhibit-picker');
+  if (btnToggleLiveExPicker) {
+    btnToggleLiveExPicker.onclick = () => {
+      state.liveExhibitPickerOpen = !state.liveExhibitPickerOpen;
+      render();
+    };
+  }
+
+  const inputLiveExFilter = document.getElementById('input-live-exhibit-filter') as HTMLInputElement | null;
+  if (inputLiveExFilter) {
+    inputLiveExFilter.oninput = () => {
+      state.liveExhibitFilter = inputLiveExFilter.value;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-put-live-exhibit]').forEach((b) => {
+    b.onclick = () => {
+      const eid = b.dataset.putLiveExhibit!;
+      const doc = c.dossier.find((d) => d.evidenceId === eid);
+      const activeChar = getDisplayCharacter(c);
+      state.shownExhibitInCall = eid;
+      state.liveExhibitPickerOpen = false;
+      const sentLive = audioCtrl.showExhibitOnLiveCall(eid);
+      if (sentLive) {
+        state.voiceCallDetail = `Put ${eid}${doc ? ` (${doc.title})` : ''} to ${activeChar.fullName} — listening to acknowledgement…`;
+        showToast(
+          `Put ${eid} before ${activeChar.fullName} (private interview presentation; voice remains live).`,
+          'SUCCESS'
+        );
+      } else {
+        showToast(
+          `Staged ${eid} on ${activeChar.fullName}’s lectern — start a voice call or ask below.`,
+          'INFO'
+        );
+      }
+      render();
+    };
+  });
+
+  // ==========================================================================
+  // M13 Item 8: One-Tap Copy Controls Across Every Game Surface
+  // ==========================================================================
+  document.querySelectorAll<HTMLElement>('[data-copy-doc]').forEach((b) => {
+    b.onclick = async (e) => {
+      e.stopPropagation();
+      const eid = b.dataset.copyDoc!;
+      const doc = c.dossier.find((d) => d.evidenceId === eid);
+      if (!doc) return;
+      await triggerCopyWithFeedback(
+        formatDossierDocumentForCopy(doc, c.caseTitle),
+        `${doc.evidenceId}: ${doc.title}`,
+        `doc:${doc.evidenceId}`
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-full-transcript]').forEach((b) => {
+    b.onclick = async () => {
+      const mode = b.dataset.copyFullTranscript;
+      const activeChar = getDisplayCharacter(c);
+      if (mode === 'INTERVIEW') {
+        const interview = c.interviews.find((i) => i.characterId === activeChar.characterId);
+        const utts = interview?.utterances || [];
+        await triggerCopyWithFeedback(
+          formatFullTranscriptForCopy({
+            heading: `PRE-TRIAL INTERVIEW TRANSCRIPT — ${activeChar.fullName}`,
+            caseTitle: c.caseTitle,
+            docketRef: c.caseReferenceCode,
+            participantLine: `Participant: ${activeChar.fullName} (${activeChar.titleOrOccupation})`,
+            utterances: utts,
+          }),
+          `${activeChar.fullName} interview transcript (${utts.length} turns)`,
+          `full-transcript:${activeChar.characterId}`
+        );
+      } else {
+        await triggerCopyWithFeedback(
+          formatFullTranscriptForCopy({
+            heading: `OFFICIAL ASSIZE COURTROOM TRANSCRIPT`,
+            caseTitle: c.caseTitle,
+            docketRef: c.caseReferenceCode,
+            participantLine: `Stage: ${STAGE_LABELS[c.currentStage]}`,
+            utterances: c.courtTranscript,
+          }),
+          `Courtroom transcript (${c.courtTranscript.length} turns)`,
+          'full-transcript:court'
+        );
+      }
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-utterance]').forEach((b) => {
+    b.onclick = async () => {
+      const uid = b.dataset.copyUtterance!;
+      let pool = c.courtTranscript;
+      let contextLabel = 'Official Courtroom Transcript';
+      let found = pool.find((u) => u.utteranceId === uid);
+      if (!found) {
+        for (const iv of c.interviews) {
+          const hit = iv.utterances.find((u) => u.utteranceId === uid);
+          if (hit) {
+            found = hit;
+            pool = iv.utterances;
+            contextLabel = `Pre-Trial Interview (${iv.characterName})`;
+            break;
+          }
+        }
+      }
+      if (!found) return;
+      await triggerCopyWithFeedback(
+        formatSingleUtteranceForCopy({
+          utterance: found,
+          allUtterances: pool,
+          includePrecedingQuestion: false,
+          caseTitle: c.caseTitle,
+          contextLabel,
+        }),
+        `Turn #${found.sequenceNumber} (${found.speakerName})`,
+        `utt:${found.utteranceId}`
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-qa]').forEach((b) => {
+    b.onclick = async () => {
+      const uid = b.dataset.copyQa!;
+      let pool = c.courtTranscript;
+      let contextLabel = 'Official Courtroom Transcript';
+      let found = pool.find((u) => u.utteranceId === uid);
+      if (!found) {
+        for (const iv of c.interviews) {
+          const hit = iv.utterances.find((u) => u.utteranceId === uid);
+          if (hit) {
+            found = hit;
+            pool = iv.utterances;
+            contextLabel = `Pre-Trial Interview (${iv.characterName})`;
+            break;
+          }
+        }
+      }
+      if (!found) return;
+      await triggerCopyWithFeedback(
+        formatSingleUtteranceForCopy({
+          utterance: found,
+          allUtterances: pool,
+          includePrecedingQuestion: true,
+          caseTitle: c.caseTitle,
+          contextLabel,
+        }),
+        `Q&A Turn #${found.sequenceNumber} (${found.speakerName})`,
+        `qa:${found.utteranceId}`
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-opponent-closing]').forEach((b) => {
+    b.onclick = async () => {
+      if (!c.opponentClosingTranscript) return;
+      const opp = c.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
+      const txt = [
+        `=== OPPOSING COUNSEL CLOSING SPEECH (${opp?.fullName || 'Opposing Counsel'}) ===`,
+        `Case: ${c.caseTitle}${c.caseReferenceCode ? ` (${c.caseReferenceCode})` : ''}`,
+        `Status: Advocacy Only (Not Evidence)`,
+        '----------------------------------------',
+        c.opponentClosingTranscript.trim(),
+      ].join('\n');
+      await triggerCopyWithFeedback(txt, 'Opposing Counsel closing reply');
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-q-sheet]').forEach((b) => {
+    b.onclick = async () => {
+      const cid = b.dataset.copyQSheet!;
+      const member = c.cast.find((m) => m.characterId === cid);
+      if (!member) return;
+      await triggerCopyWithFeedback(
+        formatWitnessQuestionSheetForCopy(c, member),
+        `${member.fullName} prepared question sheet`,
+        `qsheet:${member.characterId}`
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-pin]').forEach((b) => {
+    b.onclick = async () => {
+      const annId = b.dataset.copyPin!;
+      const ann = c.notebook.annotations.find((a) => a.annotationId === annId);
+      if (!ann) return;
+      const doc = c.dossier.find((d) => d.evidenceId === ann.evidenceId);
+      await triggerCopyWithFeedback(
+        formatPinnedNoteForCopy(ann, doc, c.caseTitle),
+        `Pinned note (${ann.evidenceId})`,
+        `pin:${ann.annotationId}`
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-all-pins]').forEach((b) => {
+    b.onclick = async () => {
+      await triggerCopyWithFeedback(
+        formatAllPinnedNotesForCopy(c),
+        `All pinned evidence notes (${c.notebook.annotations.length})`,
+        'pins:all'
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-live-notes]').forEach((b) => {
+    b.onclick = async () => {
+      const targetCharId = state.scratchpadCharacterId || getDisplayCharacter(c).characterId;
+      const targetMember =
+        c.cast.find((m) => m.characterId === targetCharId) || getDisplayCharacter(c);
+      const allLive = c.notebook.liveWitnessNotes || [];
+      const notes =
+        state.scratchpadLiveNotesScope === 'CURRENT_WITNESS'
+          ? allLive.filter((n) => n.characterId === targetMember.characterId)
+          : allLive;
+      const scopeLabel =
+        state.scratchpadLiveNotesScope === 'CURRENT_WITNESS'
+          ? targetMember.fullName
+          : 'All Witnesses';
+      const pad =
+        state.scratchpadLiveNotesScope === 'CURRENT_WITNESS'
+          ? c.notebook.witnessFreeformScratchpad?.[targetMember.characterId]
+          : undefined;
+      await triggerCopyWithFeedback(
+        formatLiveNotesForCopy(c, notes, scopeLabel, pad),
+        `Live observations (${scopeLabel})`
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-full-notebook]').forEach((b) => {
+    b.onclick = async () => {
+      await triggerCopyWithFeedback(
+        formatFullNotebookForCopy(c),
+        `Private Notebook (${c.caseTitle})`,
+        'notebook:full'
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-verdict]').forEach((b) => {
+    b.onclick = async () => {
+      await triggerCopyWithFeedback(
+        formatJudgmentAndVerdictForCopy(c),
+        `Judicial Verdict (${c.caseTitle})`,
+        'verdict:judgment'
+      );
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-copy-postcase]').forEach((b) => {
+    b.onclick = async () => {
+      if (!state.postVerdictReveal) return;
+      await triggerCopyWithFeedback(
+        formatPostCaseReportForCopy(c, state.postVerdictReveal),
+        `Full Post-Case Report (${c.caseTitle})`
+      );
+    };
+  });
 
   // ==========================================================================
   // Counsel Interview & Cross-Examination Preparation Scratchpad Events
@@ -3354,6 +3992,7 @@ function bindDomEvents(): void {
       } else {
         state.scratchpadPeekEvidenceId = eid;
         state.scratchpadPeekPageNumber = 1;
+        state.scratchpadExpanded = true;
       }
       render();
     };
@@ -3581,11 +4220,38 @@ function bindDomEvents(): void {
             render();
           },
           onTranscriptDelta: (ev) => {
+            const currentChar = state.currentCase
+              ? getDisplayCharacter(state.currentCase)
+              : char;
+            if (ev.characterId && ev.characterId !== currentChar.characterId) {
+              return;
+            }
             state.liveRollingSpeaker =
-              ev.speaker === 'PLAYER' ? `${c.playerRole} Counsel (You)` : ev.speakerName || char.fullName;
+              ev.speaker === 'PLAYER'
+                ? `${c.playerRole} Counsel (You)`
+                : ev.speakerName || currentChar.fullName;
             state.liveRollingText = ev.cumulative;
-            const strip = document.querySelector('.live-caption-strip div:last-child');
-            if (strip) strip.textContent = ev.cumulative;
+            const spkEl = document.querySelector('[data-testid="live-caption-speaker"]');
+            if (spkEl) {
+              const roleLabel =
+                ev.speaker === 'PLAYER'
+                  ? `${c.playerRole} Counsel`
+                  : currentChar.titleOrOccupation;
+              spkEl.textContent = `${state.liveRollingSpeaker} · ${roleLabel}`;
+            }
+            const strip = document.querySelector('[data-testid="live-caption-text"]');
+            if (strip) strip.innerHTML = renderFormattedUtteranceHtml(ev.cumulative);
+          },
+          onExhibitShown: (ev) => {
+            const currentChar = state.currentCase
+              ? getDisplayCharacter(state.currentCase)
+              : char;
+            if (ev.characterId && ev.characterId !== currentChar.characterId) {
+              return;
+            }
+            state.shownExhibitInCall = ev.evidenceId;
+            state.voiceCallDetail = `${currentChar.fullName} received ${ev.evidenceId}: ${ev.title}`;
+            render();
           },
           onAvatarVideoState: (avSt, reason) => {
             state.avatarVideoState = avSt;
@@ -3707,6 +4373,7 @@ function bindDomEvents(): void {
       e.preventDefault();
       const input = document.getElementById('input-text-question') as HTMLInputElement;
       const selEx = document.getElementById('select-confront-exhibit') as HTMLSelectElement;
+      const chosenEx = selEx?.value || undefined;
       const q = input.value.trim();
       if (!q) return;
       const char = getDisplayCharacter(c);
@@ -3716,12 +4383,19 @@ function bindDomEvents(): void {
         const out = await apiClient.askTextFallback(c.caseId, {
           characterId: char.characterId,
           questionText: q,
-          shownEvidenceId: selEx?.value || undefined,
+          shownEvidenceId: chosenEx,
         });
         state.currentCase = out.caseData;
         state.guidedPrompt = out.guidedPrompt;
-        state.liveRollingSpeaker = char.fullName;
-        state.liveRollingText = out.replyText;
+        const stillSameChar =
+          getDisplayCharacter(out.caseData).characterId === char.characterId;
+        if (stillSameChar) {
+          state.liveRollingSpeaker = char.fullName;
+          state.liveRollingText = out.replyText;
+          if (chosenEx) {
+            state.shownExhibitInCall = chosenEx;
+          }
+        }
         void refreshDeveloperInspection(true);
         if (out.objectionRuling) {
           showToast(

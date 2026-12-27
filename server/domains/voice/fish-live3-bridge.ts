@@ -26,6 +26,11 @@ import {
 import { recordProviderUsage } from '../../security/session-auth.js';
 import type { createCourtEngine } from '../court-engine/state-machine.js';
 import { evaluateBoundedOpponentObjection } from '../opposition/opposing-counsel.js';
+import {
+  buildChronologicalCharacterConversationHistory,
+  buildSinglePersonaInstructions,
+  collectAllShownExhibitsForCharacter,
+} from '../projections/case-projections.js';
 import { adjudicateCourtroomObjection } from '../referee/referee-service.js';
 import type { createTruthVaultRepositories } from '../truth-vault/vault-repo.js';
 import {
@@ -144,6 +149,8 @@ interface InFlightReplyHandle {
   replyId: string;
   eagerId?: string;
   userQuestion: string;
+  recordUserTextOverride?: string;
+  confrontedEvidenceId?: string;
   abortController: AbortController;
   generatedCandidateText: string;
 }
@@ -203,14 +210,9 @@ export async function runFishLive3DuplexSession(params: {
   const pcmQueue = new PushablePcmQueue();
   const abortSession = new AbortController();
 
-  const shownExhibitDigests: string[] = params.initialShownExhibits.map(
-    (ex) =>
-      `${ex.evidenceId} — "${ex.title}" (${ex.documentDate}). Provenance: ${ex.provenanceSummary}. Excerpt: ${ex.pages
-        .map((p) => p.body)
-        .join(' ')
-        .slice(0, 900)}`
-  );
-  const conversationHistory: ConversationTurnMessage[] = [];
+  // Seed in-session conversation history from all prior recorded turns with this character!
+  const conversationHistory: ConversationTurnMessage[] =
+    buildChronologicalCharacterConversationHistory(params.casePublic, params.characterId);
   let sessionTextRules: DuplexTextRules | undefined;
   let closed = false;
   let duplexStream: DuplexStream | null = null;
@@ -236,9 +238,12 @@ export async function runFishLive3DuplexSession(params: {
       turns: {
         eager: true,
         interim: true,
-        backchannel: true,
+        backchannel: false,
       },
-      own_speech: 'natural',
+      // CRITICAL (`own_speech: 'quiet'`): Prevents Fish Live 3 voice presets (such as Jonah)
+      // from injecting unscripted audible "Yeah..." pre-acknowledgements outside `replyText`,
+      // eliminating repetitive "Yeah, no" starters AND guaranteeing 100% verbatim transcript accuracy!
+      own_speech: 'quiet',
       session_ending: true,
     },
     pcmQueue,
@@ -251,9 +256,61 @@ export async function runFishLive3DuplexSession(params: {
 
   let latestConfrontedExhibitId: string | undefined;
 
+  async function buildFreshLivePersonaContext(): Promise<{
+    instructions: string;
+    history: ConversationTurnMessage[];
+  }> {
+    const [latestCase, latestKnowledge] = await Promise.all([
+      params.courtEngine.getCase(params.caseId),
+      params.truthVault.getSinglePersonaKnowledge(params.caseId, params.characterId),
+    ]);
+    if (!latestCase || !latestKnowledge) {
+      return {
+        instructions: params.basePersonaInstructions,
+        history: conversationHistory,
+      };
+    }
+
+    const shownExhibits = collectAllShownExhibitsForCharacter(
+      latestCase,
+      params.characterId,
+      latestKnowledge
+    );
+    const priorUtterances = [
+      ...latestCase.interviews
+        .filter((i) => i.characterId === params.characterId)
+        .flatMap((i) => i.utterances),
+      ...latestCase.courtTranscript.filter(
+        (u) => u.speakerId === params.characterId || u.speakerRole === 'PLAYER_COUNSEL'
+      ),
+    ];
+
+    const { liveFrontendInstructions } = buildSinglePersonaInstructions({
+      casePublic: latestCase,
+      profile: params.profile,
+      knowledge: latestKnowledge,
+      contextMode: params.isPrep ? 'PRE_TRIAL_INTERVIEW' : 'COURT_EXAMINATION',
+      examinationType: latestCase.activeExaminationMode,
+      shownExhibits,
+      ownPriorRecordedUtterances: priorUtterances,
+      outputModality: 'LIVE_VOICE',
+    });
+
+    const latestHistory = buildChronologicalCharacterConversationHistory(
+      latestCase,
+      params.characterId
+    );
+    return {
+      instructions: liveFrontendInstructions,
+      history: latestHistory.length >= conversationHistory.length ? latestHistory : conversationHistory,
+    };
+  }
+
   async function launchClaudeReplyToDuplex(opts: {
     replyId: string;
     userQuestion: string;
+    recordUserTextOverride?: string;
+    confrontedEvidenceId?: string;
     forToken?: string;
     isSpeculativeEager: boolean;
   }): Promise<void> {
@@ -262,6 +319,8 @@ export async function runFishLive3DuplexSession(params: {
       replyId: opts.replyId,
       eagerId: opts.isSpeculativeEager ? opts.forToken : undefined,
       userQuestion: opts.userQuestion,
+      recordUserTextOverride: opts.recordUserTextOverride,
+      confrontedEvidenceId: opts.confrontedEvidenceId,
       abortController: new AbortController(),
       generatedCandidateText: '',
     };
@@ -271,13 +330,20 @@ export async function runFishLive3DuplexSession(params: {
     }
 
     try {
+      const freshCtx = await buildFreshLivePersonaContext();
+      if (closed || !duplexStream || handle.abortController.signal.aborted) return;
+
+      const activeExhibitTag =
+        (opts.confrontedEvidenceId || latestConfrontedExhibitId) && !opts.recordUserTextOverride
+          ? `[Referring to Exhibit ${opts.confrontedEvidenceId || latestConfrontedExhibitId} currently placed before you] `
+          : '';
+
       const { fullGeneratedText } = await streamClaudeDuplexWitnessReply({
         caseId: params.caseId,
-        basePersonaInstructions: params.basePersonaInstructions,
-        shownExhibitDigests,
+        basePersonaInstructions: freshCtx.instructions,
         textRules: sessionTextRules,
-        history: conversationHistory,
-        currentUserQuestion: opts.userQuestion,
+        history: freshCtx.history,
+        currentUserQuestion: `${activeExhibitTag}${opts.userQuestion}`,
         abortSignal: handle.abortController.signal,
         onTextChunk: async (chunk) => {
           if (closed || !duplexStream || handle.abortController.signal.aborted) return;
@@ -412,15 +478,21 @@ export async function runFishLive3DuplexSession(params: {
   async function persistCompletedTurn(
     userQuestion: string,
     heardWitnessText: string,
-    replyId: string
+    replyId: string,
+    explicitExhibitId?: string
   ): Promise<void> {
     const cleanQ = userQuestion.trim();
     const cleanA = heardWitnessText.trim();
     if (!cleanQ && !cleanA) return;
 
+    const turnExhibitId = explicitExhibitId || latestConfrontedExhibitId;
+
     // Update isolated per-call Claude conversation memory ONLY with what was actually heard!
     if (cleanQ) {
-      conversationHistory.push({ role: 'user', content: cleanQ });
+      conversationHistory.push({
+        role: 'user',
+        content: turnExhibitId ? `[Counsel placed Exhibit ${turnExhibitId} before you] ${cleanQ}` : cleanQ,
+      });
     }
     if (cleanA) {
       conversationHistory.push({ role: 'assistant', content: cleanA });
@@ -429,7 +501,7 @@ export async function runFishLive3DuplexSession(params: {
     try {
       let updatedCase = await params.courtEngine.getCase(params.caseId);
       if (!updatedCase) return;
-      const refs = latestConfrontedExhibitId ? [latestConfrontedExhibitId] : [];
+      const refs = turnExhibitId ? [turnExhibitId] : [];
 
       if (params.isPrep && params.interviewId) {
         if (cleanQ) {
@@ -510,9 +582,13 @@ export async function runFishLive3DuplexSession(params: {
         characterId: params.characterId,
         playerText: cleanQ,
         witnessText: cleanA,
-        confrontedEvidenceId: latestConfrontedExhibitId,
+        confrontedEvidenceId: turnExhibitId,
       });
-      latestConfrontedExhibitId = undefined;
+      if (latestConfrontedExhibitId === turnExhibitId && !explicitExhibitId) {
+        // Keep latestConfrontedExhibitId active ONLY for the immediate next follow-up if shown silently;
+        // once a spoken turn with that exhibit completes, it remains permanently in `confrontedWithEvidenceIds`.
+        latestConfrontedExhibitId = undefined;
+      }
 
       params.sendClient({
         type: 'case_state_synced',
@@ -592,6 +668,7 @@ export async function runFishLive3DuplexSession(params: {
               params.sendClient({
                 type: 'transcript_delta',
                 speaker: 'PLAYER',
+                characterId: params.characterId,
                 delta: event.text,
                 cumulative: event.text,
               });
@@ -653,6 +730,7 @@ export async function runFishLive3DuplexSession(params: {
             params.sendClient({
               type: 'transcript_delta',
               speaker: 'PLAYER',
+              characterId: params.characterId,
               delta: finalText,
               cumulative: finalText,
             });
@@ -772,8 +850,16 @@ export async function runFishLive3DuplexSession(params: {
               overruledByReplyId.delete(event.reply_id);
               break;
             }
-            const userQ = handle?.userQuestion || '';
-            const heardA = (event.heard_text || '').trim();
+            const userQ = handle?.recordUserTextOverride ?? handle?.userQuestion ?? '';
+            const rawHeard = (event.heard_text || '').trim();
+            const fullGenerated = (handle?.generatedCandidateText || '').trim();
+            // When status === 'completed', preserve trailing punctuation/words if Fish trimmed them;
+            // when interrupted/partial, strictly record ONLY `heard_text` that actually played!
+            const heardA =
+              event.status === 'completed' && fullGenerated.length > rawHeard.length
+                ? fullGenerated
+                : rawHeard;
+
             if (heardA) {
               params.sendClient({
                 type: 'transcript_delta',
@@ -785,7 +871,12 @@ export async function runFishLive3DuplexSession(params: {
               });
             }
             if (userQ || heardA) {
-              void persistCompletedTurn(userQ, heardA, event.reply_id);
+              void persistCompletedTurn(
+                userQ,
+                heardA,
+                event.reply_id,
+                handle?.confrontedEvidenceId
+              );
             }
             break;
           }
@@ -824,6 +915,7 @@ export async function runFishLive3DuplexSession(params: {
         type: string;
         pcm24kBase64?: string;
         evidenceId?: string;
+        acknowledgeAloud?: boolean;
         enabled?: boolean;
         textPrompt?: string;
       };
@@ -865,6 +957,8 @@ export async function runFishLive3DuplexSession(params: {
           return;
         }
 
+        // Persist onto witness's dynamic knowledge WITHOUT changing `exhibit.exhibitStatus`
+        // (showing an exhibit privately never automatically admits it as courtroom evidence!).
         latestConfrontedExhibitId = exhibit.evidenceId;
         await params.truthVault.updatePersonaDynamicState(
           params.caseId,
@@ -877,19 +971,36 @@ export async function runFishLive3DuplexSession(params: {
           })
         );
 
-        const digest = `${exhibit.evidenceId} — "${exhibit.title}" (${exhibit.documentDate}). Provenance: ${exhibit.provenanceSummary}. Contents: ${exhibit.pages
-          .map((p) => p.body)
-          .join(' ')
-          .slice(0, 1000)}`;
-        if (!shownExhibitDigests.some((d) => d.startsWith(`${exhibit.evidenceId} —`))) {
-          shownExhibitDigests.push(digest);
-        }
-
         params.sendClient({
           type: 'exhibit_shown_to_witness',
+          characterId: params.characterId,
           evidenceId: exhibit.evidenceId,
           title: exhibit.title,
+          documentDate: exhibit.documentDate,
         });
+
+        // Have the witness naturally acknowledge receiving & looking over the exhibit aloud via voice,
+        // and record the exhibit presentation against this interview/examination turn!
+        if (msg.acknowledgeAloud !== false) {
+          const presentationNote = `[Put Exhibit ${exhibit.evidenceId} — "${exhibit.title}" (${exhibit.documentDate}) before ${params.profile.fullName}]`;
+          params.onSpeechInputTimestamp(Date.now());
+          params.sendClient({
+            type: 'transcript_delta',
+            speaker: 'PLAYER',
+            characterId: params.characterId,
+            delta: presentationNote,
+            cumulative: presentationNote,
+          });
+
+          const replyId = `rx_${crypto.randomBytes(6).toString('hex')}`;
+          void launchClaudeReplyToDuplex({
+            replyId,
+            userQuestion: `Counsel has just placed Exhibit ${exhibit.evidenceId} ("${exhibit.title}", dated ${exhibit.documentDate}) on the table in front of you so you can read it. Acknowledge receiving and looking at the document naturally in 1 to 2 spoken sentences in character, and let Counsel know you are ready for their question about it.`,
+            recordUserTextOverride: presentationNote,
+            confrontedEvidenceId: exhibit.evidenceId,
+            isSpeculativeEager: false,
+          });
+        }
       } else if (msg.type === 'speak_prompt' && typeof msg.textPrompt === 'string') {
         // Hybrid spoken response trigger: Counsel sends text question, Claude + Fish Live 3 + Avatar speak the answer!
         const cleanQ = msg.textPrompt.trim().slice(0, 900);
@@ -898,6 +1009,7 @@ export async function runFishLive3DuplexSession(params: {
         params.sendClient({
           type: 'transcript_delta',
           speaker: 'PLAYER',
+          characterId: params.characterId,
           delta: cleanQ,
           cumulative: cleanQ,
         });

@@ -1325,6 +1325,95 @@ select {
   background: hsla(36, 42%, 22%, 0.85);
 }
 
+/* ==========================================================================
+   M13: STAGE DIRECTIONS, LIVE VOICE EXHIBIT DRAWER & ONE-TAP COPY CONTROLS
+   ========================================================================== */
+.stage-direction-cue {
+  display: inline;
+  font-style: italic;
+  font-family: var(--font-serif);
+  color: hsl(37, 42%, 72%);
+  background: hsla(36, 32%, 22%, 0.34);
+  border-radius: 3px;
+  padding: 0.03rem 0.3rem;
+  margin: 0 0.08rem;
+}
+
+.vellum-sheet .stage-direction-cue {
+  color: #5b452a;
+  background: rgba(120, 88, 42, 0.12);
+}
+
+.btn-copy-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-height: 30px;
+  padding: 0.18rem 0.58rem;
+  border-radius: 5px;
+  border: 1px solid hsla(38, 52%, 56%, 0.45);
+  background: hsla(28, 22%, 16%, 0.92);
+  color: var(--accent-brass-strong);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.btn-copy-chip:hover {
+  background: hsla(36, 38%, 24%, 0.96);
+  border-color: var(--accent-brass);
+}
+
+.vellum-sheet .btn-copy-chip,
+.scratchpad-exhibit-peek .btn-copy-chip {
+  background: rgba(24, 18, 12, 0.9);
+  color: #f6ead4;
+  border-color: rgba(90, 62, 24, 0.55);
+}
+
+.btn-copy-chip.copied-flash {
+  background: hsl(156, 44%, 28%) !important;
+  border-color: hsl(156, 58%, 58%) !important;
+  color: #f5fff8 !important;
+}
+
+.live-exhibit-bar {
+  margin-top: 0.65rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.live-exhibit-drawer {
+  margin-top: 0.55rem;
+  padding: 0.65rem;
+  border-radius: var(--radius-sm);
+  background: hsla(26, 20%, 10%, 0.95);
+  border: 1px solid hsla(38, 56%, 52%, 0.45);
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.live-exhibit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.55rem;
+  margin-bottom: 0.4rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+.live-exhibit-row.on-lectern {
+  border-color: var(--accent-brass);
+  background: hsla(38, 42%, 20%, 0.28);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

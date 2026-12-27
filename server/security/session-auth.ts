@@ -668,6 +668,10 @@ export async function recordProviderUsage(entry: {
   });
 }
 
+export function isTestOrQaUsageBucket(id?: string): boolean {
+  return Boolean(id && /^(?:qa_|test_|e2e_|m\d+_test_)/i.test(id.trim()));
+}
+
 export async function getUsageSummary(bucketId?: string): Promise<{
   totalEstimatedCostUsd: number;
   callCount: number;
@@ -678,6 +682,7 @@ export async function getUsageSummary(bucketId?: string): Promise<{
 }> {
   const baselineIso = await getUsageSpendBaseline();
   const baselineMs = baselineIso ? new Date(baselineIso).getTime() : 0;
+  const queryingExplicitTestBucket = isTestOrQaUsageBucket(bucketId);
   const all = bucketId
     ? ([await usageRepo.get(bucketId)].filter(Boolean) as UsageLedgerRecord[])
     : await usageRepo.listAll();
@@ -687,7 +692,9 @@ export async function getUsageSummary(bucketId?: string): Promise<{
   let sinceBaselineCallCount = 0;
   const byProvider: Record<string, { calls: number; costUsd: number }> = {};
   for (const rec of all) {
+    if (!queryingExplicitTestBucket && isTestOrQaUsageBucket(rec.id)) continue;
     for (const e of rec.entries) {
+      if (!queryingExplicitTestBucket && isTestOrQaUsageBucket(e.caseId)) continue;
       totalEstimatedCostUsd += e.estimatedCostUsd;
       callCount += 1;
       const entryMs = new Date(e.timestamp).getTime();
@@ -739,6 +746,7 @@ export async function getDetailedUsageTelemetry(
 ): Promise<DetailedUsageTelemetry> {
   const baselineStartedAt = await getUsageSpendBaseline();
   const baselineMs = baselineStartedAt ? new Date(baselineStartedAt).getTime() : 0;
+  const queryingExplicitTestCase = isTestOrQaUsageBucket(caseId);
   const allRecords = await usageRepo.listAll();
 
   let caseCostUsd = 0;
@@ -753,7 +761,9 @@ export async function getDetailedUsageTelemetry(
   const matchingEntries: DetailedUsageTelemetry['recentEntries'] = [];
 
   for (const rec of allRecords) {
+    if (!queryingExplicitTestCase && isTestOrQaUsageBucket(rec.id)) continue;
     for (const e of rec.entries) {
+      if (!queryingExplicitTestCase && isTestOrQaUsageBucket(e.caseId)) continue;
       globalAllTimeCostUsd += e.estimatedCostUsd;
       const entryMs = new Date(e.timestamp).getTime();
       const afterBaseline = !baselineMs || entryMs >= baselineMs;

@@ -28,12 +28,19 @@ import {
   recordProviderUsage,
   verifySignedSessionToken,
 } from '../../security/session-auth.js';
-import { buildSinglePersonaInstructions } from '../projections/case-projections.js';
+import {
+  buildChronologicalCharacterConversationHistory,
+  buildSinglePersonaInstructions,
+  collectAllShownExhibitsForCharacter,
+} from '../projections/case-projections.js';
 import type { createCourtEngine } from '../court-engine/state-machine.js';
 import type { createTruthVaultRepositories } from '../truth-vault/vault-repo.js';
 import { evaluateBoundedOpponentObjection } from '../opposition/opposing-counsel.js';
 import { adjudicateCourtroomObjection } from '../referee/referee-service.js';
-import { callClaudeNonJudgeText } from './claude-nonjudge-client.js';
+import {
+  generateCompleteCharacterTextReply,
+  stripStageDirectionsForSpeech,
+} from './claude-nonjudge-client.js';
 import { runFishLive3DuplexSession } from './fish-live3-bridge.js';
 
 // 100ms of 24kHz 16-bit mono PCM silence = 2400 samples * 2 bytes = 4800 zero bytes
@@ -269,14 +276,18 @@ export function attachLiveVoiceWebSocketServer(params: {
     }
 
     const voiceSessionId = `vs_${crypto.randomBytes(8).toString('hex')}`;
-    const shownExhibits = casePublic.dossier.filter((d) =>
-      personaKnowledge.dynamicState.confrontedWithEvidenceIds.includes(d.evidenceId)
+    const shownExhibits = collectAllShownExhibitsForCharacter(
+      casePublic,
+      characterId,
+      personaKnowledge
     );
     const priorOwnUtterances = [
       ...casePublic.interviews
         .filter((i) => i.characterId === characterId)
         .flatMap((i) => i.utterances),
-      ...casePublic.courtTranscript.filter((u) => u.speakerId === characterId),
+      ...casePublic.courtTranscript.filter(
+        (u) => u.speakerId === characterId || u.speakerRole === 'PLAYER_COUNSEL'
+      ),
     ];
 
     const { liveFrontendInstructions } = buildSinglePersonaInstructions({
@@ -287,6 +298,7 @@ export function attachLiveVoiceWebSocketServer(params: {
       examinationType: casePublic.activeExaminationMode,
       shownExhibits,
       ownPriorRecordedUtterances: priorOwnUtterances,
+      outputModality: 'LIVE_VOICE',
     });
 
     let liveWs: LiveWS | null = null;
@@ -882,6 +894,8 @@ export function attachLiveVoiceWebSocketServer(params: {
             return;
           }
 
+          // Persist onto witness's dynamic knowledge WITHOUT changing `exhibit.exhibitStatus`
+          // (showing an exhibit privately never automatically admits it into the Court Record!).
           await truthVault.updatePersonaDynamicState(caseId, characterId, (st) => ({
             ...st,
             confrontedWithEvidenceIds: Array.from(
@@ -889,10 +903,10 @@ export function attachLiveVoiceWebSocketServer(params: {
             ),
           }));
 
-          const exhibitDigest = `[EXHIBIT PLACED BEFORE YOU ON THE LECTERN BY COUNSEL]: ${exhibit.evidenceId} — "${exhibit.title}" (${exhibit.documentDate}). Provenance: ${exhibit.provenanceSummary}. Contents: ${exhibit.pages
-            .map((p) => p.body)
-            .join(' ')
-            .slice(0, 1100)}`;
+          const fullExhibitText = exhibit.pages
+            .map((p) => (p.heading ? `[Page ${p.pageNumber}: ${p.heading}]\n${p.body}` : `[Page ${p.pageNumber}]\n${p.body}`))
+            .join('\n\n');
+          const exhibitDigest = `[EXHIBIT PLACED BEFORE YOU ON THE LECTERN BY COUNSEL — DISTINGUISH WHAT YOU KNEW BEFOREHAND FROM WHAT YOU READ HERE]: ${exhibit.evidenceId} — "${exhibit.title}" (Date: ${exhibit.documentDate}, Source: ${exhibit.sourceAttribution}). Provenance: ${exhibit.provenanceSummary}.\n${fullExhibitText}`;
 
           liveWs.send({
             type: 'session.instructions.append',
@@ -900,10 +914,47 @@ export function attachLiveVoiceWebSocketServer(params: {
             content: exhibitDigest,
           });
 
+          // Record presentation on the interview/court turn & prompt spoken acknowledgement
+          const presentationNote = `[Put Exhibit ${exhibit.evidenceId} — "${exhibit.title}" (${exhibit.documentDate}) before ${profile.fullName}]`;
+          if (isPrep && interviewId) {
+            await courtEngine.appendInterviewUtterance({
+              caseId,
+              interviewId,
+              speakerId: playerId,
+              speakerName: `${latestCase!.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
+              speakerRole: 'PLAYER_COUNSEL',
+              text: presentationNote,
+              referencedEvidenceIds: [exhibit.evidenceId],
+            });
+          } else if (isTrialExam) {
+            await courtEngine.appendCourtUtterance({
+              caseId,
+              speakerId: playerId,
+              speakerName: `${latestCase!.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
+              speakerRole: 'PLAYER_COUNSEL',
+              text: presentationNote,
+              referencedEvidenceIds: [exhibit.evidenceId],
+              isAdvocacyOnly: false,
+            });
+          }
+
           sendClient({
             type: 'exhibit_shown_to_witness',
+            characterId,
             evidenceId: exhibit.evidenceId,
             title: exhibit.title,
+            documentDate: exhibit.documentDate,
+          });
+          sendClient({
+            type: 'case_state_synced',
+            interviewId,
+          });
+
+          lastSpeechInputAtMs = Date.now();
+          liveWs.send({
+            type: 'session.commentary.append',
+            delegation_id: null,
+            content: `Counsel has just placed Exhibit ${exhibit.evidenceId} ("${exhibit.title}", dated ${exhibit.documentDate}) in front of you. Acknowledge receiving and looking over it naturally in 1 to 2 spoken sentences in character (no asterisks or stage directions) so Counsel knows you are ready for their question.`,
           });
         } else if (msg.type === 'speak_prompt' && typeof msg.textPrompt === 'string') {
           // Allows accessible hybrid prompt injection when Counsel taps a quick question or uses keyboard while keeping live voice/avatar reply!
@@ -914,6 +965,7 @@ export function attachLiveVoiceWebSocketServer(params: {
           sendClient({
             type: 'transcript_delta',
             speaker: 'PLAYER',
+            characterId,
             delta: cleanQ,
             cumulative: pendingUserTranscript,
           });
@@ -939,8 +991,9 @@ export function attachLiveVoiceWebSocketServer(params: {
 /**
  * Accessible Text Interrogation Fallback (Section 8):
  * Uses the exact same role-isolated `buildSinglePersonaInstructions` projection,
- * records authoritative transcripts, updates dynamic persona state, and evaluates
- * bounded courtroom objections so a full case can be completed even during mic/WebRTC outages!
+ * preserves full multi-turn conversation history & persistent exhibit memory,
+ * guarantees complete answers on multi-part questions, records authoritative transcripts,
+ * updates dynamic persona state, and evaluates bounded courtroom objections!
  */
 export async function askCharacterViaTextFallback(params: {
   courtEngine: ReturnType<typeof createCourtEngine>;
@@ -994,6 +1047,7 @@ export async function askCharacterViaTextFallback(params: {
   if (!knowledge) throw new Error('Character scoped knowledge missing.');
 
   const referencedIds: string[] = [];
+  let newlyPresentedExhibitTitle = '';
   if (shownEvidenceId) {
     const ex = casePublic.dossier.find(
       (d) => d.evidenceId.toUpperCase() === shownEvidenceId.trim().toUpperCase()
@@ -1002,6 +1056,7 @@ export async function askCharacterViaTextFallback(params: {
       throw new Error(`Exhibit "${shownEvidenceId}" does not exist in your dossier.`);
     }
     referencedIds.push(ex.evidenceId);
+    newlyPresentedExhibitTitle = ex.title;
     knowledge = await truthVault.updatePersonaDynamicState(caseId, characterId, (st) => ({
       ...st,
       confrontedWithEvidenceIds: Array.from(
@@ -1010,14 +1065,21 @@ export async function askCharacterViaTextFallback(params: {
     }));
   }
 
-  const shownExhibits = casePublic.dossier.filter((d) =>
-    knowledge!.dynamicState.confrontedWithEvidenceIds.includes(d.evidenceId)
+  // Capture chronological multi-turn Q&A history BEFORE appending the new question so the current question isn't duplicated
+  const historyBeforeTurn = buildChronologicalCharacterConversationHistory(casePublic, characterId);
+
+  const shownExhibits = collectAllShownExhibitsForCharacter(
+    casePublic,
+    characterId,
+    knowledge
   );
   const priorOwnUtterances = [
     ...casePublic.interviews
       .filter((i) => i.characterId === characterId)
       .flatMap((i) => i.utterances),
-    ...casePublic.courtTranscript.filter((u) => u.speakerId === characterId),
+    ...casePublic.courtTranscript.filter(
+      (u) => u.speakerId === characterId || u.speakerRole === 'PLAYER_COUNSEL'
+    ),
   ];
 
   const { liveFrontendInstructions } = buildSinglePersonaInstructions({
@@ -1028,6 +1090,7 @@ export async function askCharacterViaTextFallback(params: {
     examinationType: casePublic.activeExaminationMode,
     shownExhibits,
     ownPriorRecordedUtterances: priorOwnUtterances,
+    outputModality: 'TEXT_INTERVIEW',
   });
 
   // Check if Opposing Counsel objects BEFORE witness answers in open court!
@@ -1107,30 +1170,36 @@ export async function askCharacterViaTextFallback(params: {
     casePublic = qRes.caseState;
   }
 
+  const formattedUserPrompt =
+    referencedIds.length > 0
+      ? `[Counsel places Exhibit ${referencedIds[0]} ("${newlyPresentedExhibitTitle}") before you] ${questionText}`
+      : questionText;
+
   let replyText = `I can only speak to what I personally observed: ${knowledge.verifiedPersonalObservations[0]}`;
   const selectedEngine = resolveVoiceReasoningEngine(params.engine);
 
   if (selectedEngine === 'FISH_CLAUDE' && getProviderKey('ANTHROPIC_API_KEY')) {
-    const claudeOut = await callClaudeNonJudgeText({
+    const claudeOut = await generateCompleteCharacterTextReply({
       caseId,
-      operation: 'persona_text_fallback_turn',
       systemPrompt: liveFrontendInstructions,
-      userPrompt: questionText,
-      maxTokens: 320,
+      history: historyBeforeTurn,
+      currentUserQuestion: formattedUserPrompt,
+      maxTokens: 1250,
     });
     if (claudeOut) replyText = claudeOut;
   } else {
     const openAiKey = getProviderKey('OPENAI_API_KEY');
     if (openAiKey) {
-      const client = new OpenAI({ apiKey: openAiKey, timeout: 45_000 });
+      const client = new OpenAI({ apiKey: openAiKey, timeout: 55_000 });
       const startMs = Date.now();
       const resp = await client.chat.completions.create({
         model: SERVER_CONFIG.models.umpireFastModel,
         temperature: 0.65,
-        max_completion_tokens: 320,
+        max_completion_tokens: 1250,
         messages: [
           { role: 'system', content: liveFrontendInstructions },
-          { role: 'user', content: questionText },
+          ...historyBeforeTurn.slice(-20),
+          { role: 'user', content: formattedUserPrompt },
         ],
       });
       replyText = resp.choices[0]?.message?.content?.trim() || replyText;
@@ -1144,6 +1213,15 @@ export async function askCharacterViaTextFallback(params: {
         estimatedCostUsd: 0.001,
         latencyMs: Date.now() - startMs,
       });
+    } else if (getProviderKey('ANTHROPIC_API_KEY')) {
+      const claudeOut = await generateCompleteCharacterTextReply({
+        caseId,
+        systemPrompt: liveFrontendInstructions,
+        history: historyBeforeTurn,
+        currentUserQuestion: formattedUserPrompt,
+        maxTokens: 1250,
+      });
+      if (claudeOut) replyText = claudeOut;
     }
   }
 
@@ -1180,5 +1258,9 @@ export async function askCharacterViaTextFallback(params: {
     confrontedEvidenceId: referencedIds[0],
   });
 
+  // Unused import guard for stripStageDirectionsForSpeech if needed by future callers
+  void stripStageDirectionsForSpeech;
+
   return { replyText, caseState: casePublic, objectionRuling };
 }
+

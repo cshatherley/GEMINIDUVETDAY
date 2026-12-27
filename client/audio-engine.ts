@@ -85,6 +85,7 @@ export class CourtAudioAndAvatarController {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micProcessor: ScriptProcessorNode | null = null;
   private avatarView: LiveAvatarView | null = null;
+  private activeAvatarContainerEl: HTMLElement | null = null;
 
   private scheduledPlayTime = 0;
   private activePlaybackNodes: AudioBufferSourceNode[] = [];
@@ -381,6 +382,7 @@ export class CourtAudioAndAvatarController {
     onTranscriptDelta: (ev: {
       speaker: 'PLAYER' | 'CHARACTER';
       speakerName?: string;
+      characterId?: string;
       cumulative: string;
     }) => void;
     onAvatarVideoState: (state: 'CONNECTING' | 'LIVE' | 'MUTED' | 'FALLBACK', reason?: string) => void;
@@ -390,6 +392,12 @@ export class CourtAudioAndAvatarController {
       argument: string;
       ruling: 'SUSTAINED' | 'OVERRULED';
       explanation: string;
+    }) => void;
+    onExhibitShown?: (ev: {
+      characterId?: string;
+      evidenceId: string;
+      title: string;
+      documentDate?: string;
     }) => void;
     onCaseSynced: () => void;
     onVoiceLevel: (level: number) => void;
@@ -410,6 +418,7 @@ export class CourtAudioAndAvatarController {
     });
 
     this.avatarVideoEnabled = params.enableVideo;
+    this.activeAvatarContainerEl = params.avatarContainerEl;
     this.liveCallOpen = true;
     this.updateMix({});
 
@@ -431,6 +440,7 @@ export class CourtAudioAndAvatarController {
     this.ws = socket;
 
     socket.onopen = () => {
+      if (this.ws !== socket) return;
       params.onStatus(
         'CONNECTING_MODEL',
         selectedEngine === 'FISH_CLAUDE'
@@ -440,6 +450,7 @@ export class CourtAudioAndAvatarController {
     };
 
     socket.onmessage = (ev) => {
+      if (this.ws !== socket) return;
       try {
         const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
         const type = String(msg.type || '');
@@ -476,6 +487,7 @@ export class CourtAudioAndAvatarController {
                 return await r.json();
               },
               onStatus: (st) => {
+                if (this.ws !== socket) return;
                 if (st === 'live') {
                   if (socket.readyState === WebSocket.OPEN) {
                     socket.send(JSON.stringify({ type: 'avatar_view_connected' }));
@@ -488,6 +500,7 @@ export class CourtAudioAndAvatarController {
                 }
               },
               onError: (err) => {
+                if (this.ws !== socket) return;
                 params.onAvatarVideoState(
                   'FALLBACK',
                   err instanceof Error ? err.message : 'Video fallback'
@@ -527,7 +540,17 @@ export class CourtAudioAndAvatarController {
           params.onTranscriptDelta({
             speaker: msg.speaker === 'PLAYER' ? 'PLAYER' : 'CHARACTER',
             speakerName: typeof msg.speakerName === 'string' ? msg.speakerName : undefined,
+            characterId:
+              typeof msg.characterId === 'string' ? msg.characterId : params.characterId,
             cumulative: String(msg.cumulative || ''),
+          });
+        } else if (type === 'exhibit_shown_to_witness') {
+          params.onExhibitShown?.({
+            characterId:
+              typeof msg.characterId === 'string' ? msg.characterId : params.characterId,
+            evidenceId: String(msg.evidenceId || ''),
+            title: String(msg.title || ''),
+            documentDate: typeof msg.documentDate === 'string' ? msg.documentDate : undefined,
           });
         } else if (type === 'court_objection_ruled') {
           this.playUiChime('RULING');
@@ -552,6 +575,7 @@ export class CourtAudioAndAvatarController {
     };
 
     socket.onclose = () => {
+      if (this.ws !== socket) return;
       this.cleanupMicAndAvatarOnly();
       this.liveCallOpen = false;
       this.updateMix({});
@@ -641,6 +665,10 @@ export class CourtAudioAndAvatarController {
         // ignore
       }
       this.avatarView = null;
+    }
+    if (this.activeAvatarContainerEl) {
+      this.activeAvatarContainerEl.innerHTML = '';
+      this.activeAvatarContainerEl = null;
     }
     if (this.micProcessor) {
       try {
