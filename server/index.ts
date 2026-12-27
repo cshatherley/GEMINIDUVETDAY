@@ -1275,10 +1275,18 @@ export async function createAppServer() {
     }
   });
 
-  // Serve built Vite SPA client (`dist/client`)
+  // Serve built Vite SPA client (`dist/client`) — no-cache on index.html so mobile deploys take effect on a single refresh
   const clientDist = path.resolve('dist/client');
   if (fs.existsSync(clientDist)) {
-    app.use(express.static(clientDist));
+    app.use(
+      express.static(clientDist, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('/{*splat}', (req, res, next) => {
       if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
         next();
@@ -1288,6 +1296,7 @@ export async function createAppServer() {
         res.status(404).end();
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(clientDist, 'index.html'));
     });
   }

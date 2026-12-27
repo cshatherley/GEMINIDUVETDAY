@@ -22,9 +22,11 @@ import type {
   CasePublic,
   EvidenceCategory,
   EvidenceItemPublic,
+  LiveWitnessNoteEntry,
   PostVerdictRevealPublic,
   UmpireJobStatusPublic,
   VoiceReasoningEngine,
+  WitnessPrepQuestion,
 } from '../src/shared/types.js';
 import type { DeveloperCaseInspectionBundle } from '../src/shared/dev-types.js';
 import {
@@ -40,6 +42,10 @@ import {
   type VaultRotationStatusPublic,
 } from './api-client.js';
 import { CourtAudioAndAvatarController } from './audio-engine.js';
+import {
+  renderInterviewScratchpadPanel,
+  type ScratchpadSubTab,
+} from './interview-scratchpad-ui.js';
 import {
   renderPersistentDeveloperDebugPanel,
   renderPostCaseScoringAndAnalysis,
@@ -110,6 +116,23 @@ interface AppState {
   shownExhibitInCall: string | null;
   transcriptSearch: string;
 
+  // Interview & Cross-Examination Preparation Scratchpad UI state
+  scratchpadExpanded: boolean;
+  scratchpadSubTab: ScratchpadSubTab;
+  scratchpadCharacterId: string | null;
+  scratchpadDraftQuestion: string;
+  scratchpadDraftExhibitId: string;
+  scratchpadEditingQuestionId: string | null;
+  scratchpadEditingQuestionText: string;
+  scratchpadPinFilter: string;
+  scratchpadPeekEvidenceId: string | null;
+  scratchpadPeekPageNumber: number;
+  scratchpadLiveNoteDraft: string;
+  scratchpadLiveNoteExhibitId: string;
+  scratchpadLiveNoteContradiction: boolean;
+  scratchpadLiveNotesScope: 'CURRENT_WITNESS' | 'ALL_WITNESSES';
+  scratchpadSyncStatus: 'IDLE' | 'SAVING' | 'SAVED';
+
   // Monologue Recording (Opening & Closing)
   monologueRecording: boolean;
   monologueDraftText: string;
@@ -137,6 +160,11 @@ interface AppState {
 
 const audioCtrl = new CourtAudioAndAvatarController();
 let jobPollTimer: number | null = null;
+let scratchpadSaveChain: Promise<void> = Promise.resolve();
+let scratchpadInFlightCount = 0;
+let freeformSaveTimer: number | null = null;
+let lastRenderedView: AppState['view'] = 'ARRIVAL';
+let lastRenderedTab: WorkspaceTab = 'DOSSIER';
 
 const state: AppState = {
   view: 'ARRIVAL',
@@ -195,6 +223,22 @@ const state: AppState = {
   shownExhibitInCall: null,
   transcriptSearch: '',
 
+  scratchpadExpanded: true,
+  scratchpadSubTab: 'QUESTIONS',
+  scratchpadCharacterId: null,
+  scratchpadDraftQuestion: '',
+  scratchpadDraftExhibitId: '',
+  scratchpadEditingQuestionId: null,
+  scratchpadEditingQuestionText: '',
+  scratchpadPinFilter: '',
+  scratchpadPeekEvidenceId: null,
+  scratchpadPeekPageNumber: 1,
+  scratchpadLiveNoteDraft: '',
+  scratchpadLiveNoteExhibitId: '',
+  scratchpadLiveNoteContradiction: false,
+  scratchpadLiveNotesScope: 'CURRENT_WITNESS',
+  scratchpadSyncStatus: 'IDLE',
+
   monologueRecording: false,
   monologueDraftText: '',
   activeMonologueStopper: null,
@@ -220,6 +264,41 @@ function showToast(msg: string, tone: AppState['toastTone'] = 'INFO'): void {
       render();
     }
   }, 5200);
+}
+
+function enqueueScratchpadSave(
+  caseId: string,
+  patch: Partial<CasePublic['notebook']>,
+  opts?: { skipRenderOnComplete?: boolean }
+): void {
+  scratchpadInFlightCount += 1;
+  state.scratchpadSyncStatus = 'SAVING';
+  scratchpadSaveChain = scratchpadSaveChain
+    .then(async () => {
+      const r = await apiClient.saveNotebook(caseId, patch);
+      scratchpadInFlightCount = Math.max(0, scratchpadInFlightCount - 1);
+      if (state.currentCase?.caseId === caseId && scratchpadInFlightCount === 0) {
+        state.currentCase.notebook = {
+          ...state.currentCase.notebook,
+          ...r.caseData.notebook,
+        };
+        if (r.guidedPrompt) state.guidedPrompt = r.guidedPrompt;
+        state.scratchpadSyncStatus = 'SAVED';
+        if (!opts?.skipRenderOnComplete) {
+          render();
+        } else {
+          const badgeParent = document.querySelector('.scratchpad-header-bar');
+          if (badgeParent) {
+            render();
+          }
+        }
+      }
+    })
+    .catch((err) => {
+      scratchpadInFlightCount = Math.max(0, scratchpadInFlightCount - 1);
+      state.scratchpadSyncStatus = 'IDLE';
+      showToast(err instanceof Error ? err.message : 'Could not save scratchpad note', 'WARN');
+    });
 }
 
 async function refreshDeveloperInspection(silent = true): Promise<void> {
@@ -377,6 +456,10 @@ async function openCaseById(caseId: string): Promise<void> {
       caseData.cast.find((c) => c.canCallAtTrial)?.characterId ||
       null;
     state.selectedCharacterId = defaultChar;
+    state.scratchpadCharacterId = defaultChar;
+    state.scratchpadPeekEvidenceId = null;
+    state.scratchpadEditingQuestionId = null;
+    state.scratchpadSyncStatus = 'IDLE';
     state.devSelectedWitnessId = defaultChar;
     window.location.hash = `case=${caseData.caseId}`;
 
@@ -1255,6 +1338,28 @@ function renderSpeakTab(c: CasePublic): string {
         }
       </div>
 
+      ${renderInterviewScratchpadPanel({
+        caseData: c,
+        callableCast,
+        activeInterviewCharacter: activeChar,
+        scratchpadCharacterId: state.scratchpadCharacterId || activeChar.characterId,
+        expanded: state.scratchpadExpanded,
+        activeSubTab: state.scratchpadSubTab,
+        draftQuestionText: state.scratchpadDraftQuestion,
+        draftQuestionExhibitId: state.scratchpadDraftExhibitId,
+        editingQuestionId: state.scratchpadEditingQuestionId,
+        editingQuestionText: state.scratchpadEditingQuestionText,
+        pinFilterQuery: state.scratchpadPinFilter,
+        peekingEvidenceId: state.scratchpadPeekEvidenceId,
+        peekingPageNumber: state.scratchpadPeekPageNumber,
+        liveNoteDraftText: state.scratchpadLiveNoteDraft,
+        liveNoteExhibitId: state.scratchpadLiveNoteExhibitId,
+        liveNoteIsContradiction: state.scratchpadLiveNoteContradiction,
+        liveNotesFilterMode: state.scratchpadLiveNotesScope,
+        syncStatusLabel: state.scratchpadSyncStatus,
+        liveCallOpen: audioCtrl.liveCallOpen,
+      })}
+
       <!-- Accessible Text Interrogation & Outage Fallback -->
       <form id="form-text-question" class="chamber-card" style="padding:0.8rem;">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.45rem;">
@@ -1443,6 +1548,52 @@ function renderNotebookTab(c: CasePublic): string {
                 )
                 .join('')
         }
+      </div>
+
+      <div class="chamber-card">
+        <h3 style="font-size:1.2rem;margin-bottom:0.35rem;">
+          Witness Interview Question Sheets (${(c.notebook.witnessQuestions || []).length} Qs · ${(c.notebook.liveWitnessNotes || []).length} Live Notes)
+        </h3>
+        <p style="font-size:0.83rem;color:var(--text-muted);margin:0 0 0.6rem;">
+          Synced directly with your collapsible Counsel Interview Pad on the Speak screen.
+        </p>
+        <div style="display:flex;flex-direction:column;gap:0.45rem;">
+          ${c.cast
+            .filter(
+              (m) =>
+                m.courtRole !== 'PRESIDING_JUDGE' &&
+                m.courtRole !== 'OPPOSING_COUNSEL' &&
+                m.courtRole !== 'REFEREE_CLERK'
+            )
+            .map((m) => {
+              const qs = (c.notebook.witnessQuestions || []).filter(
+                (q) => q.characterId === m.characterId
+              );
+              const done = qs.filter((q) => q.asked).length;
+              const lNotes = (c.notebook.liveWitnessNotes || []).filter(
+                (n) => n.characterId === m.characterId
+              );
+              return `
+                <div style="padding:0.55rem 0.7rem;background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.45rem;">
+                  <div>
+                    <strong>${esc(m.fullName)}</strong>
+                    <div style="font-size:0.78rem;color:var(--text-secondary);">
+                      ${done}/${qs.length} questions ticked · ${lNotes.length} live observations
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-brass btn-compact"
+                    style="min-height:32px;padding:0.2rem 0.65rem;font-size:0.76rem;"
+                    data-jump-scratchpad-char="${esc(m.characterId)}"
+                  >
+                    Open Pad →
+                  </button>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
       </div>
     </div>
   `;
@@ -2113,17 +2264,39 @@ function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
+  const sameViewAndTab =
+    lastRenderedView === state.view &&
+    (state.view !== 'CASE_WORKSPACE' || lastRenderedTab === state.activeTab);
+  const prevWindowScrollY = sameViewAndTab ? window.scrollY : 0;
+  const prevWorkspaceScroll = sameViewAndTab
+    ? document.querySelector('.workspace-pane')?.scrollTop ?? 0
+    : 0;
   const prevDevScroll = document.getElementById('dev-debug-scroll-body')?.scrollTop ?? 0;
+  const prevScratchpadScroll = document.getElementById('interview-scratchpad-scroll')?.scrollTop ?? 0;
+  const prevPeekScroll = document.getElementById('inline-exhibit-peek-scroll')?.scrollTop ?? 0;
 
-  // Preserve active search input DOM element if focused so mobile IME / keystrokes never detach!
+  // Preserve active search / scratchpad input or textarea DOM element if focused so mobile IME / keystrokes never detach during live voice updates!
+  const PRESERVABLE_FIELD_IDS = new Set([
+    'input-dossier-search',
+    'input-transcript-search',
+    'input-scratchpad-question',
+    'input-scratchpad-edit-q',
+    'input-scratchpad-pin-filter',
+    'input-scratchpad-live-note',
+    'textarea-witness-freeform',
+    'input-text-question',
+  ]);
   const activeEl = document.activeElement;
-  const preserveInputId =
-    activeEl instanceof HTMLInputElement &&
-    (activeEl.id === 'input-dossier-search' || activeEl.id === 'input-transcript-search')
+  const preserveFieldId =
+    (activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement) &&
+    PRESERVABLE_FIELD_IDS.has(activeEl.id)
       ? activeEl.id
       : null;
-  const preservedInput: HTMLInputElement | null =
-    preserveInputId && activeEl instanceof HTMLInputElement ? activeEl : null;
+  const preservedField: HTMLInputElement | HTMLTextAreaElement | null =
+    preserveFieldId &&
+    (activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement)
+      ? activeEl
+      : null;
 
   // Preserve active TalkingAvatar video DOM node across UI re-renders so live WebRTC stream never flickers!
   const existingAvatarMount = document.getElementById('talking-avatar-mount');
@@ -2170,17 +2343,42 @@ function render(): void {
     : '';
 
   root.innerHTML = `${toastHtml}${loadingHtml}${viewHtml}${renderModal()}`;
+  lastRenderedView = state.view;
+  lastRenderedTab = state.activeTab;
+
+  if (sameViewAndTab) {
+    const nextWorkspaceEl = document.querySelector('.workspace-pane');
+    if (nextWorkspaceEl && prevWorkspaceScroll > 0) {
+      nextWorkspaceEl.scrollTop = prevWorkspaceScroll;
+    }
+    if (prevWindowScrollY > 0 && window.scrollY !== prevWindowScrollY) {
+      window.scrollTo(0, prevWindowScrollY);
+    }
+  }
 
   const nextDevScrollEl = document.getElementById('dev-debug-scroll-body');
   if (nextDevScrollEl && prevDevScroll > 0) {
     nextDevScrollEl.scrollTop = prevDevScroll;
   }
 
-  if (preservedInput && preserveInputId) {
-    const replacementSlot = document.getElementById(preserveInputId);
-    if (replacementSlot && replacementSlot !== preservedInput) {
-      replacementSlot.replaceWith(preservedInput);
-      preservedInput.focus();
+  const nextScratchpadScrollEl = document.getElementById('interview-scratchpad-scroll');
+  if (nextScratchpadScrollEl && prevScratchpadScroll > 0) {
+    nextScratchpadScrollEl.scrollTop = prevScratchpadScroll;
+  }
+
+  const nextPeekScrollEl = document.getElementById('inline-exhibit-peek-scroll');
+  if (nextPeekScrollEl && prevPeekScroll > 0) {
+    nextPeekScrollEl.scrollTop = prevPeekScroll;
+  }
+
+  if (preservedField && preserveFieldId) {
+    const replacementSlot = document.getElementById(preserveFieldId);
+    const sameFreeformTarget =
+      preserveFieldId !== 'textarea-witness-freeform' ||
+      preservedField.dataset.freeformChar === replacementSlot?.dataset.freeformChar;
+    if (replacementSlot && replacementSlot !== preservedField && sameFreeformTarget) {
+      replacementSlot.replaceWith(preservedField);
+      preservedField.focus({ preventScroll: true });
     }
   }
 
@@ -2846,6 +3044,22 @@ function bindDomEvents(): void {
         await audioCtrl.stopLiveCharacterCall();
       }
       state.selectedCharacterId = cid;
+      state.scratchpadCharacterId = cid;
+      state.scratchpadEditingQuestionId = null;
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-jump-scratchpad-char]').forEach((b) => {
+    b.onclick = async () => {
+      const cid = b.dataset.jumpScratchpadChar!;
+      if (!audioCtrl.liveCallOpen) {
+        state.selectedCharacterId = cid;
+      }
+      state.scratchpadCharacterId = cid;
+      state.scratchpadExpanded = true;
+      state.scratchpadSubTab = 'QUESTIONS';
+      state.activeTab = 'SPEAK';
       render();
     };
   });
@@ -2862,6 +3076,7 @@ function bindDomEvents(): void {
         state.currentCase = r.caseData;
         state.guidedPrompt = r.guidedPrompt;
         state.selectedCharacterId = cid;
+        state.scratchpadCharacterId = cid;
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not call witness', 'WARN');
       } finally {
@@ -2871,7 +3086,367 @@ function bindDomEvents(): void {
     };
   }
 
-  // Live GPT-Live-1.1 + TalkingAvatar Controls
+  // ==========================================================================
+  // Counsel Interview & Cross-Examination Preparation Scratchpad Events
+  // (Zero interruption to active microphone or TalkingAvatar WebRTC stream!)
+  // ==========================================================================
+  const btnToggleScratchpad = document.getElementById('btn-toggle-scratchpad');
+  if (btnToggleScratchpad) {
+    btnToggleScratchpad.onclick = () => {
+      state.scratchpadExpanded = !state.scratchpadExpanded;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-scratchpad-tab]').forEach((b) => {
+    b.onclick = () => {
+      state.scratchpadSubTab = b.dataset.scratchpadTab as ScratchpadSubTab;
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-scratchpad-char]').forEach((b) => {
+    b.onclick = () => {
+      state.scratchpadCharacterId = b.dataset.scratchpadChar!;
+      state.scratchpadEditingQuestionId = null;
+      render();
+    };
+  });
+
+  const inputScratchQ = document.getElementById('input-scratchpad-question') as HTMLTextAreaElement | null;
+  if (inputScratchQ) {
+    inputScratchQ.oninput = () => {
+      state.scratchpadDraftQuestion = inputScratchQ.value;
+    };
+  }
+
+  const selScratchQEx = document.getElementById('sel-scratchpad-q-exhibit') as HTMLSelectElement | null;
+  if (selScratchQEx) {
+    selScratchQEx.onchange = () => {
+      state.scratchpadDraftExhibitId = selScratchQEx.value;
+    };
+  }
+
+  const formAddScratchQ = document.getElementById('form-scratchpad-add-q') as HTMLFormElement | null;
+  if (formAddScratchQ) {
+    formAddScratchQ.onsubmit = (e) => {
+      e.preventDefault();
+      const qField = document.getElementById('input-scratchpad-question') as HTMLTextAreaElement | null;
+      const exField = document.getElementById('sel-scratchpad-q-exhibit') as HTMLSelectElement | null;
+      const rawText = (qField?.value ?? state.scratchpadDraftQuestion).trim();
+      if (!rawText) return;
+      const targetCharId = state.scratchpadCharacterId || getDisplayCharacter(c).characterId;
+      const linkedEv = (exField?.value ?? state.scratchpadDraftExhibitId) || undefined;
+
+      // Support single question OR pasting a multi-line bulleted/numbered list of questions!
+      const lines = rawText
+        .split(/\r?\n/)
+        .map((ln) => ln.replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, '').trim())
+        .filter((ln) => ln.length > 0);
+      if (lines.length === 0) return;
+
+      const nowIso = new Date().toISOString();
+      const newItems: WitnessPrepQuestion[] = lines.map((lineText, idx) => ({
+        questionId: `wq_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        characterId: targetCharId,
+        questionText: lineText.slice(0, 800),
+        linkedEvidenceId: linkedEv,
+        asked: false,
+        createdAt: nowIso,
+      }));
+
+      const nextQuestions = [...(c.notebook.witnessQuestions || []), ...newItems];
+      c.notebook.witnessQuestions = nextQuestions;
+      state.scratchpadDraftQuestion = '';
+      if (qField) qField.value = '';
+      enqueueScratchpadSave(c.caseId, { witnessQuestions: nextQuestions });
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-toggle-prep-q]').forEach((b) => {
+    b.onclick = () => {
+      const qid = b.dataset.togglePrepQ!;
+      const nowIso = new Date().toISOString();
+      const nextQuestions = (c.notebook.witnessQuestions || []).map((q) =>
+        q.questionId === qid
+          ? {
+              ...q,
+              asked: !q.asked,
+              askedAt: !q.asked ? nowIso : undefined,
+            }
+          : q
+      );
+      c.notebook.witnessQuestions = nextQuestions;
+      enqueueScratchpadSave(c.caseId, { witnessQuestions: nextQuestions });
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-start-edit-q]').forEach((b) => {
+    b.onclick = () => {
+      const qid = b.dataset.startEditQ!;
+      const found = (c.notebook.witnessQuestions || []).find((q) => q.questionId === qid);
+      if (!found) return;
+      state.scratchpadEditingQuestionId = qid;
+      state.scratchpadEditingQuestionText = found.questionText;
+      render();
+    };
+  });
+
+  const inputEditQ = document.getElementById('input-scratchpad-edit-q') as HTMLTextAreaElement | null;
+  if (inputEditQ) {
+    inputEditQ.oninput = () => {
+      state.scratchpadEditingQuestionText = inputEditQ.value;
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-save-edit-q]').forEach((b) => {
+    b.onclick = () => {
+      const qid = b.dataset.saveEditQ!;
+      const editEl = document.getElementById('input-scratchpad-edit-q') as HTMLTextAreaElement | null;
+      const updatedText = (editEl?.value ?? state.scratchpadEditingQuestionText).trim();
+      if (!updatedText) return;
+      const nextQuestions = (c.notebook.witnessQuestions || []).map((q) =>
+        q.questionId === qid ? { ...q, questionText: updatedText.slice(0, 800) } : q
+      );
+      c.notebook.witnessQuestions = nextQuestions;
+      state.scratchpadEditingQuestionId = null;
+      state.scratchpadEditingQuestionText = '';
+      enqueueScratchpadSave(c.caseId, { witnessQuestions: nextQuestions });
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-cancel-edit-q]').forEach((b) => {
+    b.onclick = () => {
+      state.scratchpadEditingQuestionId = null;
+      state.scratchpadEditingQuestionText = '';
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-delete-prep-q]').forEach((b) => {
+    b.onclick = () => {
+      const qid = b.dataset.deletePrepQ!;
+      const nextQuestions = (c.notebook.witnessQuestions || []).filter((q) => q.questionId !== qid);
+      c.notebook.witnessQuestions = nextQuestions;
+      if (state.scratchpadEditingQuestionId === qid) {
+        state.scratchpadEditingQuestionId = null;
+      }
+      enqueueScratchpadSave(c.caseId, { witnessQuestions: nextQuestions });
+      render();
+    };
+  });
+
+  // Inline Exhibit Exact Wording & Timestamps Viewer (Zero navigation away from interview!)
+  document.querySelectorAll<HTMLElement>('[data-peek-exhibit]').forEach((b) => {
+    b.onclick = () => {
+      const eid = b.dataset.peekExhibit!;
+      if (state.scratchpadPeekEvidenceId === eid) {
+        state.scratchpadPeekEvidenceId = null;
+      } else {
+        state.scratchpadPeekEvidenceId = eid;
+        state.scratchpadPeekPageNumber = 1;
+      }
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-close-peek-exhibit]').forEach((b) => {
+    b.onclick = () => {
+      state.scratchpadPeekEvidenceId = null;
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-peek-page]').forEach((b) => {
+    b.onclick = () => {
+      const pg = Number(b.dataset.peekPage || '1');
+      if (Number.isFinite(pg) && pg >= 1) {
+        state.scratchpadPeekPageNumber = pg;
+        render();
+      }
+    };
+  });
+
+  const inputPinFilter = document.getElementById('input-scratchpad-pin-filter') as HTMLInputElement | null;
+  if (inputPinFilter) {
+    inputPinFilter.oninput = () => {
+      state.scratchpadPinFilter = inputPinFilter.value;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-question-from-pin]').forEach((b) => {
+    b.onclick = () => {
+      const annId = b.dataset.questionFromPin!;
+      const ann = c.notebook.annotations.find((a) => a.annotationId === annId);
+      if (!ann) return;
+      state.scratchpadSubTab = 'QUESTIONS';
+      state.scratchpadDraftExhibitId = ann.evidenceId;
+      if (!state.scratchpadDraftQuestion.trim()) {
+        state.scratchpadDraftQuestion = `Regarding ${ann.evidenceId}: `;
+      }
+      render();
+      const qField = document.getElementById('input-scratchpad-question') as HTMLTextAreaElement | null;
+      if (qField) {
+        qField.focus();
+        qField.setSelectionRange(qField.value.length, qField.value.length);
+      }
+    };
+  });
+
+  // Live Notes (Rapid Admission/Contradiction Jotter + Continuous Auto-Saving Pad)
+  const inputLiveNote = document.getElementById('input-scratchpad-live-note') as HTMLTextAreaElement | null;
+  if (inputLiveNote) {
+    inputLiveNote.oninput = () => {
+      state.scratchpadLiveNoteDraft = inputLiveNote.value;
+    };
+  }
+
+  const selLiveNoteEx = document.getElementById('sel-scratchpad-live-exhibit') as HTMLSelectElement | null;
+  if (selLiveNoteEx) {
+    selLiveNoteEx.onchange = () => {
+      state.scratchpadLiveNoteExhibitId = selLiveNoteEx.value;
+    };
+  }
+
+  const chkLiveContradiction = document.getElementById('chk-live-note-contradiction') as HTMLInputElement | null;
+  if (chkLiveContradiction) {
+    chkLiveContradiction.onchange = () => {
+      state.scratchpadLiveNoteContradiction = chkLiveContradiction.checked;
+    };
+  }
+
+  const formLiveNote = document.getElementById('form-scratchpad-live-note') as HTMLFormElement | null;
+  if (formLiveNote) {
+    formLiveNote.onsubmit = (e) => {
+      e.preventDefault();
+      const lnField = document.getElementById('input-scratchpad-live-note') as HTMLTextAreaElement | null;
+      const exField = document.getElementById('sel-scratchpad-live-exhibit') as HTMLSelectElement | null;
+      const chkField = document.getElementById('chk-live-note-contradiction') as HTMLInputElement | null;
+      const txt = (lnField?.value ?? state.scratchpadLiveNoteDraft).trim();
+      if (!txt) return;
+
+      const targetCharId = state.scratchpadCharacterId || getDisplayCharacter(c).characterId;
+      const targetCharObj =
+        c.cast.find((m) => m.characterId === targetCharId) || getDisplayCharacter(c);
+      const isPrepStage = c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION';
+
+      const newNote: LiveWitnessNoteEntry = {
+        noteId: `ln_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        characterId: targetCharObj.characterId,
+        characterName: targetCharObj.fullName,
+        stageLabel: isPrepStage ? 'Pre-Trial Interview' : 'Court Examination',
+        text: txt.slice(0, 1200),
+        linkedEvidenceId: (exField?.value ?? state.scratchpadLiveNoteExhibitId) || undefined,
+        flaggedAsContradiction: Boolean(chkField?.checked ?? state.scratchpadLiveNoteContradiction),
+        createdAt: new Date().toISOString(),
+      };
+
+      const nextLiveNotes = [...(c.notebook.liveWitnessNotes || []), newNote];
+      c.notebook.liveWitnessNotes = nextLiveNotes;
+      state.scratchpadLiveNoteDraft = '';
+      state.scratchpadLiveNoteContradiction = false;
+      if (lnField) lnField.value = '';
+      enqueueScratchpadSave(c.caseId, { liveWitnessNotes: nextLiveNotes });
+      render();
+    };
+  }
+
+  const textareaFreeform = document.getElementById('textarea-witness-freeform') as HTMLTextAreaElement | null;
+  if (textareaFreeform) {
+    textareaFreeform.oninput = () => {
+      const targetCharId =
+        textareaFreeform.dataset.freeformChar ||
+        state.scratchpadCharacterId ||
+        getDisplayCharacter(c).characterId;
+      const val = textareaFreeform.value;
+      c.notebook.witnessFreeformScratchpad = {
+        ...(c.notebook.witnessFreeformScratchpad || {}),
+        [targetCharId]: val,
+      };
+      state.scratchpadSyncStatus = 'SAVING';
+      if (freeformSaveTimer !== null) {
+        window.clearTimeout(freeformSaveTimer);
+      }
+      freeformSaveTimer = window.setTimeout(() => {
+        freeformSaveTimer = null;
+        enqueueScratchpadSave(
+          c.caseId,
+          {
+            witnessFreeformScratchpad: {
+              [targetCharId]: val,
+            },
+          },
+          { skipRenderOnComplete: true }
+        );
+      }, 600);
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-livenotes-scope]').forEach((b) => {
+    b.onclick = () => {
+      state.scratchpadLiveNotesScope = b.dataset.livenotesScope as 'CURRENT_WITNESS' | 'ALL_WITNESSES';
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-delete-live-note]').forEach((b) => {
+    b.onclick = () => {
+      const nid = b.dataset.deleteLiveNote!;
+      const nextLiveNotes = (c.notebook.liveWitnessNotes || []).filter((n) => n.noteId !== nid);
+      c.notebook.liveWitnessNotes = nextLiveNotes;
+      enqueueScratchpadSave(c.caseId, { liveWitnessNotes: nextLiveNotes });
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-question-from-livenote]').forEach((b) => {
+    b.onclick = () => {
+      const nid = b.dataset.questionFromLivenote!;
+      const found = (c.notebook.liveWitnessNotes || []).find((n) => n.noteId === nid);
+      if (!found) return;
+      state.scratchpadCharacterId = found.characterId;
+      state.scratchpadSubTab = 'QUESTIONS';
+      state.scratchpadDraftExhibitId = found.linkedEvidenceId || '';
+      state.scratchpadDraftQuestion = found.text;
+      render();
+      const qField = document.getElementById('input-scratchpad-question') as HTMLTextAreaElement | null;
+      if (qField) {
+        qField.focus();
+        qField.setSelectionRange(qField.value.length, qField.value.length);
+      }
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-promote-livenote-pin]').forEach((b) => {
+    b.onclick = () => {
+      const nid = b.dataset.promoteLivenotePin!;
+      const found = (c.notebook.liveWitnessNotes || []).find((n) => n.noteId === nid);
+      if (!found || !found.linkedEvidenceId) return;
+      const nextAnn = [
+        ...c.notebook.annotations,
+        {
+          annotationId: `ann_${Date.now()}`,
+          evidenceId: found.linkedEvidenceId,
+          noteText: `[${found.characterName} · ${found.stageLabel}] ${found.text}`,
+          argumentTag: found.flaggedAsContradiction
+            ? 'Witness Credibility / Contradiction'
+            : 'Live Interview Note',
+          pinnedToBoard: true,
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      c.notebook.annotations = nextAnn;
+      enqueueScratchpadSave(c.caseId, { annotations: nextAnn });
+      showToast(`Pinned observation onto ${found.linkedEvidenceId}.`, 'SUCCESS');
+      render();
+    };
+  });
+
+  // Live GPT-Live-1.1 / Fish Live 3 + TalkingAvatar Controls
   const chkVideo = document.getElementById('chk-avatar-video') as HTMLInputElement | null;
   if (chkVideo) {
     chkVideo.onchange = () => {
@@ -2918,7 +3493,17 @@ function bindDomEvents(): void {
             );
           },
           onCaseSynced: async () => {
+            const optimisticNotebook =
+              scratchpadInFlightCount > 0 || freeformSaveTimer !== null
+                ? structuredClone(state.currentCase?.notebook)
+                : null;
             const latest = await apiClient.getCase(c.caseId);
+            if (optimisticNotebook) {
+              latest.caseData.notebook.witnessQuestions = optimisticNotebook.witnessQuestions;
+              latest.caseData.notebook.liveWitnessNotes = optimisticNotebook.liveWitnessNotes;
+              latest.caseData.notebook.witnessFreeformScratchpad =
+                optimisticNotebook.witnessFreeformScratchpad;
+            }
             state.currentCase = latest.caseData;
             state.guidedPrompt = latest.guidedPrompt;
             void refreshDeveloperInspection(true);

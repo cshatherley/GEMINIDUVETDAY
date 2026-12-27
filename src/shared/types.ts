@@ -116,6 +116,27 @@ export interface ArgumentGroup {
   counterpointNote: string;
 }
 
+export interface WitnessPrepQuestion {
+  questionId: string;
+  characterId: string;
+  questionText: string;
+  linkedEvidenceId?: string;
+  asked: boolean;
+  askedAt?: string;
+  createdAt: string;
+}
+
+export interface LiveWitnessNoteEntry {
+  noteId: string;
+  characterId: string;
+  characterName: string;
+  stageLabel: string;
+  text: string;
+  linkedEvidenceId?: string;
+  flaggedAsContradiction?: boolean;
+  createdAt: string;
+}
+
 export interface PlayerNotebook {
   caseTheorySummary: string;
   closingPrepNotes: string;
@@ -124,6 +145,9 @@ export interface PlayerNotebook {
   annotations: PlayerAnnotation[];
   timelineEntries: TimelineHypothesisEntry[];
   argumentGroups: ArgumentGroup[];
+  witnessQuestions?: WitnessPrepQuestion[];
+  liveWitnessNotes?: LiveWitnessNoteEntry[];
+  witnessFreeformScratchpad?: Record<string, string>;
 }
 
 export interface TranscriptUtterance {

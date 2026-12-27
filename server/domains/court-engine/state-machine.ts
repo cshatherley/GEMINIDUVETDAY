@@ -214,24 +214,96 @@ export function createCourtEngine(baseDir?: string) {
 
     async updateNotebook(
       caseId: string,
-      patch: Partial<Pick<CasePublic['notebook'], 'caseTheorySummary' | 'closingPrepNotes' | 'annotations' | 'timelineEntries' | 'argumentGroups'>>
+      patch: Partial<
+        Pick<
+          CasePublic['notebook'],
+          | 'caseTheorySummary'
+          | 'closingPrepNotes'
+          | 'annotations'
+          | 'timelineEntries'
+          | 'argumentGroups'
+          | 'witnessQuestions'
+          | 'liveWitnessNotes'
+          | 'witnessFreeformScratchpad'
+        >
+      >
     ): Promise<CasePublic> {
       return casesRepo.transact(caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${caseId} not found.`);
         if (patch.caseTheorySummary !== undefined) {
-          curr.notebook.caseTheorySummary = patch.caseTheorySummary.slice(0, 8000);
+          curr.notebook.caseTheorySummary = String(patch.caseTheorySummary).slice(0, 8000);
         }
         if (patch.closingPrepNotes !== undefined) {
-          curr.notebook.closingPrepNotes = patch.closingPrepNotes.slice(0, 8000);
+          curr.notebook.closingPrepNotes = String(patch.closingPrepNotes).slice(0, 8000);
         }
-        if (patch.annotations !== undefined) {
+        if (patch.annotations !== undefined && Array.isArray(patch.annotations)) {
           curr.notebook.annotations = patch.annotations;
         }
-        if (patch.timelineEntries !== undefined) {
+        if (patch.timelineEntries !== undefined && Array.isArray(patch.timelineEntries)) {
           curr.notebook.timelineEntries = patch.timelineEntries;
         }
-        if (patch.argumentGroups !== undefined) {
+        if (patch.argumentGroups !== undefined && Array.isArray(patch.argumentGroups)) {
           curr.notebook.argumentGroups = patch.argumentGroups;
+        }
+        if (patch.witnessQuestions !== undefined && Array.isArray(patch.witnessQuestions)) {
+          const validCharIds = new Set(curr.cast.map((m) => m.characterId));
+          const validEvIds = new Set(curr.dossier.map((d) => d.evidenceId));
+          curr.notebook.witnessQuestions = patch.witnessQuestions
+            .slice(0, 300)
+            .filter(
+              (q) =>
+                q &&
+                typeof q.questionId === 'string' &&
+                typeof q.characterId === 'string' &&
+                validCharIds.has(q.characterId) &&
+                typeof q.questionText === 'string' &&
+                q.questionText.trim().length > 0
+            )
+            .map((q) => ({
+              questionId: String(q.questionId).slice(0, 80),
+              characterId: q.characterId,
+              questionText: String(q.questionText).trim().slice(0, 800),
+              linkedEvidenceId:
+                q.linkedEvidenceId && validEvIds.has(q.linkedEvidenceId)
+                  ? q.linkedEvidenceId
+                  : undefined,
+              asked: Boolean(q.asked),
+              askedAt: q.asked && q.askedAt ? String(q.askedAt).slice(0, 48) : undefined,
+              createdAt: String(q.createdAt || new Date().toISOString()).slice(0, 48),
+            }));
+        }
+        if (patch.liveWitnessNotes !== undefined && Array.isArray(patch.liveWitnessNotes)) {
+          const validEvIds = new Set(curr.dossier.map((d) => d.evidenceId));
+          curr.notebook.liveWitnessNotes = patch.liveWitnessNotes
+            .slice(0, 300)
+            .filter((n) => n && typeof n.noteId === 'string' && typeof n.text === 'string' && n.text.trim().length > 0)
+            .map((n) => ({
+              noteId: String(n.noteId).slice(0, 80),
+              characterId: String(n.characterId || '').slice(0, 80),
+              characterName: String(n.characterName || 'Witness').slice(0, 120),
+              stageLabel: String(n.stageLabel || 'Interview').slice(0, 80),
+              text: String(n.text).trim().slice(0, 1200),
+              linkedEvidenceId:
+                n.linkedEvidenceId && validEvIds.has(n.linkedEvidenceId)
+                  ? n.linkedEvidenceId
+                  : undefined,
+              flaggedAsContradiction: Boolean(n.flaggedAsContradiction),
+              createdAt: String(n.createdAt || new Date().toISOString()).slice(0, 48),
+            }));
+        }
+        if (
+          patch.witnessFreeformScratchpad !== undefined &&
+          patch.witnessFreeformScratchpad &&
+          typeof patch.witnessFreeformScratchpad === 'object'
+        ) {
+          const existingMap = curr.notebook.witnessFreeformScratchpad || {};
+          const mergedMap: Record<string, string> = { ...existingMap };
+          for (const [cid, val] of Object.entries(patch.witnessFreeformScratchpad)) {
+            if (typeof val === 'string') {
+              mergedMap[cid.slice(0, 80)] = val.slice(0, 8000);
+            }
+          }
+          curr.notebook.witnessFreeformScratchpad = mergedMap;
         }
         if (curr.isGuidedTutorial && !curr.hints.completedTutorialCheckpoints.includes('MADE_NOTEBOOK_ENTRY')) {
           curr.hints.completedTutorialCheckpoints.push('MADE_NOTEBOOK_ENTRY');
