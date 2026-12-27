@@ -41,12 +41,13 @@ export function getProviderKey(
   if (name === 'TALKINGAVATAR_API_KEY') {
     return (
       runtimeVaultKeys.TALKINGAVATAR_API_KEY ||
+      process.env.TRS_TALKINGAVATAR_API_KEY ||
       process.env.TALKINGAVATAR_API_KEY ||
       process.env.TALKING_AVATAR_API_KEY ||
       undefined
     );
   }
-  return runtimeVaultKeys[name] || process.env[name] || undefined;
+  return runtimeVaultKeys[name] || process.env[`TRS_${name}`] || process.env[name] || undefined;
 }
 
 import type { CharacterPublicProfile, VoiceReasoningEngine } from '../src/shared/types.js';

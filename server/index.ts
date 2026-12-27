@@ -212,8 +212,14 @@ export async function createAppServer() {
             key === 'DEVELOPER_ACCESS_CODE'
           ) {
             parsed[key] = val;
-          } else if (key === 'TALKING_AVATAR_API_KEY') {
+          } else if (key === 'TALKING_AVATAR_API_KEY' || key === 'TRS_TALKINGAVATAR_API_KEY') {
             parsed.TALKINGAVATAR_API_KEY = val;
+          } else if (key === 'TRS_FISH_API_KEY') {
+            parsed.FISH_API_KEY = val;
+          } else if (key === 'TRS_OPENAI_API_KEY') {
+            parsed.OPENAI_API_KEY = val;
+          } else if (key === 'TRS_ANTHROPIC_API_KEY') {
+            parsed.ANTHROPIC_API_KEY = val;
           }
         }
       }
