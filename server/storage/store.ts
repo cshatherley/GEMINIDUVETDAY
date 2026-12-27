@@ -273,18 +273,42 @@ export async function rehydrateGeneratedMediaBlob(
   targetDir: string
 ): Promise<{ filePath: string; contentType: string } | null> {
   const safeName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
-  const meta = await mediaMetaRepo.get(`meta_${safeName}`);
-  if (!meta) return null;
-  const parts: Buffer[] = [];
-  for (let i = 0; i < meta.chunkCount; i += 1) {
-    const ch = await mediaChunkRepo.get(`chunk_${safeName}_${i}`);
-    if (!ch) return null;
-    parts.push(Buffer.from(ch.dataB64, 'base64'));
-  }
-  const full = Buffer.concat(parts);
-  await fs.mkdir(targetDir, { recursive: true });
-  const filePath = path.join(targetDir, safeName);
-  await fs.writeFile(filePath, full);
-  return { filePath, contentType: meta.contentType };
+  const inferredContentType = safeName.endsWith('.mp3')
+    ? 'audio/mpeg'
+    : safeName.endsWith('.png')
+      ? 'image/png'
+      : safeName.endsWith('.svg')
+        ? 'image/svg+xml'
+        : 'application/octet-stream';
+
+  return withKeyLock(`media_rehydrate:${safeName}`, async () => {
+    await fs.mkdir(targetDir, { recursive: true });
+    const filePath = path.join(targetDir, safeName);
+    try {
+      const existing = await fs.stat(filePath);
+      if (existing.isFile() && existing.size > 256) {
+        return { filePath, contentType: inferredContentType };
+      }
+    } catch {
+      // Not yet cached on local container disk; rehydrate from Firestore below
+    }
+
+    const meta = await mediaMetaRepo.get(`meta_${safeName}`);
+    if (!meta) return null;
+    const parts: Buffer[] = [];
+    for (let i = 0; i < meta.chunkCount; i += 1) {
+      const ch = await mediaChunkRepo.get(`chunk_${safeName}_${i}`);
+      if (!ch) return null;
+      parts.push(Buffer.from(ch.dataB64, 'base64'));
+    }
+    const full = Buffer.concat(parts);
+    if (full.length <= 256) return null;
+
+    const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    await fs.writeFile(tmpPath, full);
+    await fs.rename(tmpPath, filePath);
+    return { filePath, contentType: meta.contentType || inferredContentType };
+  });
 }
+
 

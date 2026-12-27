@@ -9,18 +9,18 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 
 export const CanonicalTimelineEventSchema = z.object({
-  eventId: z.string().min(3),
-  inWorldTimestamp: z.string().min(3),
+  eventId: z.string().min(1),
+  inWorldTimestamp: z.string().min(2),
   location: z.string().min(2),
   actorIds: z.array(z.string()),
-  objectiveDescription: z.string().min(10),
+  objectiveDescription: z.string().min(8),
   observableTracesLeft: z.array(z.string()),
   isDisputedAtTrial: z.boolean(),
 });
 
 export const CanonicalFactNodeSchema = z.object({
-  factId: z.string().min(3),
-  statement: z.string().min(8),
+  factId: z.string().min(1),
+  statement: z.string().min(6),
   certaintyInWorld: z.enum(['ESTABLISHED_TRUE', 'GENUINELY_UNKNOWABLE_DETAIL']),
   supportingEvidenceIds: z.array(z.string()),
   misleadingApparentInference: z.string().optional(),

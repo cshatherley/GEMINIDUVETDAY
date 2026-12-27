@@ -206,10 +206,21 @@ export async function callClaudeNonJudgeText(params: {
   return outText;
 }
 
+export class LlmOutputTruncatedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LlmOutputTruncatedError';
+  }
+}
+
 /**
  * Stateless Non-Judge Claude Structured JSON Completion:
  * - Uses `claude-haiku-5-5` (`thinking: disabled`) for low-latency Referee/Opposing KC turns.
- * - Uses `claude-sonnet-5-6` (`output_config: { effort: 'low' }`) for rich Umpire case compilation stages.
+ * - Uses `claude-sonnet-5-6` (`output_config: { effort: 'low' }` + streaming 22k token budget)
+ *   for rich Umpire case compilation stages.
+ * - Enforces native grammar-constrained `output_config.format = { type: 'json_schema', schema }`
+ *   whenever `jsonSchema` is provided, and checks `stop_reason` explicitly so truncated output
+ *   is caught cleanly for bounded stage-local recovery rather than failing inside JSON.parse.
  */
 export async function callClaudeNonJudgeJson<T>(params: {
   caseId?: string;
@@ -219,6 +230,7 @@ export async function callClaudeNonJudgeJson<T>(params: {
   systemPrompt: string;
   userPrompt: string;
   maxTokens?: number;
+  jsonSchema?: Record<string, unknown>;
 }): Promise<{ parsed: T; costUsd: number }> {
   const apiKey = getProviderKey('ANTHROPIC_API_KEY');
   if (!apiKey) {
@@ -230,22 +242,45 @@ export async function callClaudeNonJudgeJson<T>(params: {
     ? SERVER_CONFIG.models.claudeUmpireArchitectModel
     : SERVER_CONFIG.models.claudeCharacterFastModel;
 
-  const client = new Anthropic({ apiKey, timeout: 150_000, maxRetries: 2 });
+  const client = new Anthropic({ apiKey, timeout: 180_000, maxRetries: 2 });
   const startMs = Date.now();
+  const sysText = `${params.systemPrompt}\n\nCRITICAL: Return ONLY a valid raw JSON object matching the requested schema. Do not wrap in markdown fences or commentary.`;
 
   const resp = isArchitect
-    ? await client.messages.create({
-        model,
-        max_tokens: params.maxTokens || 10_000,
-        output_config: { effort: 'low' },
-        system: `${params.systemPrompt}\n\nCRITICAL: Return ONLY a valid raw JSON object matching the requested schema. Do not wrap in commentary.`,
-        messages: [{ role: 'user', content: params.userPrompt }],
-      })
+    ? await client.messages
+        .stream({
+          model,
+          max_tokens: params.maxTokens || 22_000,
+          output_config: {
+            effort: 'low',
+            ...(params.jsonSchema
+              ? {
+                  format: {
+                    type: 'json_schema' as const,
+                    schema: params.jsonSchema,
+                  },
+                }
+              : {}),
+          },
+          system: sysText,
+          messages: [{ role: 'user', content: params.userPrompt }],
+        })
+        .finalMessage()
     : await client.messages.create({
         model,
-        max_tokens: params.maxTokens || 1200,
+        max_tokens: params.maxTokens || 4_000,
         thinking: { type: 'disabled' },
-        system: `${params.systemPrompt}\n\nCRITICAL: Return ONLY a valid raw JSON object matching the requested schema. Do not wrap in commentary.`,
+        ...(params.jsonSchema
+          ? {
+              output_config: {
+                format: {
+                  type: 'json_schema' as const,
+                  schema: params.jsonSchema,
+                },
+              },
+            }
+          : {}),
+        system: sysText,
         messages: [{ role: 'user', content: params.userPrompt }],
       });
 
@@ -269,6 +304,16 @@ export async function callClaudeNonJudgeJson<T>(params: {
     estimatedCostUsd: costUsd,
     latencyMs: Date.now() - startMs,
   });
+
+  if (
+    resp.stop_reason === 'max_tokens' ||
+    resp.stop_reason === 'model_context_window_exceeded' ||
+    resp.stop_reason === 'schema_enforcement_failed'
+  ) {
+    throw new LlmOutputTruncatedError(
+      `Claude response ended with stop_reason="${resp.stop_reason}" after ${outTok} output tokens during ${params.operation}.`
+    );
+  }
 
   return { parsed: extractJsonObject<T>(rawText), costUsd };
 }

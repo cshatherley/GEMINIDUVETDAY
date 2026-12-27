@@ -233,6 +233,20 @@ async function bootstrap(): Promise<void> {
   render();
 }
 
+let pendingAutoGreetingJobId: string | null = null;
+const autoPlayedGreetingJobIds = new Set<string>();
+
+function maybeAutoPlayChiefClerkGreeting(job: UmpireJobStatusPublic | null): void {
+  if (!job || !job.umpireGreetingAudioUrl) return;
+  if (pendingAutoGreetingJobId !== job.jobId) return;
+  if (autoPlayedGreetingJobIds.has(job.jobId)) return;
+  autoPlayedGreetingJobIds.add(job.jobId);
+  pendingAutoGreetingJobId = null;
+  void audioCtrl.playRecordedClipUrl(job.umpireGreetingAudioUrl, {
+    onStateChange: () => render(),
+  });
+}
+
 function startJobPolling(jobId: string): void {
   if (jobPollTimer) window.clearInterval(jobPollTimer);
   jobPollTimer = window.setInterval(async () => {
@@ -240,6 +254,7 @@ function startJobPolling(jobId: string): void {
       const prevStage = state.activeJob?.stage;
       const status = await apiClient.getJobStatus(jobId);
       state.activeJob = status;
+      maybeAutoPlayChiefClerkGreeting(status);
       if (
         status.stage === 'READY' ||
         status.stage === 'FAILED' ||
@@ -268,6 +283,7 @@ function startJobPolling(jobId: string): void {
 }
 
 async function openCaseById(caseId: string): Promise<void> {
+  audioCtrl.stopRecordedClip();
   await audioCtrl.stopLiveCharacterCall();
   state.loadingMessage = 'Opening Chambers Brief…';
   render();
@@ -510,7 +526,29 @@ function renderCompilingView(): string {
         </p>
         ${
           job.umpireGreetingAudioUrl
-            ? `<audio controls preload="auto" src="${esc(job.umpireGreetingAudioUrl)}" style="width:100%;height:36px;"></audio>`
+            ? `
+              <button
+                id="btn-play-clerk-greeting"
+                type="button"
+                class="btn btn-brass btn-block"
+                data-play-recorded-clip="${esc(job.umpireGreetingAudioUrl)}"
+                style="min-height:44px;margin-bottom:0.45rem;"
+              >
+                ${
+                  audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === job.umpireGreetingAudioUrl
+                    ? '⏹ Stop Chief Clerk Greeting'
+                    : '🔊 Play Chief Clerk Greeting'
+                }
+              </button>
+              <audio
+                controls
+                preload="auto"
+                data-preserve-audio="umpire-greeting"
+                data-audio-src="${esc(job.umpireGreetingAudioUrl)}"
+                src="${esc(job.umpireGreetingAudioUrl)}"
+                style="width:100%;min-height:54px;display:block;"
+              ></audio>
+            `
             : `<span style="font-size:0.8rem;color:var(--text-muted);">Synthesizing Umpire voice greeting…</span>`
         }
       </div>
@@ -794,8 +832,28 @@ function renderDossierTab(c: CasePublic): string {
             selectedDoc.audioUrl
               ? `
             <div style="margin:0.75rem 0;padding:0.65rem;background:var(--bg-vellum-alt);border-radius:var(--radius-sm);">
-              <div style="font-family:var(--font-mono);font-size:0.76rem;margin-bottom:0.3rem;">RECORDED AUDIO EXHIBIT — ${esc(selectedDoc.evidenceId)}</div>
-              <audio controls preload="none" src="${esc(selectedDoc.audioUrl)}" style="width:100%;"></audio>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.4rem;flex-wrap:wrap;">
+                <div style="font-family:var(--font-mono);font-size:0.76rem;">RECORDED AUDIO EXHIBIT — ${esc(selectedDoc.evidenceId)}</div>
+                <button
+                  type="button"
+                  class="btn btn-compact btn-brass"
+                  data-play-recorded-clip="${esc(selectedDoc.audioUrl)}"
+                >
+                  ${
+                    audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === selectedDoc.audioUrl
+                      ? '⏹ Stop Audio'
+                      : '🔊 Play Exhibit'
+                  }
+                </button>
+              </div>
+              <audio
+                controls
+                preload="metadata"
+                data-preserve-audio="exhibit-${esc(selectedDoc.evidenceId)}"
+                data-audio-src="${esc(selectedDoc.audioUrl)}"
+                src="${esc(selectedDoc.audioUrl)}"
+                style="width:100%;min-height:54px;display:block;"
+              ></audio>
             </div>
           `
               : ''
@@ -932,7 +990,28 @@ function renderSpeakTab(c: CasePublic): string {
             </div>
             ${
               c.opponentClosingAudioUrl
-                ? `<audio controls preload="none" src="${esc(c.opponentClosingAudioUrl)}" style="width:100%;margin-bottom:0.6rem;"></audio>`
+                ? `
+                  <button
+                    type="button"
+                    class="btn btn-compact btn-brass"
+                    data-play-recorded-clip="${esc(c.opponentClosingAudioUrl)}"
+                    style="margin-bottom:0.4rem;"
+                  >
+                    ${
+                      audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === c.opponentClosingAudioUrl
+                        ? '⏹ Stop Spoken Reply'
+                        : '🔊 Play Spoken Reply'
+                    }
+                  </button>
+                  <audio
+                    controls
+                    preload="metadata"
+                    data-preserve-audio="opponent-closing"
+                    data-audio-src="${esc(c.opponentClosingAudioUrl)}"
+                    src="${esc(c.opponentClosingAudioUrl)}"
+                    style="width:100%;min-height:54px;display:block;margin-bottom:0.6rem;"
+                  ></audio>
+                `
                 : ''
             }
             <p style="white-space:pre-wrap;font-size:0.95rem;margin:0 0 0.85rem;">${esc(c.opponentClosingTranscript)}</p>
@@ -1308,8 +1387,28 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
           ${
             c.verdict.spokenAudioUrl
               ? `<div style="margin-bottom:0.85rem;padding:0.6rem;background:var(--bg-vellum-alt);border-radius:var(--radius-sm);">
-                  <div style="font-family:var(--font-mono);font-size:0.75rem;margin-bottom:0.25rem;">SPOKEN JUDGMENT — ${esc(c.verdict.presidingJudgeName)}</div>
-                  <audio controls preload="auto" src="${esc(c.verdict.spokenAudioUrl)}" style="width:100%;"></audio>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.4rem;flex-wrap:wrap;">
+                    <div style="font-family:var(--font-mono);font-size:0.75rem;">SPOKEN JUDGMENT — ${esc(c.verdict.presidingJudgeName)}</div>
+                    <button
+                      type="button"
+                      class="btn btn-compact btn-brass"
+                      data-play-recorded-clip="${esc(c.verdict.spokenAudioUrl)}"
+                    >
+                      ${
+                        audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === c.verdict.spokenAudioUrl
+                          ? '⏹ Stop Judgment'
+                          : '🔊 Play Spoken Judgment'
+                      }
+                    </button>
+                  </div>
+                  <audio
+                    controls
+                    preload="auto"
+                    data-preserve-audio="judicial-verdict"
+                    data-audio-src="${esc(c.verdict.spokenAudioUrl)}"
+                    src="${esc(c.verdict.spokenAudioUrl)}"
+                    style="width:100%;min-height:54px;display:block;"
+                  ></audio>
                  </div>`
               : ''
           }
@@ -1981,6 +2080,16 @@ function render(): void {
     ? Array.from(existingAvatarMount.childNodes)
     : [];
 
+  // Preserve mounted <audio data-preserve-audio="..."> elements across 2.5s poll ticks & toast re-renders
+  // so native HTML5 audio playback is NEVER reset or interrupted!
+  const preservedAudioMap = new Map<string, HTMLAudioElement>();
+  root.querySelectorAll<HTMLAudioElement>('audio[data-preserve-audio]').forEach((audioEl) => {
+    const key = `${audioEl.dataset.preserveAudio || ''}::${audioEl.dataset.audioSrc || ''}`;
+    if (audioEl.dataset.preserveAudio && audioEl.dataset.audioSrc) {
+      preservedAudioMap.set(key, audioEl);
+    }
+  });
+
   const viewHtml =
     state.view === 'COMPILING'
       ? renderCompilingView()
@@ -2027,6 +2136,16 @@ function render(): void {
     }
   }
 
+  if (preservedAudioMap.size > 0) {
+    root.querySelectorAll<HTMLAudioElement>('audio[data-preserve-audio]').forEach((slot) => {
+      const key = `${slot.dataset.preserveAudio || ''}::${slot.dataset.audioSrc || ''}`;
+      const prev = preservedAudioMap.get(key);
+      if (prev && prev !== slot) {
+        slot.replaceWith(prev);
+      }
+    });
+  }
+
   bindDomEvents();
 }
 
@@ -2034,6 +2153,41 @@ function render(): void {
    DOM EVENT WIRING
    ========================================================================== */
 function bindDomEvents(): void {
+  // Tactile Web Audio recorded-clip playback buttons (Chief Clerk greeting, audio exhibits, spoken judgment)
+  document.querySelectorAll<HTMLElement>('[data-play-recorded-clip]').forEach((btn) => {
+    btn.onclick = async () => {
+      const clipUrl = btn.dataset.playRecordedClip;
+      if (!clipUrl) return;
+
+      // Pause any native <audio> element so Web Audio and native <audio> never overlap
+      document.querySelectorAll<HTMLAudioElement>('audio').forEach((el) => {
+        if (!el.paused) el.pause();
+      });
+
+      if (audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === clipUrl) {
+        audioCtrl.stopRecordedClip(() => render());
+        return;
+      }
+
+      const ok = await audioCtrl.playRecordedClipUrl(clipUrl, {
+        bypassQuietMode: true,
+        onStateChange: () => render(),
+      });
+      if (!ok) {
+        showToast('Could not play audio clip — check device media volume.', 'WARN');
+      }
+    };
+  });
+
+  // If user presses play directly on a native <audio> scrubber, stop any Web Audio clip so they never double-play
+  document.querySelectorAll<HTMLAudioElement>('audio[data-preserve-audio]').forEach((el) => {
+    el.onplay = () => {
+      if (audioCtrl.isClipPlaying) {
+        audioCtrl.stopRecordedClip(() => render());
+      }
+    };
+  });
+
   // Role chips on Arrival
   document.querySelectorAll<HTMLElement>('[data-role-pick]').forEach((btn) => {
     btn.onclick = () => {
@@ -2077,6 +2231,8 @@ function bindDomEvents(): void {
         });
         state.activeJob = job;
         state.view = 'COMPILING';
+        pendingAutoGreetingJobId = job.jobId;
+        maybeAutoPlayChiefClerkGreeting(job);
         startJobPolling(job.jobId);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to start compilation', 'WARN');
@@ -2090,6 +2246,7 @@ function bindDomEvents(): void {
   const btnViewDesk = document.getElementById('btn-view-compile-desk');
   if (btnViewDesk && state.activeJob) {
     btnViewDesk.onclick = () => {
+      audioCtrl.ensureAudioUnlocked();
       state.view = 'COMPILING';
       startJobPolling(state.activeJob!.jobId);
       render();
@@ -2133,6 +2290,7 @@ function bindDomEvents(): void {
   const btnBackArrival = document.getElementById('btn-back-arrival');
   if (btnBackArrival) {
     btnBackArrival.onclick = () => {
+      audioCtrl.stopRecordedClip();
       state.view = 'ARRIVAL';
       render();
     };
@@ -2141,6 +2299,7 @@ function bindDomEvents(): void {
   const btnExitChambers = document.getElementById('btn-exit-chambers');
   if (btnExitChambers) {
     btnExitChambers.onclick = async () => {
+      audioCtrl.stopRecordedClip();
       await audioCtrl.stopLiveCharacterCall();
       window.location.hash = '';
       const sess = await apiClient.getSession();
@@ -2154,6 +2313,7 @@ function bindDomEvents(): void {
   const btnCancelJob = document.getElementById('btn-cancel-job');
   if (btnCancelJob && state.activeJob) {
     btnCancelJob.onclick = async () => {
+      audioCtrl.stopRecordedClip();
       state.activeJob = await apiClient.cancelJob(state.activeJob!.jobId);
       state.view = 'ARRIVAL';
       render();
@@ -2163,7 +2323,10 @@ function bindDomEvents(): void {
   const btnRetryJob = document.getElementById('btn-retry-job');
   if (btnRetryJob && state.activeJob) {
     btnRetryJob.onclick = async () => {
+      audioCtrl.ensureAudioUnlocked();
       state.activeJob = await apiClient.retryJob(state.activeJob!.jobId);
+      pendingAutoGreetingJobId = state.activeJob.jobId;
+      maybeAutoPlayChiefClerkGreeting(state.activeJob);
       startJobPolling(state.activeJob.jobId);
       render();
     };

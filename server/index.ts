@@ -97,10 +97,26 @@ export async function createAppServer() {
     });
   });
 
-  // Serve generated assets (local disk cache first, then Firestore chunk rehydration across Cloud Run container restarts!)
+  // Serve generated assets (local disk cache first, then atomic Firestore chunk rehydration across Cloud Run container restarts!)
   const genDir = path.resolve(SERVER_CONFIG.generatedAssetsDir);
   fs.mkdirSync(genDir, { recursive: true });
-  app.use('/generated-assets', express.static(genDir, { maxAge: '1h', fallthrough: true }));
+  app.use(
+    '/generated-assets',
+    express.static(genDir, {
+      maxAge: '1h',
+      fallthrough: true,
+      setHeaders: (res, servedPath) => {
+        res.setHeader('Accept-Ranges', 'bytes');
+        if (servedPath.endsWith('.mp3')) {
+          res.setHeader('Content-Type', 'audio/mpeg');
+        } else if (servedPath.endsWith('.png')) {
+          res.setHeader('Content-Type', 'image/png');
+        } else if (servedPath.endsWith('.svg')) {
+          res.setHeader('Content-Type', 'image/svg+xml');
+        }
+      },
+    })
+  );
   app.get('/generated-assets/:filename', async (req, res) => {
     try {
       const rehydrated = await rehydrateGeneratedMediaBlob(req.params.filename, genDir);
@@ -108,6 +124,7 @@ export async function createAppServer() {
         res.status(404).end();
         return;
       }
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', rehydrated.contentType);
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.sendFile(rehydrated.filePath);
@@ -1052,6 +1069,10 @@ export async function createAppServer() {
     app.get('/{*splat}', (req, res, next) => {
       if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
         next();
+        return;
+      }
+      if (req.path.startsWith('/generated-assets') || req.path.startsWith('/assets')) {
+        res.status(404).end();
         return;
       }
       res.sendFile(path.join(clientDist, 'index.html'));

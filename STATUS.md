@@ -1,6 +1,6 @@
 # THE RECORD STANDS — Autonomous Build Checkpoint & Handover Status
-**Last Updated**: 26 December 2026 (`18:08 UTC`)
-**Completed Milestone**: **M0 through M8 (Fish Live 3 + Claude Full-Duplex + Cloud Run Deployment) — COMPLETE**
+**Last Updated**: 27 December 2026 (`00:15 UTC`)
+**Completed Milestone**: **M0 through M9 (Mobile Playtest Hotfix: Stage-2 Structured Outputs/Recovery & Chief Clerk Audio) — COMPLETE**
 **Live HTTPS Cloud Run URL**: `https://the-record-stands-df4gyua6ra-ue.a.run.app` (GCP Project `df9-duvet-day-2026`, `us-east1`, Chambers Passcode protected)
 
 ---
@@ -15,6 +15,7 @@
 - [x] **M6 — Cases & production quality**: Verified fresh on-demand Umpire compilation (`M6.1–M6.2`: `2/2 PASS`, ~4.2–4.4 min full-media builds), bespoke 16:9 scene plates, `gpt-image-2.6-flare` exhibit photos with continuity guard, Fish Audio voice synthesis, Replay with Role Switch, and **20-case live-LLM diversity batch audit** (`20/20` unique `truthHash`es across all 12 domains and 6 topologies).
 - [x] **M7 — QA & secure phone delivery**: Passed `M7.1–M7.4` live provider & outage tests (`4/4 PASS`), completed 78-step mobile browser E2E playtest & 6/6 layout polish re-verification (`0` console errors, `0` horizontal overflow across `390×844`, `360×800`, and `844×390`), and deployed live to Google Cloud Run (`df9-duvet-day-2026`, Firestore Standard `the-record-stands-db`).
 - [x] **M8 — Fish Audio Live 3 + Claude Full-Duplex Integration**: Verified `$338.44 USD` eligible Fish Audio API credits and `186 ms` `wss://api.fish.audio/v1/duplex/converse` handshake; integrated **Fish Live 3 + Claude (`claude-haiku-5-5` / `claude-sonnet-5-6`) + Fish `transcribe-2-pro` STT** as the default live voice & reasoning engine (`$0.00` OpenAI voice/text burn), mapped 12 verified Fish Live 3 character voice presets collision-free across cast roles, retained **OpenAI GPT-Live-1.1** as a 1-tap selectable alternative in the mobile UI, preserved 100% Blind Judge isolation, and passed surgical `M8.1–M8.2` live verification (`2/2 PASS`, `<$0.004` total test cost).
+- [x] **M9 — Mobile Playtest Hotfix (Stage-2 Truncation/Structured Outputs & Chief Clerk Audio)**: Root-caused Stage-2 malformed JSON (`positions 15207 / 18075`) to `max_tokens: 10500` truncation (`outputTokens: 10500` confirmed in Firestore `usage_ledger`); upgraded `claude-nonjudge-client.ts` to streaming `max_tokens: 22000` with explicit `stop_reason` truncation checking and native `output_config.format = { type: 'json_schema' }` Structured Outputs, split Stage 2 into two checkpointed sub-batches (`DOC-101..105` + `DOC-106..109`), added `runStageWithBoundedRecovery` (3 bounded attempts per unverified stage without regenerating verified Stage 1 or 2A checkpoints), upgraded Chief Clerk TTS to Fish `s3-pro` (`FishAudioClient`) with lock-protected atomic `.tmp` + `rename` Firestore rehydration, explicit `audio/mpeg` + `Accept-Ranges: bytes` HTTP 206 streaming, Web Audio `decodeAudioData` playback, and DOM `<audio data-preserve-audio>` preservation across `2.5s` poll ticks. Verified `M9.1–M9.3` (`3/3 PASS`, including a full live 6-stage `FISH_CLAUDE` compilation *"The Crown v. Penhallow"* in `188.1s`) + mobile `390×844` Playwright playback across `2.5s` poll ticks.
 
 ---
 

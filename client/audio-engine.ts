@@ -191,6 +191,136 @@ export class CourtAudioAndAvatarController {
     }
   }
 
+  public activeClipUrl: string | null = null;
+  public isClipPlaying = false;
+  private activeClipNode: AudioBufferSourceNode | null = null;
+  private activeClipFallbackAudio: HTMLAudioElement | null = null;
+
+  public stopRecordedClip(onStateChange?: () => void): void {
+    if (this.activeClipNode) {
+      try {
+        this.activeClipNode.onended = null;
+        this.activeClipNode.stop();
+      } catch {
+        // ignore
+      }
+      this.activeClipNode = null;
+    }
+    if (this.activeClipFallbackAudio) {
+      try {
+        this.activeClipFallbackAudio.pause();
+        this.activeClipFallbackAudio.removeAttribute('src');
+        this.activeClipFallbackAudio.load();
+      } catch {
+        // ignore
+      }
+      this.activeClipFallbackAudio = null;
+    }
+    const wasPlaying = this.isClipPlaying;
+    this.isClipPlaying = false;
+    this.activeClipUrl = null;
+    if (wasPlaying && onStateChange) {
+      onStateChange();
+    }
+  }
+
+  /**
+   * Plays a recorded MP3 clip (such as the Chief Clerk greeting, recorded audio
+   * exhibit, or spoken judicial verdict) via the unlocked Web Audio `AudioContext`
+   * so background UI polling / DOM re-renders can NEVER interrupt playback,
+   * with an off-DOM `HTMLAudioElement` fallback if `decodeAudioData` is unsupported.
+   */
+  public async playRecordedClipUrl(
+    url: string,
+    opts?: { onStateChange?: () => void; bypassQuietMode?: boolean }
+  ): Promise<boolean> {
+    this.stopRecordedClip();
+    if (this.mix.quietMode && !opts?.bypassQuietMode) {
+      return false;
+    }
+
+    const ctx = this.ensureAudioUnlocked();
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // continue
+      }
+    }
+
+    this.activeClipUrl = url;
+    this.isClipPlaying = true;
+    opts?.onStateChange?.();
+
+    try {
+      const resp = await fetch(url, { credentials: 'same-origin' });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} loading audio clip`);
+      }
+      const rawBuf = await resp.arrayBuffer();
+      if (rawBuf.byteLength < 512) {
+        throw new Error('Audio response was empty or truncated');
+      }
+      // If stopRecordedClip was called while fetching, abort cleanly
+      if (this.activeClipUrl !== url) return false;
+
+      const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+      if (this.activeClipUrl !== url) return false;
+
+      const src = ctx.createBufferSource();
+      src.buffer = decoded;
+      const clipGain = ctx.createGain();
+      clipGain.gain.value = Math.max(0.85, this.mix.voiceVolume);
+      src.connect(clipGain);
+      clipGain.connect(ctx.destination);
+
+      this.activeClipNode = src;
+      src.onended = () => {
+        if (this.activeClipNode === src) {
+          this.activeClipNode = null;
+          this.isClipPlaying = false;
+          this.activeClipUrl = null;
+          opts?.onStateChange?.();
+        }
+      };
+      src.start(0);
+      return true;
+    } catch {
+      // Fallback to off-DOM HTMLAudioElement (never destroyed by root.innerHTML!)
+      try {
+        if (this.activeClipUrl !== url) return false;
+        const el = new Audio(url);
+        el.preload = 'auto';
+        el.volume = Math.max(0.85, this.mix.voiceVolume);
+        this.activeClipFallbackAudio = el;
+        el.onended = () => {
+          if (this.activeClipFallbackAudio === el) {
+            this.activeClipFallbackAudio = null;
+            this.isClipPlaying = false;
+            this.activeClipUrl = null;
+            opts?.onStateChange?.();
+          }
+        };
+        el.onerror = () => {
+          if (this.activeClipFallbackAudio === el) {
+            this.activeClipFallbackAudio = null;
+            this.isClipPlaying = false;
+            this.activeClipUrl = null;
+            opts?.onStateChange?.();
+          }
+        };
+        await el.play();
+        return true;
+      } catch {
+        this.activeClipFallbackAudio = null;
+        this.isClipPlaying = false;
+        this.activeClipUrl = null;
+        opts?.onStateChange?.();
+        return false;
+      }
+    }
+  }
+
   public flushPlaybackQueue(): void {
     for (const node of this.activePlaybackNodes) {
       try {

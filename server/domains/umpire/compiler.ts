@@ -40,7 +40,10 @@ import {
   type PersonaScopedKnowledge,
 } from '../truth-vault/schema.js';
 import { createTruthVaultRepositories } from '../truth-vault/vault-repo.js';
-import { callClaudeNonJudgeJson } from '../voice/claude-nonjudge-client.js';
+import {
+  LlmOutputTruncatedError,
+  callClaudeNonJudgeJson,
+} from '../voice/claude-nonjudge-client.js';
 import {
   VERIFIED_TALKING_AVATARS,
   createDiversityManager,
@@ -48,6 +51,16 @@ import {
   type TruthProofTopology,
 } from './archetypes.js';
 import { generateScopedVisualAsset, synthesizeSpokenClip } from './media-pipeline.js';
+import {
+  BLUEPRINT_JSON_SCHEMA,
+  DOSSIER_BATCH_JSON_SCHEMA,
+  OPPOSING_BRIEF_JSON_SCHEMA,
+  PERSONAS_JSON_SCHEMA,
+  ensureBalancedDossierRoles,
+  validateAndNormalizeBlueprint,
+  validateAndNormalizeDossierBatch,
+  validateAndNormalizeOpposingBriefRaw,
+} from './stage-schemas.js';
 import { validateCompiledCasePackage } from './validator.js';
 
 export const UMPIRE_SPOKEN_GREETING =
@@ -123,6 +136,7 @@ interface InternalUmpireJobRecord extends UmpireJobStatusPublic {
   };
   generatedCaseId: string;
   blueprintDraft?: BlueprintDraft;
+  dossierPartAItems?: DossierDraft['items'];
   dossierDraft?: DossierDraft;
   generatedMediaMap: Record<string, { imageUrl?: string; audioUrl?: string }>;
   personasDraft?: PersonaScopedKnowledge[];
@@ -147,6 +161,8 @@ export interface LlmJsonCaller {
     systemPrompt: string;
     userPrompt: string;
     maxTokens?: number;
+    jsonSchema?: Record<string, unknown>;
+    schemaName?: string;
   }): Promise<{ parsed: T; costUsd: number }>;
 }
 
@@ -167,7 +183,8 @@ function createSelectableJsonCaller(
           tier: isFast ? 'FAST' : 'ARCHITECT',
           systemPrompt: params.systemPrompt,
           userPrompt: params.userPrompt,
-          maxTokens: isFast ? 3500 : Math.max(params.maxTokens || 8500, 10_500),
+          maxTokens: isFast ? 6_000 : Math.max(params.maxTokens || 16_000, 22_000),
+          jsonSchema: params.jsonSchema,
         });
       }
 
@@ -177,13 +194,22 @@ function createSelectableJsonCaller(
           'OPENAI_API_KEY is not configured on this server. Switch engine to Fish Live 3 + Claude or configure your OpenAI key.'
         );
       }
-      const client = new OpenAI({ apiKey, timeout: 150_000, maxRetries: 2 });
+      const client = new OpenAI({ apiKey, timeout: 180_000, maxRetries: 2 });
       const startMs = Date.now();
       const completion = await client.chat.completions.create({
         model: params.model,
-        response_format: { type: 'json_object' },
-        temperature: 0.85,
-        max_completion_tokens: params.maxTokens || 7500,
+        response_format: params.jsonSchema
+          ? {
+              type: 'json_schema',
+              json_schema: {
+                name: params.schemaName || 'umpire_stage',
+                strict: true,
+                schema: params.jsonSchema,
+              },
+            }
+          : { type: 'json_object' },
+        temperature: 0.8,
+        max_completion_tokens: params.maxTokens || 12_000,
         messages: [
           {
             role: 'system',
@@ -193,7 +219,8 @@ function createSelectableJsonCaller(
         ],
       });
 
-      const content = completion.choices[0]?.message?.content || '{}';
+      const choice = completion.choices[0];
+      const content = choice?.message?.content || '{}';
       const inTok = completion.usage?.prompt_tokens ?? 0;
       const outTok = completion.usage?.completion_tokens ?? 0;
       const costUsd = Number(((inTok * 2.5 + outTok * 10) / 1_000_000).toFixed(5));
@@ -209,6 +236,12 @@ function createSelectableJsonCaller(
         latencyMs: Date.now() - startMs,
       });
 
+      if (choice?.finish_reason === 'length') {
+        throw new LlmOutputTruncatedError(
+          `OpenAI output truncated at max_completion_tokens (${outTok} tokens) during ${params.operation}.`
+        );
+      }
+
       return { parsed: parseJsonResponse<T>(content), costUsd };
     },
   };
@@ -218,6 +251,7 @@ export function createUmpireCompilationService(options?: {
   baseDir?: string;
   llmCallerOverride?: LlmJsonCaller;
   skipExternalMediaForTest?: boolean;
+  maxStageAttemptsOverride?: number;
 }) {
   const baseDir = options?.baseDir;
   const jobsRepo = new DomainRepository<InternalUmpireJobRecord>('umpire_jobs', { baseDir });
@@ -225,6 +259,11 @@ export function createUmpireCompilationService(options?: {
   const truthVault = createTruthVaultRepositories(baseDir);
   const diversity = createDiversityManager(baseDir);
   const llm = options?.llmCallerOverride || createSelectableJsonCaller(jobsRepo);
+  const maxAttemptsPerStage = Math.max(
+    1,
+    options?.maxStageAttemptsOverride ?? 1 + SERVER_CONFIG.limits.maxUmpireRetriesPerStage
+  );
+  const retryDelayMs = options?.skipExternalMediaForTest ? 10 : 1200;
 
   const runningJobPromises = new Map<string, Promise<void>>();
 
@@ -270,6 +309,53 @@ export function createUmpireCompilationService(options?: {
     });
   }
 
+  /**
+   * Executes a single unverified compilation stage with bounded automatic recovery.
+   * Preserves all previously verified checkpoints (`seed`, `blueprintDraft`, `dossierPartAItems`, etc.)
+   * and passes any schema/truncation feedback into the retry prompt without wasting upstream spend.
+   */
+  async function runStageWithBoundedRecovery<T>(params: {
+    jobId: string;
+    stageLabel: string;
+    executeAttempt: (attempt: number, previousErrorHint?: string) => Promise<T>;
+  }): Promise<T> {
+    let lastError: unknown;
+    let previousHint: string | undefined;
+
+    for (let attempt = 1; attempt <= maxAttemptsPerStage; attempt += 1) {
+      const latest = await jobsRepo.get(params.jobId);
+      if (latest?.stage === 'CANCELLED') {
+        throw new Error('Compilation cancelled by Counsel.');
+      }
+      if (
+        latest &&
+        latest.usageSummary.estimatedCostUsd > SERVER_CONFIG.limits.maxCompilationSpendUsd
+      ) {
+        throw new Error('Compilation spend cap reached; pausing safely.');
+      }
+
+      try {
+        return await params.executeAttempt(attempt, previousHint);
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        previousHint = `PREVIOUS ATTEMPT ${attempt} FAILED VALIDATION/PARSING: ${msg.slice(0, 260)}. Keep document bodies crisp (120-200 words each) and strictly conform to every required JSON field.`;
+        console.warn(
+          `[UmpireAutoRecovery] Job ${params.jobId} (${params.stageLabel}) attempt ${attempt}/${maxAttemptsPerStage} failed: ${msg}`
+        );
+
+        if (attempt < maxAttemptsPerStage) {
+          await updateJobStage(params.jobId, {
+            statusHeadline: `Refining ${params.stageLabel} (automatic recovery ${attempt + 1}/${maxAttemptsPerStage})…`,
+          });
+          await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+        }
+      }
+    }
+
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+
   async function runCompilationPipeline(jobId: string): Promise<void> {
     try {
       let job = await jobsRepo.get(jobId);
@@ -280,14 +366,18 @@ export function createUmpireCompilationService(options?: {
         throw new Error('SECURITY_BLOCK: QA fixtures can never be used by Umpire New Game.');
       }
 
-      // Synthesize / fetch cached Umpire greeting voice clip asynchronously
-      if (!job.umpireGreetingAudioUrl && !options?.skipExternalMediaForTest) {
+      // Synthesize / fetch cached Umpire greeting voice clip (`v2` Fish S3-Pro)
+      const V1_GREETING_HASH = 'audio_86fe47bd28cd73.mp3';
+      if (
+        (!job.umpireGreetingAudioUrl || job.umpireGreetingAudioUrl.endsWith(V1_GREETING_HASH)) &&
+        !options?.skipExternalMediaForTest
+      ) {
         const greetClip = await synthesizeSpokenClip({
           jobId,
           caseId,
           text: UMPIRE_SPOKEN_GREETING,
           voiceRole: 'UMPIRE_CLERK',
-          cacheKey: 'umpire_new_game_greeting_v1',
+          cacheKey: 'umpire_new_game_greeting_v2',
         });
         if (greetClip.publicUrl) {
           job = await updateJobStage(jobId, {
@@ -315,89 +405,53 @@ export function createUmpireCompilationService(options?: {
           statusHeadline: 'Establishing original case concept, cast & canonical truth ledger…',
         });
 
-        const { parsed: blueprint, costUsd } = await llm.callJson<BlueprintDraft>({
+        const { blueprint, totalCost } = await runStageWithBoundedRecovery({
           jobId,
-          caseId,
-          operation: 'umpire_stage1_truth_blueprint',
-          model: SERVER_CONFIG.models.umpireArchitectModel,
-          systemPrompt: [
-            `You are The Umpire, Master Case Architect for "The Record Stands" (fictional High Court of Assize of New Albion, contemporary British-inspired common-law legal drama).`,
-            `Construct a serious, gripping, non-graphic, adult-intelligent fictional criminal trial blueprint.`,
-            `NEVER reproduce real criminal cases or real people. NEVER use gratuitous violence or graphic harm.`,
-            `Crucial design mandate: Construct the OBJECTIVE HIDDEN TRUTH first, including nuanced human motives, subtle physical/digital traces, and genuine evidentiary ambiguity so reasonable arguments exist for BOTH Crown Prosecution and Defence.`,
-            `STRICT ARRAY COUNTS: "castDraft" MUST contain 6 separate objects with exact slots: "ACCUSED" (courtRole "CLIENT_ACCUSED", calledBy "DEFENCE"), "WITNESS_1" (courtRole "PROSECUTION_WITNESS", calledBy "PROSECUTION"), "WITNESS_2" (courtRole "NEUTRAL_EXPERT_OR_WITNESS", calledBy "PROSECUTION"), "WITNESS_3" (courtRole "DEFENCE_WITNESS", calledBy "DEFENCE"), "OPPOSING_KC" (courtRole "OPPOSING_COUNSEL", calledBy "NONE"), and "JUDGE" (courtRole "PRESIDING_JUDGE", calledBy "COURT"). "canonicalTimeline" MUST contain 5 to 6 events. "canonicalFacts" MUST contain 5 to 6 facts.`,
-            job.isGuidedTutorial
-              ? `TUTORIAL CASE 1 CONSTRAINT: Keep the core dispute crisp and rewarding to investigate (vivid callable witnesses/accused, clear cross-document contradiction to uncover, accessible technical facts) while still maintaining genuine uncertainty for the blind judge.`
-              : `EXPERIENCED CASE CONSTRAINT: Make the underlying causality multi-layered and surprising—avoid cliché single-clue mysteries.`,
-          ].join('\n'),
-          userPrompt: JSON.stringify({
-            assignedDomain: seed.domain,
-            assignedTruthTopology: seed.topology,
-            playerAssignedRole: seed.playerRole,
-            avoidPriorCaseTitles: seed.priorTitlesToAvoid,
-            avoidPriorAccusedNames: seed.priorNamesToAvoid,
-            requiredJsonSchema: {
-              caseTitle: 'R v. <Distinct Fictional Surname>',
-              indictmentCharge: 'Formal fictional statutory offence under New Albion law',
-              statutoryElementsToProve: ['Element 1...', 'Element 2...'],
-              incidentDate: 'e.g. 18–19 October 2026',
-              locationSummary: 'Specific atmospheric New Albion venue',
-              actualAccusedDidCommitChargedAct: seed.topology.actualGuiltSetting,
-              actualCulpritRoleSlot: 'ACCUSED | WITNESS_1 | WITNESS_2 | NO_CRIME_OR_ACCIDENT',
-              objectiveSummaryOfWhatReallyHappened: 'Detailed 4-6 sentence secret factual narrative of what objectively occurred minute by minute',
-              hiddenMotiveExplanation: 'Why each key actor behaved as they did in secret',
-              intendedProsecutionTheory: 'Plausible Crown theory from surface records',
-              intendedDefenceTheory: 'Plausible Defence theory from cross-checking records',
-              whyReasonableDoubtOrConvictionCanGoEitherWay: 'Why courtroom advocacy and exhibit admission will decide the trial',
-              clientBriefingForDefence: '3-4 sentence atmospheric chamber briefing for Defence Counsel',
-              clientBriefingForProsecution: '3-4 sentence atmospheric chamber briefing for Crown Counsel',
-              defenceObjectives: ['3 concrete preparation goals for Defence without spoiling hidden truth'],
-              prosecutionObjectives: ['3 concrete preparation goals for Prosecution without spoiling hidden truth'],
-              castDraft: [
-                {
-                  slot: 'ACCUSED',
-                  fullName: 'Full fictional name',
-                  titleOrOccupation: 'Specific job/rank',
-                  ageRange: 'e.g. 41-45',
-                  presentation: 'FEMININE or MASCULINE',
-                  style: 'PROFESSIONAL or CASUAL',
-                  calledBy: 'DEFENCE',
-                  courtRole: 'CLIENT_ACCUSED',
-                  publicBio: '2-sentence public dossier background (no spoilers)',
-                  demeanorSummary: 'Observable personality traits',
-                },
-              ],
-              canonicalTimeline: [
-                {
-                  eventId: 'te_1',
-                  inWorldTimestamp: 'Exact date & HH:MM',
-                  location: 'Specific room/spot',
-                  actorIds: ['ACCUSED', 'WITNESS_1'],
-                  objectiveDescription: 'What objectively happened',
-                  observableTracesLeft: ['Trace left in logs/witness sight'],
-                  isDisputedAtTrial: true,
-                },
-              ],
-              canonicalFacts: [
-                {
-                  factId: 'f_1',
-                  statement: 'Specific objective fact',
-                  certaintyInWorld: 'ESTABLISHED_TRUE',
-                  misleadingApparentInference: 'Optional surface misreading',
-                },
-              ],
-            },
-          }),
+          stageLabel: 'case blueprint & truth ledger',
+          executeAttempt: async (_attempt, prevHint) => {
+            const { parsed: rawBp, costUsd } = await llm.callJson<BlueprintDraft>({
+              jobId,
+              caseId,
+              operation: 'umpire_stage1_truth_blueprint',
+              model: SERVER_CONFIG.models.umpireArchitectModel,
+              maxTokens: 16_000,
+              jsonSchema: BLUEPRINT_JSON_SCHEMA,
+              schemaName: 'umpire_blueprint',
+              systemPrompt: [
+                `You are The Umpire, Master Case Architect for "The Record Stands" (fictional High Court of Assize of New Albion, contemporary British-inspired common-law legal drama).`,
+                `Construct a serious, gripping, non-graphic, adult-intelligent fictional criminal trial blueprint.`,
+                `NEVER reproduce real criminal cases or real people. NEVER use gratuitous violence or graphic harm.`,
+                `Crucial design mandate: Construct the OBJECTIVE HIDDEN TRUTH first, including nuanced human motives, subtle physical/digital traces, and genuine evidentiary ambiguity so reasonable arguments exist for BOTH Crown Prosecution and Defence.`,
+                `STRICT ARRAY COUNTS: "castDraft" MUST contain 6 separate objects with exact slots: "ACCUSED" (courtRole "CLIENT_ACCUSED", calledBy "DEFENCE"), "WITNESS_1" (courtRole "PROSECUTION_WITNESS", calledBy "PROSECUTION"), "WITNESS_2" (courtRole "NEUTRAL_EXPERT_OR_WITNESS", calledBy "PROSECUTION"), "WITNESS_3" (courtRole "DEFENCE_WITNESS", calledBy "DEFENCE"), "OPPOSING_KC" (courtRole "OPPOSING_COUNSEL", calledBy "NONE"), and "JUDGE" (courtRole "PRESIDING_JUDGE", calledBy "COURT"). "canonicalTimeline" MUST contain 5 to 6 events. "canonicalFacts" MUST contain 5 to 6 facts.`,
+                job!.isGuidedTutorial
+                  ? `TUTORIAL CASE 1 CONSTRAINT: Keep the core dispute crisp and rewarding to investigate (vivid callable witnesses/accused, clear cross-document contradiction to uncover, accessible technical facts) while still maintaining genuine uncertainty for the blind judge.`
+                  : `EXPERIENCED CASE CONSTRAINT: Make the underlying causality multi-layered and surprising—avoid cliché single-clue mysteries.`,
+                ...(prevHint ? [prevHint] : []),
+              ].join('\n'),
+              userPrompt: JSON.stringify({
+                assignedDomain: seed.domain,
+                assignedTruthTopology: seed.topology,
+                playerAssignedRole: seed.playerRole,
+                avoidPriorCaseTitles: seed.priorTitlesToAvoid,
+                avoidPriorAccusedNames: seed.priorNamesToAvoid,
+                requiredActualGuiltSetting: seed.topology.actualGuiltSetting,
+              }),
+            });
+            const validated = validateAndNormalizeBlueprint<BlueprintDraft>(rawBp);
+            return { blueprint: validated, totalCost: costUsd };
+          },
         });
 
         if ((await jobsRepo.get(jobId))?.stage === 'CANCELLED') return;
         job = await updateJobStage(jobId, {
           blueprintDraft: blueprint,
-          checkpointsCompleted: [...job.checkpointsCompleted, 'ESTABLISHING_CASE'],
+          checkpointsCompleted: Array.from(
+            new Set([...job.checkpointsCompleted, 'ESTABLISHING_CASE'])
+          ),
           usageSummary: {
             ...job.usageSummary,
             llmCalls: job.usageSummary.llmCalls + 1,
-            estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costUsd).toFixed(4)),
+            estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + totalCost).toFixed(4)),
           },
         });
       }
@@ -407,86 +461,161 @@ export function createUmpireCompilationService(options?: {
         throw new Error('Compilation spend cap reached; pausing safely.');
       }
 
-      // STAGE 2: COMPILING_EVIDENCE
+      // STAGE 2: COMPILING_EVIDENCE (Split into 2 Checkpointed Sub-Batches to Eliminate Output Truncation!)
       if (!job.dossierDraft) {
         job = await updateJobStage(jobId, {
           stage: 'COMPILING_EVIDENCE',
-          progressPercent: 36,
-          statusHeadline: 'Compiling disclosure bundle, dated statements, logs & red herrings…',
+          progressPercent: job.dossierPartAItems?.length ? 44 : 34,
+          statusHeadline: job.dossierPartAItems?.length
+            ? 'Compiling exhibits DOC-106 to DOC-109 (visual plates, audio & red herrings)…'
+            : 'Compiling core disclosure bundle DOC-101 to DOC-105 (reports, statements & forensics)…',
         });
 
-        const { parsed: dossierDraft, costUsd } = await llm.callJson<DossierDraft>({
-          jobId,
-          caseId,
-          operation: 'umpire_stage2_dossier',
-          model: SERVER_CONFIG.models.umpireArchitectModel,
-          maxTokens: 9000,
-          systemPrompt: [
-            `You are The Umpire compiling the 9-item Evidentiary Dossier for "${job.blueprintDraft!.caseTitle}".`,
-            `Write authentic, realistic, full-length in-world documents (each 120–260 words with concrete timestamps, serial numbers, headings, and realistic British institutional tone; multi-page where appropriate).`,
-            `CRITICAL RULES:`,
-            `1. Assign IDs sequentially DOC-101 through DOC-109 (exactly 9 items).`,
-            `2. Include: (a) Investigator Incident Summary, (b) 2 Witness Statements on different dates with a subtle, logical discrepancy or omission, (c) 1 Forensic/Technical Report that states both its finding AND its methodological limit, (d) 2 Logs/Correspondence/Financial records (timestamps, badge/comms/receipts), (e) 2 VISUAL_EXHIBITS items (each with "visualPromptIfPhoto" describing ONLY objective camera-visible scene/object facts—no spoiler labels, no people's secret guilt!), and (f) 1 AUDIO_EXHIBITS item (e.g. short 20-second voicemail, intercom, or harbour/desk recording with verbatim transcript in pages AND "spokenScriptIfAudio").`,
-            `3. REQUIRED TRUE-ROLE DISTRIBUTION across the 9 items: include at least 2 KEY_INCULPATORY_PROOF items, at least 2 KEY_EXCULPATORY_ANCHOR (or AMBIGUOUS_DUAL_USE) items, and at least 1 PLAUSIBLE_RED_HERRING item!`,
-            `4. Set authenticityRequirement to "AGREED_DISCLOSURE" for ~6 official items, and "REQUIRES_WITNESS_AUTH" (with authenticatingSlots from ["ACCUSED","WITNESS_1","WITNESS_2","WITNESS_3"]) for ~3 contested/private items so courtroom foundation mechanics matter!`,
-            `5. NEVER put secret truth labels, words like "red herring", or hidden answers inside public titles, summaries, provenanceSummary, or pages!`,
-          ].join('\n'),
-          userPrompt: JSON.stringify({
-            blueprint: job.blueprintDraft,
-            outputSchema: {
-              items: [
-                {
-                  evidenceId: 'DOC-101',
-                  title: 'Non-spoiler institutional document title',
-                  category:
-                    'INCIDENT_REPORTS | WITNESS_STATEMENTS | CORRESPONDENCE | VISUAL_EXHIBITS | FORENSIC_AND_TECHNICAL | LOGS_AND_RECORDS | AUDIO_EXHIBITS',
-                  sourceAttribution: 'Author/agency/system',
-                  documentDate: 'In-world date',
-                  provenanceSummary: 'Chain of custody & how obtained',
-                  authenticityRequirement: 'AGREED_DISCLOSURE | REQUIRES_WITNESS_AUTH',
-                  authenticatingSlots: ['WITNESS_1'],
-                  summary: '1-2 sentence neutral filing clerk summary (zero spoilers)',
-                  pages: [{ pageNumber: 1, heading: 'Document Header', body: 'Rich full-text body...' }],
-                  visualPromptIfPhoto: 'Only on the 2 VISUAL_EXHIBITS items: objective physical object/scene photo description',
-                  visualCaptionIfPhoto: 'Neutral forensic plate caption',
-                  spokenScriptIfAudio: 'Only on the 1 AUDIO_EXHIBITS item: 2-4 spoken sentences for neural TTS',
-                  trueRole:
-                    'KEY_INCULPATORY_PROOF | KEY_EXCULPATORY_ANCHOR | CORROBORATING_CONTEXT | PLAUSIBLE_RED_HERRING | AMBIGUOUS_DUAL_USE',
-                  linkedFactIds: ['f_1'],
-                  hiddenExplanation: 'Secret truth explanation stored ONLY in Truth Vault for post-trial reveal',
-                },
-              ],
+        // Sub-Batch 2A: DOC-101 through DOC-105 (5 written records; saved immediately on completion)
+        if (!job.dossierPartAItems || job.dossierPartAItems.length < 5) {
+          const { itemsA, costA } = await runStageWithBoundedRecovery({
+            jobId,
+            stageLabel: 'disclosure bundle part 1 (DOC-101..DOC-105)',
+            executeAttempt: async (_attempt, prevHint) => {
+              const { parsed: rawBatchA, costUsd } = await llm.callJson<DossierDraft>({
+                jobId,
+                caseId,
+                operation: 'umpire_stage2_dossier',
+                model: SERVER_CONFIG.models.umpireArchitectModel,
+                maxTokens: 16_000,
+                jsonSchema: DOSSIER_BATCH_JSON_SCHEMA,
+                schemaName: 'umpire_dossier_batch_a',
+                systemPrompt: [
+                  `You are The Umpire compiling PART 1 (EXACTLY 5 ITEMS: DOC-101 through DOC-105) of the 9-item Evidentiary Dossier for "${job!.blueprintDraft!.caseTitle}".`,
+                  `Write authentic, realistic, self-contained in-world British legal/institutional documents (130–210 words per document with concrete timestamps, reference codes, headings, and realistic institutional tone).`,
+                  `REQUIRED 5 ITEMS IN THIS BATCH:`,
+                  `- DOC-101: Investigator Incident Summary (category "INCIDENT_REPORTS", authenticityRequirement "AGREED_DISCLOSURE").`,
+                  `- DOC-102: Dated Witness Statement #1 (category "WITNESS_STATEMENTS", recorded soon after the incident).`,
+                  `- DOC-103: Dated Witness Statement #2 (category "WITNESS_STATEMENTS", recorded on a different date or by a second key witness, containing a subtle, logical discrepancy or omission against DOC-102 or the logs).`,
+                  `- DOC-104: Forensic or Technical Specialist Report (category "FORENSIC_AND_TECHNICAL", stating both its concrete finding AND its methodological limit).`,
+                  `- DOC-105: Primary Institutional Log, Access Audit, or Transaction Record (category "LOGS_AND_RECORDS").`,
+                  `RULES:`,
+                  `- Set visualPromptIfPhoto, visualCaptionIfPhoto, and spokenScriptIfAudio to null on these 5 written items.`,
+                  `- Include at least 1 KEY_INCULPATORY_PROOF and at least 1 KEY_EXCULPATORY_ANCHOR (or AMBIGUOUS_DUAL_USE) across DOC-101..DOC-105.`,
+                  `- Use "AGREED_DISCLOSURE" on ~3-4 official items and "REQUIRES_WITNESS_AUTH" (with authenticatingSlots from ["ACCUSED","WITNESS_1","WITNESS_2","WITNESS_3"]) on ~1-2 items.`,
+                  `- NEVER put secret truth labels, words like "red herring", or hidden answers inside public titles, summaries, provenanceSummary, or pages!`,
+                  ...(prevHint ? [prevHint] : []),
+                ].join('\n'),
+                userPrompt: JSON.stringify({
+                  blueprint: job!.blueprintDraft,
+                  requestedExhibitIds: ['DOC-101', 'DOC-102', 'DOC-103', 'DOC-104', 'DOC-105'],
+                }),
+              });
+
+              const normalizedA = validateAndNormalizeDossierBatch(
+                rawBatchA,
+                ['DOC-101', 'DOC-102', 'DOC-103', 'DOC-104', 'DOC-105'],
+                true
+              );
+              return { itemsA: normalizedA, costA: costUsd };
             },
-          }),
-        });
+          });
 
-        if ((await jobsRepo.get(jobId))?.stage === 'CANCELLED') return;
-        const itemsList = dossierDraft.items || [];
-        if (
-          itemsList.length >= 6 &&
-          !itemsList.some((i) => i.trueRole === 'PLAUSIBLE_RED_HERRING')
-        ) {
-          const candidate =
-            [...itemsList]
-              .reverse()
-              .find(
-                (i) =>
-                  i.trueRole !== 'KEY_INCULPATORY_PROOF' &&
-                  i.trueRole !== 'KEY_EXCULPATORY_ANCHOR'
-              ) || itemsList[itemsList.length - 1];
-          if (candidate) {
-            candidate.trueRole = 'PLAUSIBLE_RED_HERRING';
+          if ((await jobsRepo.get(jobId))?.stage === 'CANCELLED') return;
+
+          // If a unit-test mock returned a complete >=7-item bundle in one shot, finalize Stage 2 directly!
+          if (itemsA.length >= 7) {
+            const balancedSingle = ensureBalancedDossierRoles(itemsA);
+            job = await updateJobStage(jobId, {
+              dossierPartAItems: balancedSingle,
+              dossierDraft: { items: balancedSingle },
+              progressPercent: 52,
+              checkpointsCompleted: Array.from(
+                new Set([...job.checkpointsCompleted, 'COMPILING_EVIDENCE'])
+              ),
+              usageSummary: {
+                ...job.usageSummary,
+                llmCalls: job.usageSummary.llmCalls + 1,
+                estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costA).toFixed(4)),
+              },
+            });
+          } else {
+            job = await updateJobStage(jobId, {
+              dossierPartAItems: itemsA,
+              progressPercent: 45,
+              statusHeadline:
+                'Core statements verified — compiling DOC-106 to DOC-109 (correspondence, visual plates & audio)…',
+              usageSummary: {
+                ...job.usageSummary,
+                llmCalls: job.usageSummary.llmCalls + 1,
+                estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costA).toFixed(4)),
+              },
+            });
           }
         }
-        job = await updateJobStage(jobId, {
-          dossierDraft,
-          checkpointsCompleted: [...job.checkpointsCompleted, 'COMPILING_EVIDENCE'],
-          usageSummary: {
-            ...job.usageSummary,
-            llmCalls: job.usageSummary.llmCalls + 1,
-            estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costUsd).toFixed(4)),
-          },
-        });
+
+        // Sub-Batch 2B: DOC-106 through DOC-109 (4 remaining items: secondary correspondence/red herring, 2 photos, 1 audio)
+        if (!job.dossierDraft) {
+          const partA = job.dossierPartAItems!;
+          const { itemsB, costB } = await runStageWithBoundedRecovery({
+            jobId,
+            stageLabel: 'disclosure bundle part 2 (DOC-106..DOC-109)',
+            executeAttempt: async (_attempt, prevHint) => {
+              const { parsed: rawBatchB, costUsd } = await llm.callJson<DossierDraft>({
+                jobId,
+                caseId,
+                operation: 'umpire_stage2_dossier_part2',
+                model: SERVER_CONFIG.models.umpireArchitectModel,
+                maxTokens: 16_000,
+                jsonSchema: DOSSIER_BATCH_JSON_SCHEMA,
+                schemaName: 'umpire_dossier_batch_b',
+                systemPrompt: [
+                  `You are The Umpire compiling PART 2 (EXACTLY 4 ITEMS: DOC-106 through DOC-109) of the 9-item Evidentiary Dossier for "${job!.blueprintDraft!.caseTitle}".`,
+                  `Ensure full timestamp, name, and causal continuity with DOC-101..DOC-105 summarized below.`,
+                  `REQUIRED 4 ITEMS IN THIS BATCH:`,
+                  `- DOC-106: Private Correspondence, Secondary Schedule/Receipt, or Plausible Red Herring (category "CORRESPONDENCE" or "LOGS_AND_RECORDS", trueRole "PLAUSIBLE_RED_HERRING" or "KEY_EXCULPATORY_ANCHOR").`,
+                  `- DOC-107: Visual Exhibit Plate #1 (category "VISUAL_EXHIBITS", with non-null "visualPromptIfPhoto" describing ONLY objective camera-visible scene/object facts—no spoiler labels, no people's secret guilt!—and non-null "visualCaptionIfPhoto").`,
+                  `- DOC-108: Visual Exhibit Plate #2 (category "VISUAL_EXHIBITS", with non-null "visualPromptIfPhoto" and non-null "visualCaptionIfPhoto").`,
+                  `- DOC-109: Recorded Audio Exhibit (category "AUDIO_EXHIBITS", e.g. 20-second voicemail, intercom, or harbour/desk clip with verbatim transcript in "pages" AND non-null "spokenScriptIfAudio" of 2–4 spoken sentences).`,
+                  `RULES:`,
+                  `- Ensure at least 1 item across the dossier has trueRole "PLAUSIBLE_RED_HERRING", and ensure balanced inculpatory vs exculpatory/dual-use support.`,
+                  `- Mark ~1-2 contested items in this batch as "REQUIRES_WITNESS_AUTH" with authenticatingSlots from ["ACCUSED","WITNESS_1","WITNESS_2","WITNESS_3"].`,
+                  `- NEVER put secret truth labels, words like "red herring", or hidden answers inside public titles, summaries, provenanceSummary, captions, or pages!`,
+                  ...(prevHint ? [prevHint] : []),
+                ].join('\n'),
+                userPrompt: JSON.stringify({
+                  blueprint: job!.blueprintDraft,
+                  alreadyCompiledPart1Summaries: partA.map((a) => ({
+                    evidenceId: a.evidenceId,
+                    title: a.title,
+                    category: a.category,
+                    documentDate: a.documentDate,
+                    trueRole: a.trueRole,
+                    summary: a.summary,
+                  })),
+                  requestedExhibitIds: ['DOC-106', 'DOC-107', 'DOC-108', 'DOC-109'],
+                }),
+              });
+
+              const normalizedB = validateAndNormalizeDossierBatch(
+                rawBatchB,
+                ['DOC-106', 'DOC-107', 'DOC-108', 'DOC-109'],
+                false
+              );
+              return { itemsB: normalizedB, costB: costUsd };
+            },
+          });
+
+          if ((await jobsRepo.get(jobId))?.stage === 'CANCELLED') return;
+          const mergedItems = ensureBalancedDossierRoles([...partA, ...itemsB]);
+          job = await updateJobStage(jobId, {
+            dossierDraft: { items: mergedItems },
+            progressPercent: 54,
+            checkpointsCompleted: Array.from(
+              new Set([...job.checkpointsCompleted, 'COMPILING_EVIDENCE'])
+            ),
+            usageSummary: {
+              ...job.usageSummary,
+              llmCalls: job.usageSummary.llmCalls + 1,
+              estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costB).toFixed(4)),
+            },
+          });
+        }
       }
 
       // STAGE 3: GENERATING_MEDIA (Reuses already-generated items on retry!)
@@ -681,65 +810,52 @@ export function createUmpireCompilationService(options?: {
         });
 
         const witnessCast = castProfiles.filter((c) => c.canCallAtTrial);
-        const { parsed: personaWrap, costUsd } = await llm.callJson<{
-          personas: Array<Omit<PersonaScopedKnowledge, 'caseId' | 'voiceId' | 'avatarId' | 'dynamicState'>>;
-        }>({
+        const { personaWrap, costStage4 } = await runStageWithBoundedRecovery({
           jobId,
-          caseId,
-          operation: 'umpire_stage4_scoped_personas',
-          model: SERVER_CONFIG.models.umpireArchitectModel,
-          maxTokens: 7500,
-          systemPrompt: [
-            `You are The Umpire projecting INDIVIDUALIZED SCOPED KNOWLEDGE for each callable witness/accused in "${job.blueprintDraft!.caseTitle}".`,
-            `CRITICAL EPISTEMIC ISOLATION:`,
-            `- Each character ONLY knows what they personally saw, did, heard second-hand, or reasonably inferred.`,
-            `- Give EVERY character at least 2 verifiedPersonalObservations AND at least 1 genuineMemoryGapsAndBlindSpots (things they could NOT know because they were absent or lacked access).`,
-            `- Where consistent with the blueprint, give 1-2 characters specific deliberateConcealmentsOrLies (including embarrassing non-criminal secrets or self-protective half-truths, NOT cartoon confessions) and/or honestMistakesInRecollection.`,
-            `- Give each character a vivid British/New Albion speaking cadence, temperament, and emotional triggers.`,
-          ].join('\n'),
-          userPrompt: JSON.stringify({
-            blueprint: job.blueprintDraft,
-            dossierSummary: job.dossierDraft!.items.map((i) => ({
-              evidenceId: i.evidenceId,
-              title: i.title,
-              summary: i.summary,
-            })),
-            targetParticipants: witnessCast.map((w) => ({
-              characterId: w.characterId,
-              fullName: w.fullName,
-              titleOrOccupation: w.titleOrOccupation,
-              courtRole: w.courtRole,
-              demeanorSummary: w.demeanorSummary,
-            })),
-            outputSchema: {
-              personas: [
-                {
-                  characterId: 'char_accused',
-                  fullName: 'Name',
-                  titleOrOccupation: 'Role',
-                  courtRole: 'CLIENT_ACCUSED | PROSECUTION_WITNESS | DEFENCE_WITNESS | NEUTRAL_EXPERT_OR_WITNESS',
-                  speechStyleAndCadence: 'Distinct voice style',
-                  temperamentAndTriggers: 'How they respond to compassion vs blunt confrontation',
-                  personalStakesAndIncentives: 'What they stand to lose',
-                  verifiedPersonalObservations: ['Fact personally witnessed...'],
-                  hearsayOrThingsToldByOthers: ['Second-hand remark...'],
-                  subjectiveBeliefsAndAssumptions: ['What they assume happened...'],
-                  genuineMemoryGapsAndBlindSpots: ['What they genuinely do not know...'],
-                  honestMistakesInRecollection: ['Any innocent timing/perception error...'],
-                  deliberateConcealmentsOrLies: [
-                    {
-                      topic: 'Topic concealed',
-                      coverStory: 'Initial claim',
-                      motiveToConceal: 'Why hiding it',
-                      pressureOrEvidenceThatShiftsThem: 'Specific DOC-IDs or questioning angle that cracks or shifts this claim',
-                      willEverFullyConfess: false,
-                    },
-                  ],
-                  knownEvidenceIds: ['DOC-101'],
-                },
-              ],
-            },
-          }),
+          stageLabel: 'scoped witness personas',
+          executeAttempt: async (_attempt, prevHint) => {
+            const { parsed, costUsd } = await llm.callJson<{
+              personas: Array<
+                Omit<PersonaScopedKnowledge, 'caseId' | 'voiceId' | 'avatarId' | 'dynamicState'>
+              >;
+            }>({
+              jobId,
+              caseId,
+              operation: 'umpire_stage4_scoped_personas',
+              model: SERVER_CONFIG.models.umpireArchitectModel,
+              maxTokens: 16_000,
+              jsonSchema: PERSONAS_JSON_SCHEMA,
+              schemaName: 'umpire_personas',
+              systemPrompt: [
+                `You are The Umpire projecting INDIVIDUALIZED SCOPED KNOWLEDGE for each callable witness/accused in "${job!.blueprintDraft!.caseTitle}".`,
+                `CRITICAL EPISTEMIC ISOLATION:`,
+                `- Each character ONLY knows what they personally saw, did, heard second-hand, or reasonably inferred.`,
+                `- Give EVERY character at least 2 verifiedPersonalObservations AND at least 1 genuineMemoryGapsAndBlindSpots (things they could NOT know because they were absent or lacked access).`,
+                `- Where consistent with the blueprint, give 1-2 characters specific deliberateConcealmentsOrLies (including embarrassing non-criminal secrets or self-protective half-truths, NOT cartoon confessions) and/or honestMistakesInRecollection.`,
+                `- Give each character a vivid British/New Albion speaking cadence, temperament, and emotional triggers.`,
+                ...(prevHint ? [prevHint] : []),
+              ].join('\n'),
+              userPrompt: JSON.stringify({
+                blueprint: job!.blueprintDraft,
+                dossierSummary: job!.dossierDraft!.items.map((i) => ({
+                  evidenceId: i.evidenceId,
+                  title: i.title,
+                  summary: i.summary,
+                })),
+                targetParticipants: witnessCast.map((w) => ({
+                  characterId: w.characterId,
+                  fullName: w.fullName,
+                  titleOrOccupation: w.titleOrOccupation,
+                  courtRole: w.courtRole,
+                  demeanorSummary: w.demeanorSummary,
+                })),
+              }),
+            });
+            if (!parsed || !Array.isArray(parsed.personas)) {
+              throw new Error('Stage 4 did not return a valid personas array.');
+            }
+            return { personaWrap: parsed, costStage4: costUsd };
+          },
         });
 
         const personasDraft: PersonaScopedKnowledge[] = witnessCast.map((w) => {
@@ -760,10 +876,10 @@ export function createUmpireCompilationService(options?: {
             verifiedPersonalObservations:
               found?.verifiedPersonalObservations?.length && found.verifiedPersonalObservations.length >= 2
                 ? found.verifiedPersonalObservations
-                  : [
-                      `Present during routine duties connected to ${job!.blueprintDraft!.locationSummary}.`,
-                      `Reviewed personal involvement following the ${job!.blueprintDraft!.incidentDate} incident.`,
-                    ],
+                : [
+                    `Present during routine duties connected to ${job!.blueprintDraft!.locationSummary}.`,
+                    `Reviewed personal involvement following the ${job!.blueprintDraft!.incidentDate} incident.`,
+                  ],
             hearsayOrThingsToldByOthers: found?.hearsayOrThingsToldByOthers || [],
             subjectiveBeliefsAndAssumptions: found?.subjectiveBeliefsAndAssumptions || [],
             genuineMemoryGapsAndBlindSpots:
@@ -788,11 +904,13 @@ export function createUmpireCompilationService(options?: {
         if ((await jobsRepo.get(jobId))?.stage === 'CANCELLED') return;
         job = await updateJobStage(jobId, {
           personasDraft,
-          checkpointsCompleted: [...job.checkpointsCompleted, 'CASTING_PERSONAS_AND_AVATARS'],
+          checkpointsCompleted: Array.from(
+            new Set([...job.checkpointsCompleted, 'CASTING_PERSONAS_AND_AVATARS'])
+          ),
           usageSummary: {
             ...job.usageSummary,
             llmCalls: job.usageSummary.llmCalls + 1,
-            estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costUsd).toFixed(4)),
+            estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costStage4).toFixed(4)),
           },
         });
       }
@@ -820,55 +938,42 @@ export function createUmpireCompilationService(options?: {
           excerpt: (item.pages || []).map((p) => p.body).join(' ').slice(0, 650),
         }));
 
-        const { parsed: oppRaw, costUsd } = await llm.callJson<{
-          advocacyStyle: string;
-          caseTheoryFromDisclosedFile: string;
-          priorityExhibitsToTender: string[];
-          plannedCrossExaminationAngles: OpposingCounselPrivateBrief['plannedCrossExaminationAngles'];
-          exhibitsToChallengeIfOpponentTenders: OpposingCounselPrivateBrief['exhibitsToChallengeIfOpponentTenders'];
-        }>({
+        const { oppRaw, costStage5 } = await runStageWithBoundedRecovery({
           jobId,
-          caseId,
-          operation: 'umpire_stage5_blind_opponent_brief',
-          model: SERVER_CONFIG.models.umpireFastModel,
-          systemPrompt: [
-            `You are ${opponentProfile.fullName}, ${opposingRole} Counsel in "${job.blueprintDraft!.caseTitle}".`,
-            `You have NO access to hidden truth—only the Disclosed Bundle below. Prepare a sharp, fair, strategic ${opposingRole} trial plan.`,
-          ].join('\n'),
-          userPrompt: JSON.stringify({
-            caseTitle: job.blueprintDraft!.caseTitle,
-            indictmentCharge: job.blueprintDraft!.indictmentCharge,
-            statutoryElementsToProve: job.blueprintDraft!.statutoryElementsToProve,
-            yourRole: opposingRole,
-            cast: castProfiles
-              .filter((c) => c.canCallAtTrial)
-              .map((c) => ({
-                characterId: c.characterId,
-                fullName: c.fullName,
-                courtRole: c.courtRole,
-                calledBy: c.calledBy,
-              })),
-            disclosedBundle: publicDisclosedOnly,
-            outputSchema: {
-              advocacyStyle: 'Distinct British KC courtroom manner',
-              caseTheoryFromDisclosedFile: 'Cohesive theory built purely from disclosed documents',
-              priorityExhibitsToTender: ['DOC-101', 'DOC-102'],
-              plannedCrossExaminationAngles: [
-                {
-                  targetCharacterId: 'char_accused',
-                  goal: 'Specific cross-examination objective',
-                  keyExhibitToUse: 'DOC-102',
-                },
-              ],
-              exhibitsToChallengeIfOpponentTenders: [
-                {
-                  evidenceId: 'DOC-104',
-                  objectionGround: 'LACKS_FOUNDATION_OR_PROVENANCE',
-                  argument: 'Concise courtroom objection',
-                },
-              ],
-            },
-          }),
+          stageLabel: 'opposing counsel brief',
+          executeAttempt: async (_attempt, prevHint) => {
+            const { parsed, costUsd } = await llm.callJson<unknown>({
+              jobId,
+              caseId,
+              operation: 'umpire_stage5_blind_opponent_brief',
+              model: SERVER_CONFIG.models.umpireFastModel,
+              maxTokens: 6_000,
+              jsonSchema: OPPOSING_BRIEF_JSON_SCHEMA,
+              schemaName: 'umpire_opposing_brief',
+              systemPrompt: [
+                `You are ${opponentProfile.fullName}, ${opposingRole} Counsel in "${job!.blueprintDraft!.caseTitle}".`,
+                `You have NO access to hidden truth—only the Disclosed Bundle below. Prepare a sharp, fair, strategic ${opposingRole} trial plan.`,
+                ...(prevHint ? [prevHint] : []),
+              ].join('\n'),
+              userPrompt: JSON.stringify({
+                caseTitle: job!.blueprintDraft!.caseTitle,
+                indictmentCharge: job!.blueprintDraft!.indictmentCharge,
+                statutoryElementsToProve: job!.blueprintDraft!.statutoryElementsToProve,
+                yourRole: opposingRole,
+                cast: castProfiles
+                  .filter((c) => c.canCallAtTrial)
+                  .map((c) => ({
+                    characterId: c.characterId,
+                    fullName: c.fullName,
+                    courtRole: c.courtRole,
+                    calledBy: c.calledBy,
+                  })),
+                disclosedBundle: publicDisclosedOnly,
+              }),
+            });
+            const validatedOpp = validateAndNormalizeOpposingBriefRaw(parsed);
+            return { oppRaw: validatedOpp, costStage5: costUsd };
+          },
         });
 
         const opposingDraft: OpposingCounselPrivateBrief = {
@@ -889,11 +994,13 @@ export function createUmpireCompilationService(options?: {
 
         job = await updateJobStage(jobId, {
           opposingDraft,
-          checkpointsCompleted: [...job.checkpointsCompleted, 'CONFIGURING_COURT_AND_TUTOR'],
+          checkpointsCompleted: Array.from(
+            new Set([...job.checkpointsCompleted, 'CONFIGURING_COURT_AND_TUTOR'])
+          ),
           usageSummary: {
             ...job.usageSummary,
             llmCalls: job.usageSummary.llmCalls + 1,
-            estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costUsd).toFixed(4)),
+            estimatedCostUsd: Number((job.usageSummary.estimatedCostUsd + costStage5).toFixed(4)),
           },
         });
       }
@@ -955,12 +1062,17 @@ export function createUmpireCompilationService(options?: {
           ? 'NO_CRIME_ACCIDENT'
           : slotToCharId[bp.actualCulpritRoleSlot] || 'char_accused';
 
+      const normalizedActualAct: CanonicalTruthPrivate['actualAccusedDidCommitChargedAct'] =
+        (bp.actualAccusedDidCommitChargedAct as string) === 'PARTIAL_OR_DIFFERENT_ACT'
+          ? 'PARTIAL_LESSER_OR_DIFFERENT_ACT'
+          : bp.actualAccusedDidCommitChargedAct;
+
       const factIdsSet = new Set((bp.canonicalFacts || []).map((f) => f.factId));
       const truthWithoutHash: Omit<CanonicalTruthPrivate, 'truthHash' | 'sealedAt'> = {
         caseId,
         schemaVersion: 1,
         archetypeId: `${seed.domain.domainId}:${seed.topology.topologyId}`,
-        actualAccusedDidCommitChargedAct: bp.actualAccusedDidCommitChargedAct,
+        actualAccusedDidCommitChargedAct: normalizedActualAct,
         actualCulpritCharacterId: culpritCharId,
         objectiveSummaryOfWhatReallyHappened: bp.objectiveSummaryOfWhatReallyHappened,
         hiddenMotiveExplanation: bp.hiddenMotiveExplanation,

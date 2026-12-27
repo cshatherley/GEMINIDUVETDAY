@@ -14,10 +14,11 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { FishAudioClient } from 'fish-audio';
 import OpenAI from 'openai';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
-import { persistGeneratedMediaBlob } from '../../storage/store.js';
+import { persistGeneratedMediaBlob, rehydrateGeneratedMediaBlob } from '../../storage/store.js';
 
 function opaqueHash(seed: string): string {
   return crypto
@@ -25,6 +26,23 @@ function opaqueHash(seed: string): string {
     .update(`${seed}:${crypto.randomBytes(6).toString('hex')}`)
     .digest('hex')
     .slice(0, 14);
+}
+
+async function writeBufferAtomically(targetPath: string, data: Buffer | string): Promise<void> {
+  const tmpPath = `${targetPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  if (typeof data === 'string') {
+    await fs.writeFile(tmpPath, data, 'utf8');
+  } else {
+    await fs.writeFile(tmpPath, data);
+  }
+  await fs.rename(tmpPath, targetPath);
+}
+
+function isValidMp3Buffer(buf: Buffer): boolean {
+  if (buf.length < 1024) return false;
+  const hasId3 = buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33; // "ID3"
+  const hasMpegFrameSync = buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0;
+  return hasId3 || hasMpegFrameSync;
 }
 
 /**
@@ -116,7 +134,7 @@ export async function generateScopedVisualAsset(params: {
 
       if (imgBuffer && imgBuffer.length > 256) {
         const filename = `asset_${opaqueHash(params.exhibitCode)}.png`;
-        await fs.writeFile(path.join(outDir, filename), imgBuffer);
+        await writeBufferAtomically(path.join(outDir, filename), imgBuffer);
         await persistGeneratedMediaBlob(filename, 'image/png', imgBuffer);
         await recordProviderUsage({
           caseId: params.caseId,
@@ -144,15 +162,16 @@ export async function generateScopedVisualAsset(params: {
     params.scopedFactualVisualPrompt,
     params.exhibitCode
   );
-  await fs.writeFile(path.join(outDir, filename), svg, 'utf8');
+  await writeBufferAtomically(path.join(outDir, filename), svg);
   await persistGeneratedMediaBlob(filename, 'image/svg+xml', Buffer.from(svg, 'utf8'));
   return { publicUrl: `/generated-assets/${filename}`, generatedLive: false };
 }
 
 /**
- * Synthesizes distinct spoken audio via Fish Audio (`api.fish.audio/v1/tts`)
+ * Synthesizes distinct spoken audio via Fish Audio `s3-pro` (`FishAudioClient`)
  * with clean fallback to OpenAI `tts-1-hd` if Fish Audio rejects or times out.
- * Never logs keys. Caches static announcements (like the Umpire greeting) by hash!
+ * Never logs keys. Caches static announcements (like the Umpire greeting) by hash
+ * across both local disk and Firestore!
  */
 export async function synthesizeSpokenClip(params: {
   caseId?: string;
@@ -174,57 +193,68 @@ export async function synthesizeSpokenClip(params: {
     : `audio_${opaqueHash(params.voiceRole)}.mp3`;
   const fullPath = path.join(outDir, deterministicName);
 
-  if (params.cacheKey && fsSync.existsSync(fullPath)) {
-    return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
+  if (params.cacheKey) {
+    try {
+      if (fsSync.existsSync(fullPath) && fsSync.statSync(fullPath).size > 1024) {
+        return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
+      }
+      const rehydrated = await rehydrateGeneratedMediaBlob(deterministicName, outDir);
+      if (rehydrated) {
+        return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
+      }
+    } catch {
+      // Proceed to fresh synthesis below
+    }
   }
 
-  // 1. Primary: Fish Audio Neural TTS
+  // 1. Primary: Fish Audio S3-Pro Neural TTS via official FishAudioClient
   const fishKey = getProviderKey('FISH_API_KEY');
   if (fishKey) {
     const startMs = Date.now();
     try {
-      // Verified Fish Audio English voice references from M0 probe
-      const fishVoiceByRole: Record<typeof params.voiceRole, string | undefined> = {
-        UMPIRE_CLERK: '536d3a5e000945adb7038665781a4aca', // Ethan (measured clerk)
-        PRESIDING_JUDGE: '933563129e564b19a115bedd57b7406a', // Sarah (judicial gravitas)
-        OPPOSING_COUNSEL: '802e3bc2b27e49c2995d23ef70e6ac89', // Energetic advocate
-        AUDIO_EXHIBIT: '536d3a5e000945adb7038665781a4aca',
+      // Verified Fish Audio Live 3 / S3-Pro English preset voice reference IDs
+      const fishVoiceByRole: Record<typeof params.voiceRole, string> = {
+        UMPIRE_CLERK: '283c705d24334216964ff9ec67c6b987', // Ethan (measured Chief Clerk)
+        PRESIDING_JUDGE: 'c4e84d4cd97b4153bcd78560460f1c61', // Patricia (judicial gravitas)
+        OPPOSING_COUNSEL: 'b905eff67d954eb7bbe0754e6e62b3ea', // Marco (courtroom advocate)
+        AUDIO_EXHIBIT: 'a47bfeff3bc1493cb92a04c8fe4eb762', // Owen (recorded exhibit voice)
       };
 
-      const res = await fetch('https://api.fish.audio/v1/tts', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${fishKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+      const fishClient = new FishAudioClient({
+        apiKey: fishKey,
+        timeoutInSeconds: 35,
+        maxRetries: 1,
+      });
+      const stream = await fishClient.textToSpeech.convert(
+        {
           text: params.text.slice(0, 3800),
           reference_id: fishVoiceByRole[params.voiceRole],
           format: 'mp3',
           mp3_bitrate: 128,
-        }),
-      });
-
-      if (res.ok) {
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length > 256) {
-          await fs.writeFile(fullPath, buf);
-          await persistGeneratedMediaBlob(deterministicName, 'audio/mpeg', buf);
-          await recordProviderUsage({
-            caseId: params.caseId,
-            jobId: params.jobId,
-            provider: 'fish',
-            operation: `tts_${params.voiceRole.toLowerCase()}`,
-            model: 'fish-tts-v1',
-            mediaCount: 1,
-            estimatedCostUsd: Number(((params.text.length / 1000) * 0.015).toFixed(5)),
-            latencyMs: Date.now() - startMs,
-          });
-          return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
-        }
+        },
+        SERVER_CONFIG.models.fishTtsModel
+      );
+      const buf = Buffer.from(await new Response(stream).arrayBuffer());
+      if (isValidMp3Buffer(buf)) {
+        await writeBufferAtomically(fullPath, buf);
+        await persistGeneratedMediaBlob(deterministicName, 'audio/mpeg', buf);
+        await recordProviderUsage({
+          caseId: params.caseId,
+          jobId: params.jobId,
+          provider: 'fish',
+          operation: `tts_${params.voiceRole.toLowerCase()}`,
+          model: SERVER_CONFIG.models.fishTtsModel,
+          mediaCount: 1,
+          estimatedCostUsd: Number(((params.text.length / 1_000_000) * 15).toFixed(5)),
+          latencyMs: Date.now() - startMs,
+        });
+        return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
       }
-    } catch {
-      // Fall through to OpenAI TTS backup
+    } catch (err) {
+      console.warn(
+        '[MediaPipeline] Fish Audio s3-pro TTS fallback triggered:',
+        err instanceof Error ? err.message : 'error'
+      );
     }
   }
 
@@ -246,8 +276,8 @@ export async function synthesizeSpokenClip(params: {
         input: params.text.slice(0, 3800),
       });
       const buf = Buffer.from(await mp3.arrayBuffer());
-      if (buf.length > 256) {
-        await fs.writeFile(fullPath, buf);
+      if (isValidMp3Buffer(buf)) {
+        await writeBufferAtomically(fullPath, buf);
         await persistGeneratedMediaBlob(deterministicName, 'audio/mpeg', buf);
         await recordProviderUsage({
           caseId: params.caseId,
@@ -268,3 +298,4 @@ export async function synthesizeSpokenClip(params: {
 
   return {};
 }
+
