@@ -20,9 +20,35 @@ import type {
   VoiceReasoningEngine,
 } from '../src/shared/types.js';
 
+import type {
+  DeveloperCaseInspectionBundle,
+  DetailedUsageTelemetry,
+} from '../src/shared/dev-types.js';
+
 const SESSION_TOKEN_KEY = 'trs_session_token_v1';
 const PASSCODE_SESSION_KEY = 'trs_passcode_v1';
 const ENGINE_MODE_KEY = 'trs_engine_mode_v1';
+const DEV_TOKEN_SESSION_KEY = 'trs_dev_token_v1';
+
+export function getSavedDevToken(): string {
+  try {
+    return sessionStorage.getItem(DEV_TOKEN_SESSION_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setSavedDevToken(token: string): void {
+  try {
+    if (token) {
+      sessionStorage.setItem(DEV_TOKEN_SESSION_KEY, token);
+    } else {
+      sessionStorage.removeItem(DEV_TOKEN_SESSION_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export function hasExplicitSavedEngineMode(): boolean {
   try {
@@ -104,6 +130,8 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   if (tok) headers.set('X-Court-Session', tok);
   const pc = getSavedPasscode();
   if (pc) headers.set('X-Court-Passcode', pc);
+  const devTok = getSavedDevToken();
+  if (devTok) headers.set('X-Court-Dev-Token', devTok);
   headers.set('X-Court-Engine', getSavedEngineMode());
 
   const res = await fetch(path, {
@@ -134,6 +162,21 @@ export interface GuidedPromptInfo {
   suggestedNextAction: string;
 }
 
+export interface VaultRotationStatusPublic {
+  lastUpdatedAt: string | null;
+  rotatedProviders: Record<string, string>;
+  spendBaselineStartedAt: string | null;
+}
+
+export interface SessionUsageSummaryPublic {
+  totalEstimatedCostUsd: number;
+  callCount: number;
+  baselineStartedAt?: string | null;
+  sinceBaselineCostUsd?: number;
+  sinceBaselineCallCount?: number;
+  byProvider: Record<string, { calls: number; costUsd: number }>;
+}
+
 export const apiClient = {
   getHealth() {
     return requestJson<{
@@ -150,27 +193,80 @@ export const apiClient = {
     return requestJson<{
       playerId: string;
       authMode: string;
+      developerAuthorized?: boolean;
       defaultEngine?: VoiceReasoningEngine;
       providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
+      vaultStatus?: VaultRotationStatusPublic;
       rules: LegalRuleSummary[];
       activeJob: UmpireJobStatusPublic | null;
       history: CaseHistoryEntryPublic[];
-      usage: {
-        totalEstimatedCostUsd: number;
-        callCount: number;
-        byProvider: Record<string, { calls: number; costUsd: number }>;
-      };
+      usage: SessionUsageSummaryPublic;
     }>('/api/session');
   },
 
-  configureVault(envText: string) {
+  configureVault(params: {
+    envText?: string;
+    resetSpendBaseline?: boolean;
+    verifyKeys?: boolean;
+    keys?: {
+      FISH_API_KEY?: string;
+      OPENAI_API_KEY?: string;
+      ANTHROPIC_API_KEY?: string;
+      TALKINGAVATAR_API_KEY?: string;
+      QWEN_API_KEY?: string;
+      DEVELOPER_ACCESS_CODE?: string;
+    };
+  }) {
     return requestJson<{
       ok: boolean;
-      providers: Record<string, { configured: boolean; pinnedModel?: string }>;
+      updatedProviders: string[];
+      verificationResults?: Record<string, { ok: boolean; detail: string }>;
+      vaultStatus?: VaultRotationStatusPublic;
+      usage?: SessionUsageSummaryPublic;
+      providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
     }>('/api/vault/configure', {
       method: 'POST',
-      body: JSON.stringify({ envText }),
+      body: JSON.stringify(params),
     });
+  },
+
+  resetUsageBaseline() {
+    return requestJson<{
+      ok: boolean;
+      baselineStartedAt: string;
+      usage: SessionUsageSummaryPublic;
+      vaultStatus: VaultRotationStatusPublic;
+    }>('/api/vault/reset-usage-baseline', {
+      method: 'POST',
+    });
+  },
+
+  unlockDeveloperMode(developerAccessCode: string) {
+    return requestJson<{
+      ok: boolean;
+      developerAuthorized: boolean;
+      devSessionToken: string;
+    }>('/api/dev/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ developerAccessCode }),
+    });
+  },
+
+  lockDeveloperMode() {
+    return requestJson<{ ok: boolean; developerAuthorized: boolean }>('/api/dev/lock', {
+      method: 'POST',
+    });
+  },
+
+  inspectCaseAsDeveloper(caseId: string) {
+    return requestJson<{ inspection: DeveloperCaseInspectionBundle }>(
+      `/api/dev/cases/${encodeURIComponent(caseId)}/inspect`
+    );
+  },
+
+  getDeveloperUsage(caseId?: string) {
+    const q = caseId ? `?caseId=${encodeURIComponent(caseId)}` : '';
+    return requestJson<{ usageTelemetry: DetailedUsageTelemetry }>(`/api/dev/usage${q}`);
   },
 
   startNewGame(params?: { requestedRole?: AdvocateRole; forceGuidedTutorial?: boolean }) {

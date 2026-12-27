@@ -232,6 +232,72 @@ export interface VerdictLockedPublic {
   immutableLock: true;
 }
 
+export interface LegalPerformanceDimensionScore {
+  dimensionId:
+    | 'DOSSIER_INVESTIGATION'
+    | 'EVIDENTIARY_RECORD_CRAFT'
+    | 'WITNESS_INTERROGATION'
+    | 'COURTROOM_PROCEDURE'
+    | 'CLOSING_ADVOCACY';
+  label: string;
+  earnedPoints: number;
+  maxPoints: number;
+  formulaExplanation: string;
+  assessmentSummary: string;
+}
+
+export interface LegalPerformanceScorecard {
+  overallScore: number; // 0..100, strictly independent of trial win/loss
+  maxScore: 100;
+  honorificGrade:
+    | 'KING’S COUNSEL DISTINCTION'
+    | 'SENIOR JUNIOR COMMENDATION'
+    | 'COMPETENT ASSIZE ADVOCACY'
+    | 'DEVELOPING BRIEFCRAFT'
+    | 'FLAWED RECORD CRAFT';
+  scoringMethodologySummary: string;
+  verdictIndependenceExplanation: string;
+  dimensions: LegalPerformanceDimensionScore[];
+  whatPlayerDidWell: string[];
+  wherePlayerMadeMistakes: string[];
+  missedEvidence: Array<{
+    evidenceId: string;
+    title: string;
+    trueRole: string;
+    statusAtClose: 'UNREAD' | 'READ_NOT_ADMITTED' | 'EXCLUDED_ON_FOUNDATION';
+    whyItMattered: string;
+  }>;
+  missedContradictions: Array<{
+    contradictionTitle: string;
+    anchorsInvolved: string[];
+    explanation: string;
+  }>;
+  missedQuestioningOpportunities: Array<{
+    characterId: string;
+    characterName: string;
+    courtRole: string;
+    opportunityDescription: string;
+  }>;
+}
+
+export interface VerdictJustificationBreakdownPublic {
+  verdict: 'GUILTY' | 'NOT_GUILTY';
+  playerSucceeded: boolean;
+  presidingJudgeName: string;
+  burdenAndStandardApplied: string;
+  headlineSummary: string;
+  acceptedFacts: string[];
+  unresolvedOrRejectedPoints: string[];
+  reasonsForOutcome: string[];
+  admittedEvidenceInfluence: Array<{
+    itemType: 'EXHIBIT' | 'TESTIMONY';
+    itemId: string;
+    displayTitle: string;
+    judgeWeightExplanation: string;
+    underlyingTruthContext: string;
+  }>;
+}
+
 export interface PostVerdictRevealPublic {
   caseId: string;
   verdictId: string;
@@ -252,9 +318,21 @@ export interface PostVerdictRevealPublic {
   witnessTruthBreakdown: Array<{
     characterId: string;
     characterName: string;
+    titleOrOccupation?: string;
     whatTheyHidOrMistook: string;
     wereTheyDeceptiveOrMistaken: 'TRUTHFUL' | 'MISTAKEN' | 'SELECTIVELY_EVASIVE' | 'DELIBERATELY_DECEPTIVE';
     howPlayerHandledThem: string;
+    genuinelyKnew?: string[];
+    incorrectlyBelievedOrMisremembered?: string[];
+    blindSpotsDidNotKnow?: string[];
+    deliberatelyConcealedOrLiedAbout?: Array<{
+      topic: string;
+      coverStory: string;
+      motiveToConceal: string;
+      disclosureCondition: string;
+      willEverFullyConfess: boolean;
+      wasConfrontedByPlayer: boolean;
+    }>;
   }>;
   crucialEvidenceAudit: Array<{
     evidenceId: string;
@@ -266,6 +344,8 @@ export interface PostVerdictRevealPublic {
   }>;
   whereCourtDifferedFromTruth: string[];
   advocacyReviewNotes: string[];
+  performanceScorecard?: LegalPerformanceScorecard;
+  verdictJustificationBreakdown?: VerdictJustificationBreakdownPublic;
 }
 
 export interface CasePublic {

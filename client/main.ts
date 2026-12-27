@@ -26,16 +26,25 @@ import type {
   UmpireJobStatusPublic,
   VoiceReasoningEngine,
 } from '../src/shared/types.js';
+import type { DeveloperCaseInspectionBundle } from '../src/shared/dev-types.js';
 import {
   apiClient,
   ApiHttpError,
   getSavedEngineMode,
   hasExplicitSavedEngineMode,
+  setSavedDevToken,
   setSavedEngineMode,
   setSavedPasscode,
   type GuidedPromptInfo,
+  type SessionUsageSummaryPublic,
+  type VaultRotationStatusPublic,
 } from './api-client.js';
 import { CourtAudioAndAvatarController } from './audio-engine.js';
+import {
+  renderPersistentDeveloperDebugPanel,
+  renderPostCaseScoringAndAnalysis,
+  renderVaultAndDevSettingsBlock,
+} from './postcase-and-dev-ui.js';
 
 type ActiveView = 'ARRIVAL' | 'COMPILING' | 'CASE_WORKSPACE';
 type WorkspaceTab = 'DOSSIER' | 'SPEAK' | 'NOTEBOOK' | 'DOCKET';
@@ -49,6 +58,20 @@ interface AppState {
   passcodeUnlocked: boolean;
 
   providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
+  vaultStatus: VaultRotationStatusPublic | null;
+  usageSummary: SessionUsageSummaryPublic | null;
+  lastKeyVerifyReport: Record<string, { ok: boolean; detail: string }> | null;
+
+  // Developer Debug Mode state (strictly gated by server-verified developerAuthorized)
+  devAuthorized: boolean;
+  devPanelVisible: boolean;
+  devPanelExpanded: boolean;
+  devActiveSubTab: 'TRUTH' | 'WITNESSES' | 'AUDIT' | 'COSTS';
+  devSelectedWitnessId: string | null;
+  devAuditFilter: 'ALL' | 'BUGS_ONLY' | 'LIES_AND_MISTAKES';
+  devInspection: DeveloperCaseInspectionBundle | null;
+  devLoading: boolean;
+
   selectedEngine: VoiceReasoningEngine;
   rules: LegalRuleSummary[];
   history: CaseHistoryEntryPublic[];
@@ -123,6 +146,19 @@ const state: AppState = {
   passcodeRequired: false,
   passcodeUnlocked: true,
   providers: {},
+  vaultStatus: null,
+  usageSummary: null,
+  lastKeyVerifyReport: null,
+
+  devAuthorized: false,
+  devPanelVisible: true,
+  devPanelExpanded: false,
+  devActiveSubTab: 'TRUTH',
+  devSelectedWitnessId: null,
+  devAuditFilter: 'ALL',
+  devInspection: null,
+  devLoading: false,
+
   selectedEngine: getSavedEngineMode(),
   rules: [],
   history: [],
@@ -186,6 +222,37 @@ function showToast(msg: string, tone: AppState['toastTone'] = 'INFO'): void {
   }, 5200);
 }
 
+async function refreshDeveloperInspection(silent = true): Promise<void> {
+  if (!state.devAuthorized || !state.currentCase) return;
+  if (!silent) {
+    state.devLoading = true;
+    render();
+  }
+  try {
+    const out = await apiClient.inspectCaseAsDeveloper(state.currentCase.caseId);
+    state.devInspection = out.inspection;
+    if (
+      !state.devSelectedWitnessId ||
+      !out.inspection.witnesses.some((w) => w.characterId === state.devSelectedWitnessId)
+    ) {
+      state.devSelectedWitnessId =
+        state.selectedCharacterId &&
+        out.inspection.witnesses.some((w) => w.characterId === state.selectedCharacterId)
+          ? state.selectedCharacterId
+          : out.inspection.witnesses[0]?.characterId || null;
+    }
+  } catch (err) {
+    if (err instanceof ApiHttpError && err.status === 403) {
+      state.devAuthorized = false;
+      state.devInspection = null;
+      setSavedDevToken('');
+    }
+  } finally {
+    state.devLoading = false;
+    render();
+  }
+}
+
 async function bootstrap(): Promise<void> {
   try {
     const health = await apiClient.getHealth();
@@ -199,6 +266,9 @@ async function bootstrap(): Promise<void> {
     const sess = await apiClient.getSession();
     state.passcodeUnlocked = true;
     state.providers = sess.providers;
+    state.vaultStatus = sess.vaultStatus || null;
+    state.usageSummary = sess.usage || null;
+    state.devAuthorized = Boolean(sess.developerAuthorized);
     if (sess.defaultEngine && !hasExplicitSavedEngineMode()) {
       state.selectedEngine = sess.defaultEngine;
       setSavedEngineMode(sess.defaultEngine);
@@ -206,6 +276,11 @@ async function bootstrap(): Promise<void> {
     state.rules = sess.rules;
     state.history = sess.history;
     state.activeJob = sess.activeJob;
+
+    // Convenience `?dev=1` query shortcut opens Audio & Vault / Developer Bench unlock modal
+    if (window.location.search.includes('dev=1') && !state.devAuthorized) {
+      state.activeModal = 'SETTINGS';
+    }
 
     // Resume last case from URL hash if present (`#case=case_...`)
     const hashMatch = window.location.hash.match(/case=([a-zA-Z0-9_-]+)/);
@@ -292,6 +367,7 @@ async function openCaseById(caseId: string): Promise<void> {
     state.currentCase = caseData;
     state.guidedPrompt = guidedPrompt;
     state.postVerdictReveal = null;
+    state.devInspection = null;
     state.view = 'CASE_WORKSPACE';
     state.selectedEvidenceId = caseData.dossier[0]?.evidenceId || null;
     state.selectedPageNumber = 1;
@@ -301,11 +377,15 @@ async function openCaseById(caseId: string): Promise<void> {
       caseData.cast.find((c) => c.canCallAtTrial)?.characterId ||
       null;
     state.selectedCharacterId = defaultChar;
+    state.devSelectedWitnessId = defaultChar;
     window.location.hash = `case=${caseData.caseId}`;
 
     if (caseData.currentStage === 'POST_TRIAL_REVEAL' && caseData.verdict) {
       const rev = await apiClient.unsealTruthReveal(caseData.caseId);
       state.postVerdictReveal = rev.reveal;
+    }
+    if (state.devAuthorized) {
+      await refreshDeveloperInspection(true);
     }
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Could not open case', 'WARN');
@@ -347,7 +427,14 @@ function renderArrivalView(): string {
   return `
     <main class="arrival-hero">
       <header class="arrival-topbar">
-        <span class="badge badge-brass">Old St. Jude’s Sessions House</span>
+        <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+          <span class="badge badge-brass">Old St. Jude’s Sessions House</span>
+          ${
+            state.devAuthorized
+              ? `<span class="badge" style="background:hsl(204,68%,36%);color:#fff;border-color:hsl(204,80%,65%);">🛠 DEV MODE</span>`
+              : ''
+          }
+        </div>
         <div style="display:flex;gap:0.45rem;">
           <button id="btn-open-rules" class="btn btn-compact" type="button">Assize Code</button>
           <button id="btn-open-settings" class="btn btn-compact" type="button">Audio &amp; Vault</button>
@@ -1437,7 +1524,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
           ${
             !state.postVerdictReveal
               ? `<button id="btn-unseal-truth" class="btn btn-crimson btn-block" style="margin-top:1rem;" type="button">
-                  🔓 Break Wax Seal &amp; Reveal What Objectively Happened
+                  🔓 Break Wax Seal &amp; View Performance Score + Ground Truth
                  </button>`
               : ''
           }
@@ -1448,63 +1535,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
 
       ${
         state.postVerdictReveal
-          ? `
-        <section class="chamber-card" style="border-color:var(--accent-crimson);">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.5rem;">
-            <span class="badge badge-crimson">UNSEALED TRUTH VAULT</span>
-            <span class="badge badge-brass">${esc(state.postVerdictReveal.verdictVsTruthOutcome.replace(/_/g, ' '))}</span>
-          </div>
-          <h2 style="font-size:1.5rem;margin-bottom:0.45rem;">Verdict vs. Objective Reality</h2>
-          <p style="white-space:pre-wrap;font-size:0.95rem;">${esc(state.postVerdictReveal.objectiveNarrativeSummary)}</p>
-
-          <h3 style="font-size:1.15rem;margin:0.9rem 0 0.4rem;">Where Court Record Differed From Truth</h3>
-          <ul style="padding-left:1.2rem;font-size:0.9rem;color:var(--text-secondary);">
-            ${state.postVerdictReveal.whereCourtDifferedFromTruth.map((w) => `<li>${esc(w)}</li>`).join('')}
-          </ul>
-
-          <h3 style="font-size:1.15rem;margin:0.9rem 0 0.4rem;">Witness Deception &amp; Mistake Audit</h3>
-          <div style="display:flex;flex-direction:column;gap:0.45rem;">
-            ${state.postVerdictReveal.witnessTruthBreakdown
-              .map(
-                (wb) => `
-              <div style="padding:0.6rem;background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);font-size:0.88rem;">
-                <div style="display:flex;justify-content:space-between;">
-                  <strong>${esc(wb.characterName)}</strong>
-                  <span class="badge">${esc(wb.wereTheyDeceptiveOrMistaken)}</span>
-                </div>
-                <div style="color:var(--text-secondary);margin-top:0.2rem;">${esc(wb.whatTheyHidOrMistook)}</div>
-                <div style="font-size:0.8rem;color:var(--text-muted);margin-top:0.15rem;">Your handling: ${esc(wb.howPlayerHandledThem)}</div>
-              </div>
-            `
-              )
-              .join('')}
-          </div>
-
-          <h3 style="font-size:1.15rem;margin:0.9rem 0 0.4rem;">Evidence Discovery Audit</h3>
-          <div style="display:flex;flex-direction:column;gap:0.4rem;">
-            ${state.postVerdictReveal.crucialEvidenceAudit
-              .map(
-                (ea) => `
-              <div style="padding:0.55rem;background:var(--bg-panel);border-radius:var(--radius-sm);font-size:0.85rem;">
-                <strong>${esc(ea.evidenceId)}: ${esc(ea.title)}</strong>
-                <span class="badge" style="margin-left:0.35rem;">${esc(ea.trueRoleInCase)}</span>
-                <span class="badge ${ea.wasAdmittedInCourt ? 'badge-admitted' : ''}" style="margin-left:0.25rem;">${ea.wasAdmittedInCourt ? 'Admitted' : ea.wasExaminedByPlayer ? 'Read Only' : 'Unread'}</span>
-                <div style="color:var(--text-secondary);margin-top:0.2rem;">${esc(ea.impactNote)}</div>
-              </div>
-            `
-              )
-              .join('')}
-          </div>
-
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.5rem;margin-top:1.1rem;">
-            <button id="btn-postgame-new-case" class="btn btn-brass" style="grid-column:span 2;" type="button">
-              Compile Fresh Next Case (3 Consultations) →
-            </button>
-            <button type="button" class="btn btn-compact" data-replay-case="${esc(c.caseId)}" data-replay-role="${esc(c.playerRole)}">Replay Same Role</button>
-            <button type="button" class="btn btn-compact" data-replay-case="${esc(c.caseId)}" data-replay-role="${c.playerRole === 'DEFENCE' ? 'PROSECUTION' : 'DEFENCE'}">Replay Opposite Role</button>
-          </div>
-        </section>
-      `
+          ? renderPostCaseScoringAndAnalysis(c, state.postVerdictReveal)
           : ''
       }
 
@@ -1687,12 +1718,30 @@ function renderWorkspaceView(): string {
             <span class="badge ${c.isGuidedTutorial ? 'badge-brass' : ''}">
               ${c.isGuidedTutorial ? 'Guided' : `Hints ${c.hints.remainingConsultations}/3`}
             </span>
+            ${
+              state.devAuthorized
+                ? `<span class="badge" style="background:hsl(204,68%,36%);color:#fff;border-color:hsl(204,80%,65%);">🛠 DEV</span>`
+                : ''
+            }
           </div>
         </div>
         <button id="btn-open-settings" class="btn btn-compact" style="padding:0.35rem 0.65rem;" type="button">
           ${audioCtrl.mix.quietMode ? '🔇 Quiet' : '🔊 Audio'}
         </button>
       </header>
+
+      ${
+        state.devAuthorized && state.devPanelVisible
+          ? renderPersistentDeveloperDebugPanel({
+              inspection: state.devInspection,
+              loading: state.devLoading,
+              expanded: state.devPanelExpanded,
+              activeSubTab: state.devActiveSubTab,
+              selectedWitnessId: state.devSelectedWitnessId,
+              auditFilter: state.devAuditFilter,
+            })
+          : ''
+      }
 
       ${
         state.guidedPrompt
@@ -1931,13 +1980,13 @@ function renderModal(): string {
               .join('')}
           </div>
 
-          <details>
-            <summary style="cursor:pointer;font-size:0.86rem;color:var(--accent-brass);">Server Provider Vault (Paste .env keys over HTTPS if deploying to fresh Cloud Run)</summary>
-            <form id="form-vault-env" style="margin-top:0.55rem;">
-              <textarea id="textarea-vault-env" class="textarea-field" rows="4" placeholder="OPENAI_API_KEY=...\nANTHROPIC_API_KEY=...\nTALKINGAVATAR_API_KEY=...\nFISH_API_KEY=..."></textarea>
-              <button class="btn btn-brass btn-compact btn-block" style="margin-top:0.45rem;" type="submit">Encrypt &amp; Save Server Keys</button>
-            </form>
-          </details>
+          ${renderVaultAndDevSettingsBlock({
+            devAuthorized: state.devAuthorized,
+            devPanelVisible: state.devPanelVisible,
+            vaultStatus: state.vaultStatus,
+            usage: state.usageSummary,
+            lastKeyVerifyReport: state.lastKeyVerifyReport,
+          })}
         </div>
       </div>
     `;
@@ -2064,6 +2113,8 @@ function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
+  const prevDevScroll = document.getElementById('dev-debug-scroll-body')?.scrollTop ?? 0;
+
   // Preserve active search input DOM element if focused so mobile IME / keystrokes never detach!
   const activeEl = document.activeElement;
   const preserveInputId =
@@ -2119,6 +2170,11 @@ function render(): void {
     : '';
 
   root.innerHTML = `${toastHtml}${loadingHtml}${viewHtml}${renderModal()}`;
+
+  const nextDevScrollEl = document.getElementById('dev-debug-scroll-body');
+  if (nextDevScrollEl && prevDevScroll > 0) {
+    nextDevScrollEl.scrollTop = prevDevScroll;
+  }
 
   if (preservedInput && preserveInputId) {
     const replacementSlot = document.getElementById(preserveInputId);
@@ -2391,15 +2447,172 @@ function bindDomEvents(): void {
       audioCtrl.updateMix({ ambienceVolume: Number(rngAmb.value) / 100 });
     };
   }
-  const formVault = document.getElementById('form-vault-env') as HTMLFormElement | null;
-  if (formVault) {
-    formVault.onsubmit = async (e) => {
+  const formRotateKeys = document.getElementById('form-vault-rotate-keys') as HTMLFormElement | null;
+  if (formRotateKeys) {
+    formRotateKeys.onsubmit = async (e) => {
       e.preventDefault();
-      const txt = (document.getElementById('textarea-vault-env') as HTMLTextAreaElement).value;
-      const out = await apiClient.configureVault(txt);
-      state.providers = out.providers;
-      showToast('Encrypted server keys updated & verified.', 'SUCCESS');
+      const fishVal = (document.getElementById('input-key-fish') as HTMLInputElement | null)?.value.trim() || '';
+      const openAiVal = (document.getElementById('input-key-openai') as HTMLInputElement | null)?.value.trim() || '';
+      const anthropicVal = (document.getElementById('input-key-anthropic') as HTMLInputElement | null)?.value.trim() || '';
+      const envTxt = (document.getElementById('textarea-vault-env') as HTMLTextAreaElement | null)?.value.trim() || '';
+      const resetSpend = Boolean(
+        (document.getElementById('chk-reset-spend-on-save') as HTMLInputElement | null)?.checked
+      );
+
+      if (!fishVal && !openAiVal && !anthropicVal && !envTxt) {
+        showToast('Enter at least one new API key or .env block to save.', 'WARN');
+        return;
+      }
+
+      state.loadingMessage = 'Encrypting keys & verifying live provider endpoints…';
       render();
+      try {
+        const out = await apiClient.configureVault({
+          envText: envTxt || undefined,
+          resetSpendBaseline: resetSpend,
+          verifyKeys: true,
+          keys: {
+            ...(fishVal ? { FISH_API_KEY: fishVal } : {}),
+            ...(openAiVal ? { OPENAI_API_KEY: openAiVal } : {}),
+            ...(anthropicVal ? { ANTHROPIC_API_KEY: anthropicVal } : {}),
+          },
+        });
+        state.providers = out.providers;
+        state.vaultStatus = out.vaultStatus || state.vaultStatus;
+        state.usageSummary = out.usage || state.usageSummary;
+        state.lastKeyVerifyReport = out.verificationResults || null;
+        if (state.devAuthorized && state.currentCase) {
+          await refreshDeveloperInspection(true);
+        }
+        showToast(
+          `Updated ${out.updatedProviders.join(', ') || 'vault keys'}${resetSpend ? ' & reset spend baseline to $0.00' : ''}.`,
+          'SUCCESS'
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to update keys', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const handleResetSpendOnly = async () => {
+    try {
+      const out = await apiClient.resetUsageBaseline();
+      state.usageSummary = out.usage;
+      state.vaultStatus = out.vaultStatus;
+      if (state.devAuthorized && state.currentCase) {
+        await refreshDeveloperInspection(true);
+      }
+      showToast('Tracked spend baseline reset to $0.0000.', 'SUCCESS');
+      render();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not reset spend baseline', 'WARN');
+    }
+  };
+  const btnResetSpendModal = document.getElementById('btn-reset-spend-only');
+  if (btnResetSpendModal) btnResetSpendModal.onclick = () => void handleResetSpendOnly();
+  const btnResetSpendDev = document.getElementById('btn-dev-reset-spend');
+  if (btnResetSpendDev) btnResetSpendDev.onclick = () => void handleResetSpendOnly();
+
+  // Developer Debug Mode Unlock / Lock / Panel Controls
+  const formUnlockDev = document.getElementById('form-unlock-dev-mode') as HTMLFormElement | null;
+  if (formUnlockDev) {
+    formUnlockDev.onsubmit = async (e) => {
+      e.preventDefault();
+      const code =
+        (document.getElementById('input-dev-access-code') as HTMLInputElement | null)?.value.trim() ||
+        '';
+      if (!code) return;
+      try {
+        const out = await apiClient.unlockDeveloperMode(code);
+        setSavedDevToken(out.devSessionToken);
+        state.devAuthorized = true;
+        state.devPanelVisible = true;
+        state.devPanelExpanded = true;
+        state.activeModal = null;
+        if (state.currentCase) {
+          await refreshDeveloperInspection(false);
+        }
+        showToast('Developer Debug Mode unlocked — sealed ground truth & live audit active.', 'SUCCESS');
+        render();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Invalid Developer Access Code', 'WARN');
+      }
+    };
+  }
+
+  const btnLockDev = document.getElementById('btn-lock-dev-mode');
+  if (btnLockDev) {
+    btnLockDev.onclick = async () => {
+      await apiClient.lockDeveloperMode().catch(() => undefined);
+      setSavedDevToken('');
+      state.devAuthorized = false;
+      state.devInspection = null;
+      state.devPanelExpanded = false;
+      showToast('Exited Developer Debug Mode — returned to sealed player view.', 'INFO');
+      render();
+    };
+  }
+
+  const btnToggleDevVis = document.getElementById('btn-toggle-dev-panel-vis');
+  if (btnToggleDevVis) {
+    btnToggleDevVis.onclick = () => {
+      state.devPanelVisible = !state.devPanelVisible;
+      render();
+    };
+  }
+
+  const btnDevExpand = document.getElementById('btn-dev-toggle-expand');
+  if (btnDevExpand) {
+    btnDevExpand.onclick = () => {
+      state.devPanelExpanded = !state.devPanelExpanded;
+      if (state.devPanelExpanded && !state.devInspection && state.currentCase) {
+        void refreshDeveloperInspection(false);
+      } else {
+        render();
+      }
+    };
+  }
+
+  const btnDevRefresh = document.getElementById('btn-dev-refresh');
+  if (btnDevRefresh) {
+    btnDevRefresh.onclick = () => void refreshDeveloperInspection(false);
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-dev-tab]').forEach((b) => {
+    b.onclick = () => {
+      state.devActiveSubTab = b.dataset.devTab as AppState['devActiveSubTab'];
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-dev-witness]').forEach((b) => {
+    b.onclick = () => {
+      state.devSelectedWitnessId = b.dataset.devWitness || null;
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-dev-audit-filter]').forEach((b) => {
+    b.onclick = () => {
+      state.devAuditFilter = b.dataset.devAuditFilter as AppState['devAuditFilter'];
+      render();
+    };
+  });
+
+  const btnCopyDevPrompt = document.getElementById('btn-copy-dev-prompt');
+  if (btnCopyDevPrompt) {
+    btnCopyDevPrompt.onclick = async () => {
+      const txt = btnCopyDevPrompt.dataset.copyPrompt || '';
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast('Copied exact live witness system prompt to clipboard.', 'SUCCESS');
+      } catch {
+        showToast('Clipboard permission unavailable in this browser context.', 'WARN');
+      }
     };
   }
 
@@ -2708,6 +2921,7 @@ function bindDomEvents(): void {
             const latest = await apiClient.getCase(c.caseId);
             state.currentCase = latest.caseData;
             state.guidedPrompt = latest.guidedPrompt;
+            void refreshDeveloperInspection(true);
             render();
           },
           onVoiceLevel: (lvl) => {
@@ -2781,6 +2995,7 @@ function bindDomEvents(): void {
       const latest = await apiClient.getCase(c.caseId);
       state.currentCase = latest.caseData;
       state.guidedPrompt = latest.guidedPrompt;
+      void refreshDeveloperInspection(true);
       render();
     };
   }
@@ -2816,6 +3031,7 @@ function bindDomEvents(): void {
         state.guidedPrompt = out.guidedPrompt;
         state.liveRollingSpeaker = char.fullName;
         state.liveRollingText = out.replyText;
+        void refreshDeveloperInspection(true);
         if (out.objectionRuling) {
           showToast(
             `Objection (${out.objectionRuling.ground}) — ${out.objectionRuling.ruling}: ${out.objectionRuling.explanation}`,
@@ -2868,6 +3084,7 @@ function bindDomEvents(): void {
         state.guidedPrompt = out.guidedPrompt;
         state.activeModal = null;
         audioCtrl.playUiChime('RULING');
+        void refreshDeveloperInspection(true);
         showToast(`${out.ruling.ruling}: ${out.ruling.explanation}`, 'SUCCESS');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Objection failed', 'WARN');
@@ -2892,6 +3109,7 @@ function bindDomEvents(): void {
           state.liveRollingSpeaker = lastTwo[0].speakerName;
           state.liveRollingText = lastTwo[0].text;
         }
+        void refreshDeveloperInspection(true);
         showToast('Opposing Counsel questioned the witness. You may Object if improper!', 'INFO');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Opponent turn error', 'WARN');
@@ -2979,6 +3197,7 @@ function bindDomEvents(): void {
           state.guidedPrompt = out.guidedPrompt;
         }
         state.monologueDraftText = '';
+        void refreshDeveloperInspection(true);
         showToast('Speech entered into the Record (tagged as Advocacy).', 'SUCCESS');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not record speech', 'WARN');
@@ -3029,6 +3248,7 @@ function bindDomEvents(): void {
         );
         state.currentCase = out.caseData;
         state.activeModal = null;
+        void refreshDeveloperInspection(true);
         showToast('Speech-recognition correction saved.', 'SUCCESS');
         render();
       } catch (err) {
@@ -3139,6 +3359,7 @@ function bindDomEvents(): void {
       state.liveRollingText = out.verdict.headlineSummary;
       state.activeTab = 'DOCKET';
       audioCtrl.playUiChime('SEAL');
+      void refreshDeveloperInspection(true);
       showToast(`Judgment delivered & locked: ${out.verdict.verdict}`, 'SUCCESS');
     } catch (err) {
       showToast(
@@ -3240,6 +3461,7 @@ function bindDomEvents(): void {
         });
         state.currentCase = out.caseData;
         state.guidedPrompt = out.guidedPrompt;
+        void refreshDeveloperInspection(true);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Consultation error', 'WARN');
       } finally {
@@ -3265,6 +3487,7 @@ function bindDomEvents(): void {
         state.currentCase = out.caseData;
         state.guidedPrompt = out.guidedPrompt;
         state.pendingConsultationQuestion = undefined;
+        void refreshDeveloperInspection(true);
         showToast(
           `Consultation recorded (${out.remainingConsultations} remaining).`,
           'SUCCESS'
@@ -3296,6 +3519,14 @@ function bindDomEvents(): void {
 
 window.addEventListener('pagehide', () => {
   void audioCtrl.stopLiveCharacterCall();
+});
+
+window.addEventListener('hashchange', () => {
+  if (!state.passcodeUnlocked) return;
+  const hashMatch = window.location.hash.match(/case=([a-zA-Z0-9_-]+)/);
+  if (hashMatch?.[1] && state.currentCase?.caseId !== hashMatch[1]) {
+    void openCaseById(hashMatch[1]);
+  }
 });
 
 void bootstrap();

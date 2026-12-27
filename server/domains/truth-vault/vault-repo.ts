@@ -108,6 +108,34 @@ export function createTruthVaultRepositories(baseDir?: string) {
     },
 
     /**
+     * Read-only Developer Debug Mode access to the original immutable CanonicalTruthPrivate.
+     * Requires an explicit `verifiedDeveloperMode: true` capability checked by `requireDeveloperSession`.
+     * Verifies SHA-256 hash integrity on every read and returns a deep-frozen clone so
+     * Developer Mode can NEVER mutate the sealed truth or leak into gameplay services.
+     */
+    async readSealedTruthForDeveloperAudit(
+      caseId: string,
+      capability: { verifiedDeveloperMode: true }
+    ): Promise<CanonicalTruthPrivate> {
+      if (!capability || capability.verifiedDeveloperMode !== true) {
+        throw new SecurityIsolationViolationError(
+          `Developer Debug Mode capability required to inspect sealed truth for case ${caseId} prior to verdict lock.`
+        );
+      }
+      const truth = await truthRepo.get(caseId);
+      if (!truth) {
+        throw new Error(`Truth Vault record missing for case ${caseId}`);
+      }
+      const { truthHash, sealedAt: _sealedAt, ...rest } = truth;
+      if (computeCanonicalTruthHash(rest) !== truthHash) {
+        throw new SecurityIsolationViolationError(
+          `Truth hash mismatch detected on case ${caseId}; sealed ledger integrity check failed.`
+        );
+      }
+      return Object.freeze(structuredClone(truth));
+    },
+
+    /**
      * Save or load strictly scoped single-character knowledge (`caseId:characterId`).
      * A character session can ONLY query its own `characterId` key.
      */

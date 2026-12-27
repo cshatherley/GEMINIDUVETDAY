@@ -1,13 +1,539 @@
 /**
- * THE RECORD STANDS — Post-Verdict Analyst & Sealed Truth Reveal (Security Domain 7)
+ * THE RECORD STANDS — Post-Verdict Analyst, Legal Performance Scorer & Sealed Truth Reveal (Security Domain 7)
  *
  * Unlocks ONLY after `verdicts_locked` confirms an immutable committed verdict.
- * Never writes back to `verdicts_locked` or `JudgeSessionInput`.
+ * Scores the player's legal craft (0–100 across 5 transparent dimensions) strictly
+ * independently of whether they won or lost the Judge's verdict.
+ * Never writes back to `verdicts_locked` or `JudgeSessionInput`, and NEVER exposes
+ * raw developer system prompts.
  */
 
-import type { CasePublic, PostVerdictRevealPublic } from '../../../src/shared/types.js';
+import type {
+  CasePublic,
+  LegalPerformanceDimensionScore,
+  LegalPerformanceScorecard,
+  PostVerdictRevealPublic,
+  VerdictJustificationBreakdownPublic,
+} from '../../../src/shared/types.js';
 import { DomainRepository } from '../../storage/store.js';
+import type { CanonicalTruthPrivate, PersonaScopedKnowledge } from '../truth-vault/schema.js';
 import type { createTruthVaultRepositories } from '../truth-vault/vault-repo.js';
+
+function clampPoints(val: number, max: number): number {
+  return Math.max(0, Math.min(max, Math.round(val)));
+}
+
+function scoreToHonorificGrade(
+  score: number
+): LegalPerformanceScorecard['honorificGrade'] {
+  if (score >= 85) return 'KING’S COUNSEL DISTINCTION';
+  if (score >= 70) return 'SENIOR JUNIOR COMMENDATION';
+  if (score >= 55) return 'COMPETENT ASSIZE ADVOCACY';
+  if (score >= 40) return 'DEVELOPING BRIEFCRAFT';
+  return 'FLAWED RECORD CRAFT';
+}
+
+export function computeLegalPerformanceScorecard(params: {
+  casePublic: CasePublic;
+  truth: CanonicalTruthPrivate;
+  personasByCharId: Map<string, PersonaScopedKnowledge>;
+  cleanProse: (txt: string) => string;
+}): LegalPerformanceScorecard {
+  const { casePublic, truth, personasByCharId, cleanProse } = params;
+  const readSet = new Set(casePublic.notebook.readEvidenceIds);
+  const admittedSet = new Set(
+    casePublic.dossier.filter((d) => d.exhibitStatus === 'ADMITTED').map((d) => d.evidenceId)
+  );
+  const excludedSet = new Set(
+    casePublic.dossier.filter((d) => d.exhibitStatus === 'EXCLUDED').map((d) => d.evidenceId)
+  );
+
+  const linkById = new Map(truth.evidenceTruthLinks.map((l) => [l.evidenceId, l]));
+
+  // Core truth-bearing items (independent of side)
+  const coreLinks = truth.evidenceTruthLinks.filter(
+    (l) =>
+      l.trueRole === 'KEY_INCULPATORY_PROOF' ||
+      l.trueRole === 'KEY_EXCULPATORY_ANCHOR' ||
+      l.trueRole === 'AMBIGUOUS_DUAL_USE'
+  );
+  const coreReadCount = coreLinks.filter((l) => readSet.has(l.evidenceId)).length;
+
+  // Role-favorable core items for evidentiary admission craft
+  const favorableRoles =
+    casePublic.playerRole === 'PROSECUTION'
+      ? new Set(['KEY_INCULPATORY_PROOF', 'AMBIGUOUS_DUAL_USE'])
+      : new Set(['KEY_EXCULPATORY_ANCHOR', 'AMBIGUOUS_DUAL_USE']);
+  const favorableCoreLinks = truth.evidenceTruthLinks.filter((l) => favorableRoles.has(l.trueRole));
+  const targetAdmissionPool =
+    favorableCoreLinks.length > 0 ? favorableCoreLinks : coreLinks;
+  const favorableAdmittedCount = targetAdmissionPool.filter((l) =>
+    admittedSet.has(l.evidenceId)
+  ).length;
+
+  // -------------------------------------------------------------------------
+  // Dimension 1: Dossier Investigation & Synthesis (0..20)
+  // -------------------------------------------------------------------------
+  const coreReadPts =
+    coreLinks.length > 0 ? 10 * (coreReadCount / coreLinks.length) : 10;
+  const breadthReadPts =
+    casePublic.dossier.length > 0
+      ? 4 * (readSet.size / casePublic.dossier.length)
+      : 4;
+  let notebookPts = 0;
+  if (casePublic.notebook.annotations.length >= 1) notebookPts += 2;
+  if (
+    casePublic.notebook.annotations.length >= 3 ||
+    casePublic.notebook.timelineEntries.length >= 1
+  ) {
+    notebookPts += 2;
+  }
+  if (
+    casePublic.notebook.caseTheorySummary.trim().length >= 15 ||
+    casePublic.notebook.closingPrepNotes.trim().length >= 15 ||
+    casePublic.notebook.argumentGroups.length >= 1
+  ) {
+    notebookPts += 2;
+  }
+  const dim1Earned = clampPoints(coreReadPts + breadthReadPts + notebookPts, 20);
+
+  // -------------------------------------------------------------------------
+  // Dimension 2: Evidentiary Record & Foundation Craft (0..25)
+  // -------------------------------------------------------------------------
+  const admRatioPts =
+    targetAdmissionPool.length > 0
+      ? 18 * (favorableAdmittedCount / targetAdmissionPool.length)
+      : admittedSet.size > 0
+        ? 14
+        : 0;
+  const playerExcludedCount = excludedSet.size;
+  const foundationPts = Math.max(0, 4 - playerExcludedCount * 2);
+  const redHerringsAdmitted = truth.evidenceTruthLinks.filter(
+    (l) => l.trueRole === 'PLAUSIBLE_RED_HERRING' && admittedSet.has(l.evidenceId)
+  );
+  const redHerringDisciplinePts =
+    redHerringsAdmitted.length === 0 ? 3 : redHerringsAdmitted.length === 1 ? 1 : 0;
+  const dim2Earned = clampPoints(admRatioPts + foundationPts + redHerringDisciplinePts, 25);
+
+  // -------------------------------------------------------------------------
+  // Dimension 3: Witness Interrogation & Deception Uncovering (0..25)
+  // -------------------------------------------------------------------------
+  const preTrialEligible = casePublic.cast.filter((c) => c.canInterviewPreTrial);
+  const interviewedSet = new Set(
+    casePublic.interviews
+      .filter((i) => i.utterances.some((u) => u.speakerRole === 'PLAYER_COUNSEL'))
+      .map((i) => i.characterId)
+  );
+  const preTrialPts =
+    preTrialEligible.length > 0
+      ? 6 *
+        (preTrialEligible.filter((c) => interviewedSet.has(c.characterId)).length /
+          preTrialEligible.length)
+      : 6;
+
+  const callableWitnesses = casePublic.cast.filter((c) => c.canCallAtTrial);
+  const witnessesQuestionedInCourt = new Set<string>();
+  const playerCourtTurns = casePublic.courtTranscript.filter(
+    (u) => u.speakerRole === 'PLAYER_COUNSEL' && !u.isAdvocacyOnly
+  );
+  for (let idx = 0; idx < casePublic.courtTranscript.length; idx += 1) {
+    const u = casePublic.courtTranscript[idx]!;
+    if (u.speakerRole === 'PLAYER_COUNSEL' && !u.isAdvocacyOnly && !u.struckFromRecord) {
+      const nextWitnessTurn = casePublic.courtTranscript
+        .slice(idx + 1, idx + 4)
+        .find(
+          (nu) =>
+            nu.speakerRole !== 'PLAYER_COUNSEL' &&
+            nu.speakerRole !== 'OPPOSING_COUNSEL' &&
+            nu.speakerRole !== 'PRESIDING_JUDGE'
+        );
+      if (nextWitnessTurn) {
+        witnessesQuestionedInCourt.add(nextWitnessTurn.speakerId);
+      }
+    }
+  }
+  const courtCoveragePts =
+    callableWitnesses.length > 0
+      ? 9 *
+        (Math.min(callableWitnesses.length, witnessesQuestionedInCourt.size) /
+          Math.max(1, Math.min(3, callableWitnesses.length)))
+      : 9;
+
+  const deceptiveOrMistakenWitnesses = callableWitnesses.filter((w) => {
+    const pk = personasByCharId.get(w.characterId);
+    return (
+      pk &&
+      (pk.deliberateConcealmentsOrLies.length > 0 || pk.honestMistakesInRecollection.length > 0)
+    );
+  });
+  let confrontationPts = 0;
+  if (deceptiveOrMistakenWitnesses.length === 0) {
+    confrontationPts = witnessesQuestionedInCourt.size > 0 ? 8 : 0;
+  } else {
+    let testedCount = 0;
+    let exhibitConfrontedCount = 0;
+    for (const w of deceptiveOrMistakenWitnesses) {
+      const pk = personasByCharId.get(w.characterId)!;
+      const questioned =
+        witnessesQuestionedInCourt.has(w.characterId) || interviewedSet.has(w.characterId);
+      if (questioned) testedCount += 1;
+      if (pk.dynamicState.confrontedWithEvidenceIds.length > 0) {
+        exhibitConfrontedCount += 1;
+      }
+    }
+    const anyCourtExhibitRef = playerCourtTurns.some((u) => u.referencedEvidenceIds.length > 0);
+    confrontationPts =
+      5 * (testedCount / deceptiveOrMistakenWitnesses.length) +
+      5 *
+        Math.min(
+          1,
+          (exhibitConfrontedCount + (anyCourtExhibitRef ? 0.5 : 0)) /
+            deceptiveOrMistakenWitnesses.length
+        );
+  }
+  const dim3Earned = clampPoints(preTrialPts + courtCoveragePts + confrontationPts, 25);
+
+  // -------------------------------------------------------------------------
+  // Dimension 4: Courtroom Procedure & Assize Code Mastery (0..15)
+  // -------------------------------------------------------------------------
+  const openingPts = casePublic.openingDeliveredByPlayer ? 5 : 0;
+  const struckPlayerQuestions = casePublic.courtTranscript.filter(
+    (u) => u.speakerRole === 'PLAYER_COUNSEL' && u.struckFromRecord
+  ).length;
+  const cleanProcedurePts = Math.max(0, 6 - struckPlayerQuestions * 2);
+  const playerSustainedObjections = casePublic.courtEvents.filter(
+    (e) =>
+      e.eventType === 'OBJECTION_RULED' &&
+      e.rulingOutcome === 'SUSTAINED' &&
+      e.summary.toLowerCase().includes('player')
+  ).length;
+  const crossExaminedOpponentWitness = callableWitnesses.some(
+    (w) => w.calledBy === casePublic.opposingRole && witnessesQuestionedInCourt.has(w.characterId)
+  );
+  const adversarialPts =
+    playerSustainedObjections > 0 || crossExaminedOpponentWitness
+      ? 4
+      : witnessesQuestionedInCourt.size > 0
+        ? 2
+        : 0;
+  const dim4Earned = clampPoints(openingPts + cleanProcedurePts + adversarialPts, 15);
+
+  // -------------------------------------------------------------------------
+  // Dimension 5: Closing Advocacy & Record Grounding (0..15)
+  // -------------------------------------------------------------------------
+  const closingText = (
+    casePublic.playerClosingTranscript ||
+    [...casePublic.courtTranscript]
+      .reverse()
+      .find(
+        (u) =>
+          u.stage === 'TRIAL_CLOSING' && u.speakerRole === 'PLAYER_COUNSEL' && u.isAdvocacyOnly
+      )?.text ||
+    ''
+  ).trim();
+  const closingDeliveredPts =
+    casePublic.closingDeliveredByPlayer && closingText.length > 0 ? 5 : 0;
+
+  let recordGroundingPts = 0;
+  let unadmittedCitedInClosing: string[] = [];
+  let admittedCitedInClosing: string[] = [];
+  if (closingText.length > 0) {
+    const mentionedDocIds = Array.from(
+      new Set((closingText.toUpperCase().match(/\b(?:DOC|EX)-\d{2,4}\b/g) || []))
+    );
+    admittedCitedInClosing = mentionedDocIds.filter((id) => admittedSet.has(id));
+    unadmittedCitedInClosing = mentionedDocIds.filter(
+      (id) => !admittedSet.has(id) && casePublic.dossier.some((d) => d.evidenceId === id)
+    );
+    const mentionedWitnessNames = callableWitnesses.filter((w) => {
+      const surname = w.fullName.split(/\s+/).pop() || w.fullName;
+      return (
+        witnessesQuestionedInCourt.has(w.characterId) &&
+        closingText.toLowerCase().includes(surname.toLowerCase())
+      );
+    });
+    const positiveCites = admittedCitedInClosing.length * 2.5 + mentionedWitnessNames.length * 1.5;
+    recordGroundingPts = Math.max(
+      0,
+      Math.min(6, positiveCites - unadmittedCitedInClosing.length * 2)
+    );
+  }
+
+  let statutoryDepthPts = 0;
+  if (closingText.length > 0) {
+    const wordCount = closingText.split(/\s+/).filter(Boolean).length;
+    if (wordCount >= 30) statutoryDepthPts += 2;
+    if (wordCount >= 70) statutoryDepthPts += 1;
+    const lowerClosing = closingText.toLowerCase();
+    const hitElement = casePublic.statutoryElementsToProve.some((el) =>
+      el
+        .toLowerCase()
+        .split(/\W+/)
+        .filter((tok) => tok.length >= 5)
+        .some((tok) => lowerClosing.includes(tok))
+    );
+    if (hitElement) statutoryDepthPts += 1;
+  }
+  const dim5Earned = clampPoints(
+    closingDeliveredPts + recordGroundingPts + statutoryDepthPts,
+    15
+  );
+
+  const dimensions: LegalPerformanceDimensionScore[] = [
+    {
+      dimensionId: 'DOSSIER_INVESTIGATION',
+      label: '1. Dossier Investigation & Case Synthesis',
+      earnedPoints: dim1Earned,
+      maxPoints: 20,
+      formulaExplanation:
+        '10 pts core probative exhibits read + 4 pts full-bundle breadth + 6 pts Notebook annotations, timeline & theory notes.',
+      assessmentSummary: `Inspected ${readSet.size}/${casePublic.dossier.length} dossier files (${coreReadCount}/${coreLinks.length} core truth-bearing exhibits) and recorded ${casePublic.notebook.annotations.length} notebook pin(s).`,
+    },
+    {
+      dimensionId: 'EVIDENTIARY_RECORD_CRAFT',
+      label: '2. Evidentiary Record & Foundation Craft',
+      earnedPoints: dim2Earned,
+      maxPoints: 25,
+      formulaExplanation:
+        '18 pts admitting role-favorable probative exhibits into the Court Record + 4 pts foundation discipline (-2 per excluded exhibit) + 3 pts avoiding red-herring traps.',
+      assessmentSummary: `Admitted ${favorableAdmittedCount}/${targetAdmissionPool.length} key ${casePublic.playerRole.toLowerCase()}-supporting exhibit(s); ${playerExcludedCount} exhibit(s) excluded; ${redHerringsAdmitted.length} red herring(s) admitted.`,
+    },
+    {
+      dimensionId: 'WITNESS_INTERROGATION',
+      label: '3. Witness Examination & Deception Uncovering',
+      earnedPoints: dim3Earned,
+      maxPoints: 25,
+      formulaExplanation:
+        '6 pts pre-trial interviews + 9 pts sworn witness examination coverage + 10 pts pressing deceptive/mistaken witnesses and confronting them with exhibits.',
+      assessmentSummary: `Conducted ${interviewedSet.size}/${preTrialEligible.length} pre-trial interview(s) and examined ${witnessesQuestionedInCourt.size} witness(es) under oath.`,
+    },
+    {
+      dimensionId: 'COURTROOM_PROCEDURE',
+      label: '4. Courtroom Procedure & Assize Code Compliance',
+      earnedPoints: dim4Earned,
+      maxPoints: 15,
+      formulaExplanation:
+        '5 pts Opening Address + 6 pts clean questioning (-2 per sustained objection striking Counsel’s question) + 4 pts cross-examination & objection vigilance.',
+      assessmentSummary: `${casePublic.openingDeliveredByPlayer ? 'Delivered Opening Address' : 'Skipped Opening Address'}; ${struckPlayerQuestions} improper question(s) struck.`,
+    },
+    {
+      dimensionId: 'CLOSING_ADVOCACY',
+      label: '5. Closing Advocacy & Admitted-Record Grounding',
+      earnedPoints: dim5Earned,
+      maxPoints: 15,
+      formulaExplanation:
+        '5 pts Closing Speech delivered + 6 pts citing admitted exhibits/sworn testimony (-2 per unadmitted file cited as proof) + 4 pts statutory-element depth.',
+      assessmentSummary: closingText
+        ? `Delivered ${closingText.split(/\s+/).length}-word closing citing ${admittedCitedInClosing.length} admitted exhibit(s)${unadmittedCitedInClosing.length > 0 ? ` (warning: cited ${unadmittedCitedInClosing.join(', ')} without admitting)` : ''}.`
+        : 'No final closing speech delivered.',
+    },
+  ];
+
+  const overallScore = dimensions.reduce((sum, d) => sum + d.earnedPoints, 0);
+
+  // -------------------------------------------------------------------------
+  // Qualitative Strengths, Mistakes & Missed Opportunities
+  // -------------------------------------------------------------------------
+  const whatPlayerDidWell: string[] = [];
+  const wherePlayerMadeMistakes: string[] = [];
+
+  if (coreReadCount === coreLinks.length && coreLinks.length > 0) {
+    whatPlayerDidWell.push(
+      `Thorough Chambers preparation: you inspected every core probative exhibit in the disclosure bundle (${coreLinks.map((l) => l.evidenceId).join(', ')}).`
+    );
+  }
+  const admittedFavorableIds = targetAdmissionPool
+    .filter((l) => admittedSet.has(l.evidenceId))
+    .map((l) => l.evidenceId);
+  if (admittedFavorableIds.length > 0) {
+    whatPlayerDidWell.push(
+      `Secured formal Court Record admission for critical ${casePublic.playerRole.toLowerCase()} proof (${admittedFavorableIds.join(', ')}), giving the Blind Judge hard documentary anchors.`
+    );
+  }
+  for (const w of deceptiveOrMistakenWitnesses) {
+    const pk = personasByCharId.get(w.characterId);
+    if (pk && pk.dynamicState.confrontedWithEvidenceIds.length > 0) {
+      whatPlayerDidWell.push(
+        `Confronted ${w.fullName} directly with documentary evidence (${pk.dynamicState.confrontedWithEvidenceIds.join(', ')}) rather than accepting their initial account at face value.`
+      );
+    }
+  }
+  if (struckPlayerQuestions === 0 && playerCourtTurns.length > 0) {
+    whatPlayerDidWell.push(
+      `Maintained clean courtroom procedure across ${playerCourtTurns.length} examination question(s) with zero questions struck under Assize Code § 4.`
+    );
+  }
+  if (admittedCitedInClosing.length > 0 && unadmittedCitedInClosing.length === 0) {
+    whatPlayerDidWell.push(
+      `Anchored your Final Closing Speech strictly in admitted exhibits (${admittedCitedInClosing.join(', ')}), respecting Assize Code § 5 (advocacy vs. evidence).`
+    );
+  }
+  if (whatPlayerDidWell.length === 0) {
+    whatPlayerDidWell.push(
+      'Carried the brief through to final judicial deliberation before the Blind Bench.'
+    );
+  }
+
+  // Mistakes
+  const unreadCore = coreLinks.filter((l) => !readSet.has(l.evidenceId));
+  if (unreadCore.length > 0) {
+    wherePlayerMadeMistakes.push(
+      `Left ${unreadCore.length} critical truth-bearing exhibit(s) unread in your dossier (${unreadCore.map((l) => l.evidenceId).join(', ')}).`
+    );
+  }
+  const unadmittedFavorable = targetAdmissionPool.filter((l) => !admittedSet.has(l.evidenceId));
+  if (unadmittedFavorable.length > 0) {
+    wherePlayerMadeMistakes.push(
+      `Failed to get ${unadmittedFavorable.map((l) => l.evidenceId).join(', ')} admitted into the Court Record—under Assize Code § 2, the Blind Judge never saw them.`
+    );
+  }
+  if (playerExcludedCount > 0) {
+    const excludedDocs = casePublic.dossier.filter((d) => d.exhibitStatus === 'EXCLUDED');
+    wherePlayerMadeMistakes.push(
+      `Had ${excludedDocs.map((d) => d.evidenceId).join(', ')} excluded on objection. Exhibits marked REQUIRES_WITNESS_AUTH must be tendered while an authenticating witness is on the stand.`
+    );
+  }
+  if (redHerringsAdmitted.length > 0) {
+    wherePlayerMadeMistakes.push(
+      `Admitted misleading red-herring material (${redHerringsAdmitted.map((l) => l.evidenceId).join(', ')}) into the Court Record, introducing distracting inferences before the Judge.`
+    );
+  }
+  if (unadmittedCitedInClosing.length > 0) {
+    wherePlayerMadeMistakes.push(
+      `Cited unadmitted dossier file(s) (${unadmittedCitedInClosing.join(', ')}) during your Closing Speech; the Judge must disregard unproven assertions outside the admitted record.`
+    );
+  }
+  if (struckPlayerQuestions > 0) {
+    wherePlayerMadeMistakes.push(
+      `Had ${struckPlayerQuestions} courtroom question(s) struck following sustained opponent objections (leading on direct, speculation, or assuming facts not in evidence).`
+    );
+  }
+  if (!casePublic.openingDeliveredByPlayer) {
+    wherePlayerMadeMistakes.push(
+      'Skipped your Opening Address, missing the opportunity to frame the burden and evidentiary theory before testimony began.'
+    );
+  }
+  if (wherePlayerMadeMistakes.length === 0) {
+    wherePlayerMadeMistakes.push(
+      'No major procedural or evidentiary blunders recorded—review subtle witness blind spots below for even sharper cross-examination angles.'
+    );
+  }
+
+  // Missed Evidence
+  const missedEvidence: LegalPerformanceScorecard['missedEvidence'] = [];
+  for (const link of coreLinks) {
+    if (!admittedSet.has(link.evidenceId)) {
+      const doc = casePublic.dossier.find((d) => d.evidenceId === link.evidenceId);
+      const statusAtClose: LegalPerformanceScorecard['missedEvidence'][number]['statusAtClose'] =
+        excludedSet.has(link.evidenceId)
+          ? 'EXCLUDED_ON_FOUNDATION'
+          : readSet.has(link.evidenceId)
+            ? 'READ_NOT_ADMITTED'
+            : 'UNREAD';
+      missedEvidence.push({
+        evidenceId: link.evidenceId,
+        title: doc?.title || link.evidenceId,
+        trueRole: link.trueRole,
+        statusAtClose,
+        whyItMattered: cleanProse(link.hiddenExplanation),
+      });
+    }
+  }
+
+  // Missed Contradictions
+  const missedContradictions: LegalPerformanceScorecard['missedContradictions'] = [];
+  for (const fact of truth.canonicalFacts) {
+    if (fact.misleadingApparentInference) {
+      const anySupportingAdmitted = fact.supportingEvidenceIds.some((eid) => admittedSet.has(eid));
+      if (!anySupportingAdmitted) {
+        missedContradictions.push({
+          contradictionTitle: `Unrebutted Apparent Inference (${fact.factId})`,
+          anchorsInvolved: fact.supportingEvidenceIds,
+          explanation: cleanProse(
+            `Apparent trap: "${fact.misleadingApparentInference}" — Objective truth: "${fact.statement}" (supported by ${fact.supportingEvidenceIds.join(', ')}, which never entered the Court Record).`
+          ),
+        });
+      }
+    }
+  }
+  for (const w of deceptiveOrMistakenWitnesses) {
+    const pk = personasByCharId.get(w.characterId);
+    if (!pk) continue;
+    for (const lie of pk.deliberateConcealmentsOrLies) {
+      if (pk.dynamicState.confrontedWithEvidenceIds.length === 0) {
+        missedContradictions.push({
+          contradictionTitle: `${w.fullName}’s Unchallenged Cover Story on "${cleanProse(lie.topic)}"`,
+          anchorsInvolved: pk.knownEvidenceIds.length > 0 ? pk.knownEvidenceIds : [w.fullName],
+          explanation: cleanProse(
+            `${w.fullName} maintained "${lie.coverStory}" (${lie.motiveToConceal}). Shift trigger left unused: ${lie.pressureOrEvidenceThatShiftsThem}.`
+          ),
+        });
+      }
+    }
+  }
+
+  // Missed Questioning Opportunities
+  const missedQuestioningOpportunities: LegalPerformanceScorecard['missedQuestioningOpportunities'] =
+    [];
+  for (const c of preTrialEligible) {
+    if (!interviewedSet.has(c.characterId)) {
+      missedQuestioningOpportunities.push({
+        characterId: c.characterId,
+        characterName: c.fullName,
+        courtRole: c.courtRole,
+        opportunityDescription:
+          'You had pre-trial Chambers interview access to this participant during Preparation, which could have locked in early account details before open court.',
+      });
+    }
+  }
+  for (const w of callableWitnesses) {
+    const pk = personasByCharId.get(w.characterId);
+    const examinedInCourt = witnessesQuestionedInCourt.has(w.characterId);
+    if (!examinedInCourt) {
+      const hook =
+        pk?.deliberateConcealmentsOrLies[0]
+          ? `Held a concealed angle on "${cleanProse(pk.deliberateConcealmentsOrLies[0].topic)}" that went untested under oath.`
+          : pk?.honestMistakesInRecollection[0]
+            ? `Held a mistaken recollection ("${cleanProse(pk.honestMistakesInRecollection[0])}") that could have been clarified on the stand.`
+            : `Possessed direct observations (${cleanProse(pk?.verifiedPersonalObservations[0] || w.publicBio)}) never elicited before the Judge.`;
+      missedQuestioningOpportunities.push({
+        characterId: w.characterId,
+        characterName: w.fullName,
+        courtRole: w.courtRole,
+        opportunityDescription: `Never examined under oath in open court. ${hook}`,
+      });
+    } else if (
+      pk &&
+      pk.deliberateConcealmentsOrLies.length > 0 &&
+      pk.dynamicState.confrontedWithEvidenceIds.length === 0
+    ) {
+      missedQuestioningOpportunities.push({
+        characterId: w.characterId,
+        characterName: w.fullName,
+        courtRole: w.courtRole,
+        opportunityDescription: cleanProse(
+          `Examined orally without placing a physical exhibit on the lectern ("Show Witness"). Pressure point: ${pk.deliberateConcealmentsOrLies[0]!.pressureOrEvidenceThatShiftsThem}`
+        ),
+      });
+    }
+  }
+
+  return {
+    overallScore,
+    maxScore: 100,
+    honorificGrade: scoreToHonorificGrade(overallScore),
+    scoringMethodologySummary:
+      'Calculated deterministically out of 100 points across five legal-craft pillars: Dossier Investigation (20), Evidentiary Record & Foundation Craft (25), Witness Examination & Deception Uncovering (25), Courtroom Procedure (15), and Admitted-Record Closing Advocacy (15).',
+    verdictIndependenceExplanation:
+      'Zero points are awarded or deducted for the Judge’s GUILTY / NOT GUILTY holding. You can earn a King’s Counsel Distinction while losing an uphill factual brief, or receive a low craft score despite winning on an opponent’s evidentiary gap.',
+    dimensions,
+    whatPlayerDidWell,
+    wherePlayerMadeMistakes,
+    missedEvidence,
+    missedContradictions,
+    missedQuestioningOpportunities,
+  };
+}
 
 export function createPostVerdictRevealService(
   truthVault: ReturnType<typeof createTruthVaultRepositories>,
@@ -25,7 +551,9 @@ export function createPostVerdictRevealService(
       );
 
       const cached = await revealRepo.get(casePublic.caseId);
-      if (cached) return cached;
+      if (cached && cached.performanceScorecard && cached.verdictJustificationBreakdown) {
+        return cached;
+      }
 
       const admittedSet = new Set(
         casePublic.dossier
@@ -52,7 +580,6 @@ export function createPostVerdictRevealService(
       } else if (lockedVerdict.playerSucceeded && !courtMatchedTruth) {
         verdictVsTruthOutcome = 'WON_AGAINST_OBJECTIVE_TRUTH';
       } else if (!lockedVerdict.playerSucceeded) {
-        // Did player inspect/uncover the core truth-bearing exhibits even though proof failed?
         const coreTruthIds = truth.evidenceTruthLinks
           .filter(
             (l) =>
@@ -69,7 +596,39 @@ export function createPostVerdictRevealService(
         verdictVsTruthOutcome = 'LOST_ON_TRUTH_AND_RECORD';
       }
 
-      // Build per-witness truth breakdown
+      const slotReplacements: Array<[RegExp, string]> = [];
+      const slotMap: Array<{ token: string; role?: CasePublic['cast'][number]['courtRole'] }> = [
+        { token: 'ACCUSED', role: 'CLIENT_ACCUSED' },
+        { token: 'OPPOSING_KC', role: 'OPPOSING_COUNSEL' },
+        { token: 'JUDGE', role: 'PRESIDING_JUDGE' },
+      ];
+      const nonAccusedWitnesses = casePublic.cast.filter(
+        (m) =>
+          m.courtRole === 'PROSECUTION_WITNESS' ||
+          m.courtRole === 'NEUTRAL_EXPERT_OR_WITNESS' ||
+          m.courtRole === 'DEFENCE_WITNESS'
+      );
+      nonAccusedWitnesses.forEach((w, i) => {
+        const tok = `WITNESS_${i + 1}`;
+        slotReplacements.push([new RegExp(`\\b${tok},\\s+`, 'g'), '']);
+        slotReplacements.push([new RegExp(`\\(${tok}\\)`, 'g'), '']);
+        slotReplacements.push([new RegExp(`\\b${tok}\\b`, 'g'), w.fullName]);
+      });
+      for (const s of slotMap) {
+        const found = casePublic.cast.find((m) => m.courtRole === s.role);
+        if (found) {
+          slotReplacements.push([new RegExp(`\\b${s.token},\\s+`, 'g'), '']);
+          slotReplacements.push([new RegExp(`\\(${s.token}\\)`, 'g'), '']);
+          slotReplacements.push([new RegExp(`\\b${s.token}\\b`, 'g'), found.fullName]);
+        }
+      }
+      const cleanProse = (txt: string): string => {
+        let out = txt;
+        for (const [rx, rep] of slotReplacements) out = out.replace(rx, rep);
+        return out;
+      };
+
+      const personasByCharId = new Map<string, PersonaScopedKnowledge>();
       const witnessTruthBreakdown: PostVerdictRevealPublic['witnessTruthBreakdown'] = [];
       for (const char of casePublic.cast) {
         if (
@@ -83,6 +642,10 @@ export function createPostVerdictRevealService(
           casePublic.caseId,
           char.characterId
         );
+        if (pk) {
+          personasByCharId.set(char.characterId, pk);
+        }
+
         const wasQuestionedInCourt = casePublic.courtTranscript.some(
           (u) => u.speakerId === char.characterId && !u.struckFromRecord
         );
@@ -107,13 +670,32 @@ export function createPostVerdictRevealService(
         witnessTruthBreakdown.push({
           characterId: char.characterId,
           characterName: char.fullName,
-          whatTheyHidOrMistook: secretNote,
+          titleOrOccupation: char.titleOrOccupation,
+          whatTheyHidOrMistook: cleanProse(secretNote),
           wereTheyDeceptiveOrMistaken: posture,
           howPlayerHandledThem: wasQuestionedInCourt
-            ? 'Examined under oath in open court'
+            ? pk && pk.dynamicState.confrontedWithEvidenceIds.length > 0
+              ? `Examined under oath & confronted with ${pk.dynamicState.confrontedWithEvidenceIds.join(', ')}`
+              : 'Examined under oath in open court (no physical exhibits shown)'
             : wasInterviewedPreTrial
               ? 'Interviewed pre-trial only (never called to the witness box)'
               : 'Neither interviewed nor called to testify',
+          genuinelyKnew: (pk?.verifiedPersonalObservations || []).map(cleanProse),
+          incorrectlyBelievedOrMisremembered: [
+            ...(pk?.honestMistakesInRecollection || []).map((m) => `Mistaken memory: ${cleanProse(m)}`),
+            ...(pk?.subjectiveBeliefsAndAssumptions || []).map(
+              (b) => `Unverified assumption: ${cleanProse(b)}`
+            ),
+          ],
+          blindSpotsDidNotKnow: (pk?.genuineMemoryGapsAndBlindSpots || []).map(cleanProse),
+          deliberatelyConcealedOrLiedAbout: (pk?.deliberateConcealmentsOrLies || []).map((lie) => ({
+            topic: cleanProse(lie.topic),
+            coverStory: cleanProse(lie.coverStory),
+            motiveToConceal: cleanProse(lie.motiveToConceal),
+            disclosureCondition: cleanProse(lie.pressureOrEvidenceThatShiftsThem),
+            willEverFullyConfess: lie.willEverFullyConfess,
+            wasConfrontedByPlayer: (pk?.dynamicState.confrontedWithEvidenceIds.length || 0) > 0,
+          })),
         });
       }
 
@@ -137,7 +719,7 @@ export function createPostVerdictRevealService(
             trueRoleInCase: roleMap[link.trueRole] || 'CORROBORATING_DETAIL',
             wasExaminedByPlayer: readSet.has(link.evidenceId),
             wasAdmittedInCourt: admittedSet.has(link.evidenceId),
-            impactNote: link.hiddenExplanation,
+            impactNote: cleanProse(link.hiddenExplanation),
           };
         });
 
@@ -149,7 +731,7 @@ export function createPostVerdictRevealService(
           return {
             eventId: evt.eventId,
             time: evt.inWorldTimestamp,
-            whatActuallyHappened: `${evt.objectiveDescription} (${evt.location})`,
+            whatActuallyHappened: cleanProse(`${evt.objectiveDescription} (${evt.location})`),
             wasProvenInCourt:
               !evt.isDisputedAtTrial ||
               matchingFacts.some((f) =>
@@ -198,38 +780,55 @@ export function createPostVerdictRevealService(
             } of ${casePublic.hints.maxConsultations}.`,
       ];
 
-      const slotReplacements: Array<[RegExp, string]> = [];
-      const slotMap: Array<{ token: string; role?: CasePublic['cast'][number]['courtRole']; idx?: number }> = [
-        { token: 'ACCUSED', role: 'CLIENT_ACCUSED' },
-        { token: 'OPPOSING_KC', role: 'OPPOSING_COUNSEL' },
-        { token: 'JUDGE', role: 'PRESIDING_JUDGE' },
-      ];
-      const nonAccusedWitnesses = casePublic.cast.filter(
-        (m) =>
-          m.courtRole === 'PROSECUTION_WITNESS' ||
-          m.courtRole === 'NEUTRAL_EXPERT_OR_WITNESS' ||
-          m.courtRole === 'DEFENCE_WITNESS'
-      );
-      nonAccusedWitnesses.forEach((w, i) => {
-        const tok = `WITNESS_${i + 1}`;
-        // If text says "WITNESS_1, night foreman Colin Mercer," drop redundant "WITNESS_1, "
-        slotReplacements.push([new RegExp(`\\b${tok},\\s+`, 'g'), '']);
-        slotReplacements.push([new RegExp(`\\(${tok}\\)`, 'g'), '']);
-        slotReplacements.push([new RegExp(`\\b${tok}\\b`, 'g'), w.fullName]);
-      });
-      for (const s of slotMap) {
-        const found = casePublic.cast.find((m) => m.courtRole === s.role);
-        if (found) {
-          slotReplacements.push([new RegExp(`\\b${s.token},\\s+`, 'g'), '']);
-          slotReplacements.push([new RegExp(`\\(${s.token}\\)`, 'g'), '']);
-          slotReplacements.push([new RegExp(`\\b${s.token}\\b`, 'g'), found.fullName]);
-        }
-      }
-      const cleanProse = (txt: string): string => {
-        let out = txt;
-        for (const [rx, rep] of slotReplacements) out = out.replace(rx, rep);
-        return out;
+      // Structured Judge's Verdict Justification & Admitted Evidence Influence
+      const linkById = new Map(truth.evidenceTruthLinks.map((l) => [l.evidenceId, l]));
+      const verdictJustificationBreakdown: VerdictJustificationBreakdownPublic = {
+        verdict: lockedVerdict.verdict,
+        playerSucceeded: lockedVerdict.playerSucceeded,
+        presidingJudgeName: lockedVerdict.presidingJudgeName,
+        burdenAndStandardApplied: lockedVerdict.burdenAndStandardApplied,
+        headlineSummary: lockedVerdict.headlineSummary,
+        acceptedFacts: lockedVerdict.acceptedFacts,
+        unresolvedOrRejectedPoints: lockedVerdict.unresolvedOrRejectedPoints,
+        reasonsForOutcome: lockedVerdict.reasonsForOutcome,
+        admittedEvidenceInfluence: lockedVerdict.evidentiaryWeightAnalysis.map((cite) => {
+          if (cite.itemType === 'EXHIBIT') {
+            const doc = casePublic.dossier.find((d) => d.evidenceId === cite.itemId);
+            const secretLink = linkById.get(cite.itemId);
+            return {
+              itemType: 'EXHIBIT',
+              itemId: cite.itemId,
+              displayTitle: doc ? `${cite.itemId}: ${doc.title}` : cite.itemId,
+              judgeWeightExplanation: cite.significance,
+              underlyingTruthContext: secretLink
+                ? `True underlying role: ${secretLink.trueRole.replace(/_/g, ' ')} — ${cleanProse(secretLink.hiddenExplanation)}`
+                : 'Admitted court exhibit weighed on its face.',
+            };
+          }
+          const utt = casePublic.courtTranscript.find((u) => u.utteranceId === cite.itemId);
+          const wb = utt
+            ? witnessTruthBreakdown.find((w) => w.characterId === utt.speakerId)
+            : undefined;
+          return {
+            itemType: 'TESTIMONY',
+            itemId: cite.itemId,
+            displayTitle: utt
+              ? `Sworn Testimony of ${utt.speakerName} (${cite.itemId})`
+              : `Sworn Testimony (${cite.itemId})`,
+            judgeWeightExplanation: cite.significance,
+            underlyingTruthContext: wb
+              ? `Witness actual epistemic posture: ${wb.wereTheyDeceptiveOrMistaken.replace(/_/g, ' ')} — ${wb.whatTheyHidOrMistook}`
+              : 'Sworn courtroom testimony evaluated by the Bench.',
+          };
+        }),
       };
+
+      const performanceScorecard = computeLegalPerformanceScorecard({
+        casePublic,
+        truth,
+        personasByCharId,
+        cleanProse,
+      });
 
       const reveal: PostVerdictRevealPublic = {
         caseId: casePublic.caseId,
@@ -238,20 +837,13 @@ export function createPostVerdictRevealService(
         verdictVsTruthOutcome,
         objectiveNarrativeSummary: `${cleanProse(truth.objectiveSummaryOfWhatReallyHappened)}\n\nHidden Motive & Dynamics: ${cleanProse(truth.hiddenMotiveExplanation)}`,
         actualAccusedGuilt,
-        canonicalTimeline: canonicalTimeline.map((ct) => ({
-          ...ct,
-          whatActuallyHappened: cleanProse(ct.whatActuallyHappened),
-        })),
-        witnessTruthBreakdown: witnessTruthBreakdown.map((wb) => ({
-          ...wb,
-          whatTheyHidOrMistook: cleanProse(wb.whatTheyHidOrMistook),
-        })),
-        crucialEvidenceAudit: crucialEvidenceAudit.map((ea) => ({
-          ...ea,
-          impactNote: cleanProse(ea.impactNote),
-        })),
+        canonicalTimeline,
+        witnessTruthBreakdown,
+        crucialEvidenceAudit,
         whereCourtDifferedFromTruth,
         advocacyReviewNotes,
+        performanceScorecard,
+        verdictJustificationBreakdown,
       };
 
       await revealRepo.put(casePublic.caseId, reveal);

@@ -26,15 +26,23 @@ import {
 } from './config.js';
 import {
   authenticateRequest,
+  checkRateLimit,
+  getDetailedUsageTelemetry,
   getUsageSummary,
+  getVaultRotationStatus,
+  issueDeveloperSessionToken,
   loadEncryptedRuntimeKeysOnBoot,
   recordProviderUsage,
+  requireDeveloperSession,
+  resetUsageSpendBaseline,
   saveEncryptedRuntimeKeys,
+  verifyDeveloperAccessCode,
 } from './security/session-auth.js';
 import { rehydrateGeneratedMediaBlob } from './storage/store.js';
 import { defaultTruthVault, SecurityIsolationViolationError } from './domains/truth-vault/vault-repo.js';
 import { defaultCourtEngine, LegalRuleError } from './domains/court-engine/state-machine.js';
 import { defaultUmpireService } from './domains/umpire/compiler.js';
+import { buildDeveloperCaseInspectionBundle } from './domains/dev-tools/dev-inspector.js';
 import {
   adjudicateCourtroomObjection,
   answerProceduralMechanicsQuestion,
@@ -140,16 +148,19 @@ export async function createAppServer() {
   // Session Bootstrap & Legal Ruleset
   app.get('/api/session', async (req, res) => {
     const playerId = req.player!.playerId;
-    const [activeJob, history, usage] = await Promise.all([
+    const [activeJob, history, usage, vaultStatus] = await Promise.all([
       defaultUmpireService.getLatestActiveOrReadyJobForPlayer(playerId),
       defaultUmpireService.listPlayerCases(playerId),
       getUsageSummary(),
+      getVaultRotationStatus(),
     ]);
     res.json({
       playerId,
       authMode: req.player!.authMode,
+      developerAuthorized: Boolean(req.player!.isDeveloperAuthorized),
       defaultEngine: resolveVoiceReasoningEngine(),
       providers: getProviderAvailabilitySummary(),
+      vaultStatus,
       rules: NEW_ALBION_ASSIZE_RULES,
       activeJob,
       history,
@@ -157,54 +168,237 @@ export async function createAppServer() {
     });
   });
 
-  // Optional Runtime Encrypted Provider Vault (one-paste .env support for Cloud Run owners)
-  app.post('/api/vault/configure', async (req, res) => {
-    const Schema = z.object({
-      envText: z.string().optional(),
-      keys: z
-        .object({
-          OPENAI_API_KEY: z.string().optional(),
-          ANTHROPIC_API_KEY: z.string().optional(),
-          FISH_API_KEY: z.string().optional(),
-          QWEN_API_KEY: z.string().optional(),
-          TALKINGAVATAR_API_KEY: z.string().optional(),
-        })
-        .optional(),
-    });
-    const body = Schema.parse(req.body);
-    const parsed: ProviderRuntimeOverrides = { ...(body.keys || {}) };
+  // Encrypted Provider Vault & Key Rotation (individual key fields + .env support + optional spend baseline reset)
+  app.post('/api/vault/configure', async (req, res, next) => {
+    try {
+      const Schema = z.object({
+        envText: z.string().optional(),
+        resetSpendBaseline: z.boolean().optional(),
+        verifyKeys: z.boolean().optional(),
+        keys: z
+          .object({
+            OPENAI_API_KEY: z.string().optional(),
+            ANTHROPIC_API_KEY: z.string().optional(),
+            FISH_API_KEY: z.string().optional(),
+            QWEN_API_KEY: z.string().optional(),
+            TALKINGAVATAR_API_KEY: z.string().optional(),
+            DEVELOPER_ACCESS_CODE: z.string().optional(),
+          })
+          .optional(),
+      });
+      const body = Schema.parse(req.body);
+      const parsed: ProviderRuntimeOverrides & { DEVELOPER_ACCESS_CODE?: string } = {
+        ...(body.keys || {}),
+      };
 
-    if (body.envText) {
-      for (const rawLine of body.envText.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        const eq = line.indexOf('=');
-        if (eq === -1) continue;
-        const key = line.slice(0, eq).trim().replace(/^export\s+/, '');
-        const val = line
-          .slice(eq + 1)
-          .trim()
-          .replace(/^['"]|['"]$/g, '');
-        if (!val) continue;
-        if (
-          key === 'OPENAI_API_KEY' ||
-          key === 'ANTHROPIC_API_KEY' ||
-          key === 'FISH_API_KEY' ||
-          key === 'QWEN_API_KEY' ||
-          key === 'TALKINGAVATAR_API_KEY'
-        ) {
-          parsed[key] = val;
-        } else if (key === 'TALKING_AVATAR_API_KEY') {
-          parsed.TALKINGAVATAR_API_KEY = val;
+      if (body.envText) {
+        for (const rawLine of body.envText.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith('#')) continue;
+          const eq = line.indexOf('=');
+          if (eq === -1) continue;
+          const key = line.slice(0, eq).trim().replace(/^export\s+/, '');
+          const val = line
+            .slice(eq + 1)
+            .trim()
+            .replace(/^['"]|['"]$/g, '');
+          if (!val) continue;
+          if (
+            key === 'OPENAI_API_KEY' ||
+            key === 'ANTHROPIC_API_KEY' ||
+            key === 'FISH_API_KEY' ||
+            key === 'QWEN_API_KEY' ||
+            key === 'TALKINGAVATAR_API_KEY' ||
+            key === 'DEVELOPER_ACCESS_CODE'
+          ) {
+            parsed[key] = val;
+          } else if (key === 'TALKING_AVATAR_API_KEY') {
+            parsed.TALKINGAVATAR_API_KEY = val;
+          }
         }
       }
-    }
 
-    await saveEncryptedRuntimeKeys(parsed);
-    res.json({
-      ok: true,
-      providers: getProviderAvailabilitySummary(),
-    });
+      const saved = await saveEncryptedRuntimeKeys(parsed, {
+        resetSpendBaseline: body.resetSpendBaseline ?? false,
+      });
+
+      const verificationResults: Record<string, { ok: boolean; detail: string }> = {};
+      if (body.verifyKeys) {
+        const checks: Array<Promise<void>> = [];
+        if (parsed.FISH_API_KEY?.trim()) {
+          checks.push(
+            fetch('https://api.fish.audio/wallet/self/api-credit', {
+              headers: { Authorization: `Bearer ${parsed.FISH_API_KEY.trim()}` },
+            })
+              .then(async (r) => {
+                if (r.ok) {
+                  const data = (await r.json().catch(() => ({}))) as { credit?: string | number };
+                  verificationResults.FISH_API_KEY = {
+                    ok: true,
+                    detail:
+                      data?.credit !== undefined
+                        ? `Verified HTTP 200 ($${Number(data.credit).toFixed(2)} credit)`
+                        : 'Verified HTTP 200',
+                  };
+                } else {
+                  verificationResults.FISH_API_KEY = {
+                    ok: false,
+                    detail: `HTTP ${r.status} rejected`,
+                  };
+                }
+              })
+              .catch((e) => {
+                verificationResults.FISH_API_KEY = {
+                  ok: false,
+                  detail: e instanceof Error ? e.message : 'Network error',
+                };
+              })
+          );
+        }
+        if (parsed.OPENAI_API_KEY?.trim()) {
+          checks.push(
+            fetch('https://api.openai.com/v1/models', {
+              headers: { Authorization: `Bearer ${parsed.OPENAI_API_KEY.trim()}` },
+            })
+              .then((r) => {
+                verificationResults.OPENAI_API_KEY = r.ok
+                  ? { ok: true, detail: 'Verified HTTP 200' }
+                  : { ok: false, detail: `HTTP ${r.status} rejected` };
+              })
+              .catch((e) => {
+                verificationResults.OPENAI_API_KEY = {
+                  ok: false,
+                  detail: e instanceof Error ? e.message : 'Network error',
+                };
+              })
+          );
+        }
+        if (parsed.ANTHROPIC_API_KEY?.trim()) {
+          checks.push(
+            fetch('https://api.anthropic.com/v1/models', {
+              headers: {
+                'x-api-key': parsed.ANTHROPIC_API_KEY.trim(),
+                'anthropic-version': '2023-06-01',
+              },
+            })
+              .then((r) => {
+                verificationResults.ANTHROPIC_API_KEY = r.ok
+                  ? { ok: true, detail: 'Verified HTTP 200' }
+                  : { ok: false, detail: `HTTP ${r.status} rejected` };
+              })
+              .catch((e) => {
+                verificationResults.ANTHROPIC_API_KEY = {
+                  ok: false,
+                  detail: e instanceof Error ? e.message : 'Network error',
+                };
+              })
+          );
+        }
+        await Promise.all(checks);
+      }
+
+      const [usage, vaultStatus] = await Promise.all([
+        getUsageSummary(),
+        getVaultRotationStatus(),
+      ]);
+
+      res.json({
+        ok: true,
+        updatedProviders: saved.updatedProviders,
+        verificationResults,
+        vaultStatus,
+        usage,
+        providers: getProviderAvailabilitySummary(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/vault/reset-usage-baseline', async (_req, res, next) => {
+    try {
+      const out = await resetUsageSpendBaseline();
+      const [usage, vaultStatus] = await Promise.all([
+        getUsageSummary(),
+        getVaultRotationStatus(),
+      ]);
+      res.json({ ok: true, baselineStartedAt: out.baselineStartedAt, usage, vaultStatus });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==========================================================================
+  // DEVELOPER DEBUG MODE ROUTES (Strictly Sealed From Ordinary Players!)
+  // ==========================================================================
+  app.post('/api/dev/unlock', async (req, res, next) => {
+    try {
+      const rateKey = `dev_unlock:${req.player!.playerId}:${req.ip || 'local'}`;
+      if (!checkRateLimit(rateKey, 10)) {
+        res.status(429).json({
+          error: 'DEV_UNLOCK_RATE_LIMITED',
+          message: 'Too many Developer unlock attempts. Wait one minute before retrying.',
+        });
+        return;
+      }
+      const code = String(req.body?.developerAccessCode || req.body?.developerCode || '');
+      if (!verifyDeveloperAccessCode(code)) {
+        res.status(403).json({
+          error: 'INVALID_DEVELOPER_CODE',
+          message: 'Invalid Developer Access Code.',
+        });
+        return;
+      }
+      const devToken = issueDeveloperSessionToken(req.player!.playerId);
+      res.setHeader(
+        'Set-Cookie',
+        `court_dev_session=${encodeURIComponent(devToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`
+      );
+      res.json({
+        ok: true,
+        developerAuthorized: true,
+        devSessionToken: devToken,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/dev/lock', (_req, res) => {
+    res.setHeader(
+      'Set-Cookie',
+      'court_dev_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
+    );
+    res.json({ ok: true, developerAuthorized: false });
+  });
+
+  app.get('/api/dev/cases/:caseId/inspect', requireDeveloperSession, async (req, res, next) => {
+    try {
+      const caseId = String(req.params.caseId || '');
+      const c = await defaultCourtEngine.getCase(caseId);
+      if (!c) {
+        res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      const bundle = await buildDeveloperCaseInspectionBundle({
+        casePublic: c,
+        truthVault: defaultTruthVault,
+        verifiedDeveloperMode: true,
+      });
+      res.json({ inspection: bundle });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/dev/usage', requireDeveloperSession, async (req, res, next) => {
+    try {
+      const caseId = typeof req.query.caseId === 'string' ? req.query.caseId : undefined;
+      const telemetry = await getDetailedUsageTelemetry(caseId);
+      res.json({ usageTelemetry: telemetry });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Umpire New Game Compilation Routes (Section 3.0)

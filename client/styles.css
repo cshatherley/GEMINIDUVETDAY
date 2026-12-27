@@ -938,6 +938,171 @@ select {
   }
 }
 
+/* ==========================================================================
+   POST-CASE PERFORMANCE SCORECARD & PERSISTENT DEVELOPER BENCH INSPECTOR
+   ========================================================================== */
+.score-hero-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+  margin-bottom: 0.9rem;
+}
+
+@media (min-width: 640px) {
+  .score-hero-grid {
+    grid-template-columns: 165px minmax(0, 1fr);
+    align-items: center;
+  }
+}
+
+.score-crest-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0.85rem;
+  border-radius: var(--radius-md);
+  background: linear-gradient(180deg, rgba(212, 165, 89, 0.16), rgba(20, 15, 11, 0.9));
+  border: 1.5px solid var(--accent-brass);
+  text-align: center;
+}
+
+.score-number-big {
+  font-family: var(--font-serif);
+  font-size: 2.75rem;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--accent-brass-strong);
+}
+
+.dim-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  margin: 0.35rem 0;
+}
+
+.dim-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, hsl(38, 52%, 48%), hsl(158, 42%, 45%));
+}
+
+.dev-debug-shell {
+  margin: 0.5rem 0.65rem 0.5rem;
+  border: 1.5px solid hsl(204, 62%, 48%);
+  border-radius: var(--radius-md);
+  background: hsl(220, 22%, 10%);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  max-width: calc(100vw - 1.3rem);
+}
+
+@media (min-width: 1024px) {
+  .dev-debug-shell {
+    max-width: 1340px;
+    margin: 0.7rem auto;
+  }
+}
+
+.dev-debug-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding: 0.55rem 0.75rem;
+  background: linear-gradient(90deg, hsla(208, 56%, 24%, 0.75), hsla(220, 25%, 14%, 0.95));
+  border-bottom: 1px solid hsla(204, 60%, 62%, 0.25);
+}
+
+.dev-debug-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0.45rem 0.75rem;
+  background: hsla(220, 24%, 8%, 0.85);
+  border-bottom: 1px solid hsla(204, 50%, 60%, 0.18);
+}
+
+.dev-subtab-btn {
+  min-height: 38px;
+  padding: 0.3rem 0.65rem;
+  border-radius: 5px;
+  border: 1px solid hsla(204, 40%, 65%, 0.25);
+  background: hsla(220, 20%, 15%, 0.9);
+  color: hsl(210, 25%, 82%);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dev-subtab-btn.active {
+  background: hsl(204, 62%, 38%);
+  color: #ffffff;
+  border-color: hsl(204, 78%, 68%);
+}
+
+.dev-debug-body {
+  padding: 0.75rem;
+  max-height: 56dvh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  font-size: 0.86rem;
+}
+
+.dev-terminal-pre {
+  margin: 0;
+  padding: 0.65rem;
+  border-radius: var(--radius-sm);
+  background: hsl(222, 28%, 7%);
+  border: 1px solid hsla(204, 45%, 60%, 0.24);
+  color: hsl(195, 35%, 86%);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.dev-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 0.45rem;
+  margin-bottom: 0.75rem;
+}
+
+.dev-stat-box {
+  padding: 0.5rem 0.6rem;
+  border-radius: var(--radius-sm);
+  background: hsla(220, 20%, 15%, 0.85);
+  border: 1px solid hsla(204, 35%, 60%, 0.2);
+}
+
+.badge-dev-lie {
+  background: hsla(39, 75%, 48%, 0.22);
+  color: hsl(42, 92%, 76%);
+  border-color: hsla(39, 80%, 58%, 0.5);
+}
+
+.badge-dev-mistake {
+  background: hsla(204, 70%, 48%, 0.22);
+  color: hsl(202, 90%, 78%);
+  border-color: hsla(204, 75%, 58%, 0.5);
+}
+
+.badge-dev-bug {
+  background: hsla(356, 78%, 46%, 0.3);
+  color: hsl(356, 95%, 84%);
+  border-color: hsl(356, 82%, 62%);
+  font-weight: 700;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
