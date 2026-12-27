@@ -374,6 +374,7 @@ export interface PostVerdictRevealPublic {
 
 export interface CasePublic {
   caseId: string;
+  caseReferenceCode?: string; // Deterministic human-readable Docket Ref e.g. ALB-7K4M-9P2X
   caseNumberForPlayer: number;
   isGuidedTutorial: boolean;
   isReplayMode: boolean;
@@ -466,6 +467,7 @@ export interface UmpireJobStatusPublic {
 
 export interface CaseHistoryEntryPublic {
   caseId: string;
+  caseReferenceCode: string; // Human-readable recovery code e.g. ALB-7K4M-9P2X
   caseNumberForPlayer: number;
   caseTitle: string;
   indictmentCharge: string;
@@ -478,6 +480,18 @@ export interface CaseHistoryEntryPublic {
   verdictVsTruthOutcome?: PostVerdictRevealPublic['verdictVsTruthOutcome'];
   consultationsUsed: number;
   exhibitsAdmittedCount: number;
+  readDocsCount: number;
+  totalDocsCount: number;
+  pinnedNotesCount: number;
+  preparedQuestionsCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PlayerAccountSummaryPublic {
+  playerId: string;
+  accountMode: 'PRIMARY_CHAMBERS' | 'COUNSEL_HANDLE' | 'FIREBASE_AUTH' | 'DEVICE_SESSION';
+  displayLabel: string; // e.g. "Primary Chambers Counsel" or "@ChrisKC"
+  handle?: string;
+  syncedAcrossDevices: boolean;
 }

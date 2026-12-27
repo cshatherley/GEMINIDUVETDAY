@@ -1257,6 +1257,74 @@ select {
   background: hsla(356, 42%, 18%, 0.25);
 }
 
+/* ==========================================================================
+   PERSISTENT CROSS-DEVICE CHAMBERS CASE LIBRARY
+   ========================================================================== */
+.library-account-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.55rem 0.75rem;
+  margin-bottom: 0.7rem;
+  border-radius: var(--radius-sm);
+  background: hsla(28, 22%, 13%, 0.92);
+  border: 1px solid hsla(38, 52%, 52%, 0.36);
+}
+
+.library-nav-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.4rem;
+  margin-bottom: 0.75rem;
+}
+
+.library-nav-tab {
+  min-height: 46px;
+  padding: 0.4rem 0.4rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: hsla(26, 20%, 12%, 0.92);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.2;
+  text-align: center;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.12rem;
+}
+
+.library-nav-tab.active {
+  background: hsla(38, 62%, 44%, 0.24);
+  border-color: var(--accent-brass);
+  color: var(--accent-brass-strong);
+  font-weight: 700;
+}
+
+.docket-ref-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  border: 1px dashed hsla(38, 62%, 58%, 0.55);
+  background: hsla(36, 30%, 16%, 0.65);
+  color: var(--accent-brass-strong);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.docket-ref-pill:hover {
+  border-style: solid;
+  background: hsla(36, 42%, 22%, 0.85);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

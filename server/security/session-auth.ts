@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
 import type { DetailedUsageTelemetry, UsageBucketBreakdown } from '../../src/shared/dev-types.js';
+import type { PlayerAccountSummaryPublic } from '../../src/shared/types.js';
 import { SERVER_CONFIG, setRuntimeVaultKeys, type ProviderRuntimeOverrides } from '../config.js';
 import { DomainRepository } from '../storage/store.js';
 
@@ -29,6 +30,7 @@ export interface AuthenticatedPlayer {
   playerId: string;
   authMode: 'SIGNED_SESSION' | 'PASSCODE_VERIFIED' | 'FIREBASE_AUTH';
   email?: string;
+  accountHandle?: string;
   isDeveloperAuthorized?: boolean;
 }
 
@@ -40,10 +42,15 @@ declare global {
   }
 }
 
-export function issueSignedSessionToken(playerId: string, passcodeVerified: boolean): string {
+export function issueSignedSessionToken(
+  playerId: string,
+  passcodeVerified: boolean,
+  accountHandle?: string
+): string {
   const payload = JSON.stringify({
     pid: playerId,
     pcv: passcodeVerified,
+    hdl: accountHandle || undefined,
     iat: Date.now(),
   });
   const b64 = Buffer.from(payload, 'utf8').toString('base64url');
@@ -53,7 +60,7 @@ export function issueSignedSessionToken(playerId: string, passcodeVerified: bool
 
 export function verifySignedSessionToken(
   token: string | undefined
-): { playerId: string; passcodeVerified: boolean } | null {
+): { playerId: string; passcodeVerified: boolean; accountHandle?: string } | null {
   if (!token || !token.includes('.')) return null;
   const [b64, sig] = token.split('.');
   if (!b64 || !sig) return null;
@@ -66,10 +73,238 @@ export function verifySignedSessionToken(
     if (typeof parsed?.pid !== 'string' || !/^[a-zA-Z0-9_-]{8,64}$/.test(parsed.pid)) {
       return null;
     }
-    return { playerId: parsed.pid, passcodeVerified: Boolean(parsed.pcv) };
+    return {
+      playerId: parsed.pid,
+      passcodeVerified: Boolean(parsed.pcv),
+      accountHandle: typeof parsed.hdl === 'string' ? parsed.hdl : undefined,
+    };
   } catch {
     return null;
   }
+}
+
+// ============================================================================
+// Cross-Device Chambers Account Identity & Docket Reference Recovery Codes
+// ============================================================================
+const DOCKET_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 unambiguous chars (no 0/O/1/I)
+
+export function computeCaseReferenceCode(caseId: string): string {
+  const digest = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`docket-ref-v1:${caseId}`)
+    .digest();
+  // Encode 40 bits (5 bytes) -> 8 Base32 chars: ALB-XXXX-XXXX
+  const bits =
+    (BigInt(digest[0]!) << 32n) |
+    (BigInt(digest[1]!) << 24n) |
+    (BigInt(digest[2]!) << 16n) |
+    (BigInt(digest[3]!) << 8n) |
+    BigInt(digest[4]!);
+  let chars = '';
+  for (let i = 7; i >= 0; i -= 1) {
+    const idx = Number((bits >> BigInt(i * 5)) & 31n);
+    chars += DOCKET_ALPHABET[idx]!;
+  }
+  return `ALB-${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
+}
+
+export function normalizeCaseReferenceCode(raw: string): string | null {
+  const cleaned = String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  const body = cleaned.startsWith('ALB') ? cleaned.slice(3) : cleaned;
+  if (body.length !== 8) return null;
+  for (const ch of body) {
+    if (!DOCKET_ALPHABET.includes(ch)) return null;
+  }
+  return `ALB-${body.slice(0, 4)}-${body.slice(4, 8)}`;
+}
+
+export function getPrimaryChambersPlayerId(): string {
+  const seed = SERVER_CONFIG.accessPasscode || 'default-local-chambers';
+  const hash = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`primary-chambers-owner-v1:${seed}`)
+    .digest('hex')
+    .slice(0, 20);
+  return `chambers_${hash}`;
+}
+
+export function isPrimaryChambersPlayerId(playerId: string): boolean {
+  return Boolean(SERVER_CONFIG.accessPasscode) && playerId === getPrimaryChambersPlayerId();
+}
+
+export function isLegacyDeviceCounselPlayerId(playerId: string): boolean {
+  return /^counsel_[0-9a-f]{16,32}$/i.test(playerId);
+}
+
+interface PlayerAccountRecord {
+  id: string; // accountId (`acct_<20hex>`)
+  accountId: string;
+  handleDisplay: string;
+  handleNormalized: string;
+  pinSaltHex: string;
+  pinScryptHex: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface PlayerCaseLinksRecord {
+  id: string; // playerId (`chambers_...`, `acct_...`, `fb_...`, or `counsel_...`)
+  linkedCaseIds: string[];
+  updatedAt: string;
+}
+
+const playerAccountsRepo = new DomainRepository<PlayerAccountRecord>('player_accounts');
+const playerCaseLinksRepo = new DomainRepository<PlayerCaseLinksRecord>('player_account_links');
+
+export function deriveCounselAccountId(handle: string): {
+  accountId: string;
+  handleDisplay: string;
+  handleNormalized: string;
+} {
+  const trimmed = String(handle || '').trim().replace(/^@+/, '');
+  if (!/^[a-zA-Z0-9._-]{3,28}$/.test(trimmed)) {
+    throw new Error(
+      'Counsel Handle must be 3–28 characters using letters, numbers, dots, hyphens, or underscores.'
+    );
+  }
+  const handleNormalized = trimmed.toLowerCase();
+  const hash = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`counsel-handle-v1:${handleNormalized}`)
+    .digest('hex')
+    .slice(0, 20);
+  return {
+    accountId: `acct_${hash}`,
+    handleDisplay: trimmed,
+    handleNormalized,
+  };
+}
+
+export async function signInOrCreateCounselAccount(params: {
+  handle: string;
+  passphrase: string;
+}): Promise<{
+  accountId: string;
+  handleDisplay: string;
+  createdNew: boolean;
+}> {
+  const { accountId, handleDisplay, handleNormalized } = deriveCounselAccountId(params.handle);
+  const passphrase = String(params.passphrase || '').trim();
+  if (passphrase.length < 4 || passphrase.length > 64) {
+    throw new Error('Counsel Passphrase/PIN must be between 4 and 64 characters.');
+  }
+
+  const existing = await playerAccountsRepo.get(accountId);
+  if (existing) {
+    const salt = Buffer.from(existing.pinSaltHex, 'hex');
+    const candidate = crypto.scryptSync(passphrase, salt, 32);
+    const expected = Buffer.from(existing.pinScryptHex, 'hex');
+    if (candidate.length !== expected.length || !crypto.timingSafeEqual(candidate, expected)) {
+      const err = new Error('Incorrect passphrase for that Counsel Handle.');
+      (err as Error & { code?: string }).code = 'INVALID_COUNSEL_CREDENTIALS';
+      throw err;
+    }
+    return {
+      accountId: existing.accountId,
+      handleDisplay: existing.handleDisplay,
+      createdNew: false,
+    };
+  }
+
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(passphrase, salt, 32);
+  const now = new Date().toISOString();
+  await playerAccountsRepo.put(accountId, {
+    id: accountId,
+    accountId,
+    handleDisplay,
+    handleNormalized,
+    pinSaltHex: salt.toString('hex'),
+    pinScryptHex: derived.toString('hex'),
+    createdAt: now,
+    updatedAt: now,
+  });
+  return { accountId, handleDisplay, createdNew: true };
+}
+
+export async function linkCaseIdsToPlayerAccount(
+  playerId: string,
+  caseIds: string[]
+): Promise<string[]> {
+  const cleanIds = caseIds.filter((id) => id && !id.startsWith('qa_fixture_only_'));
+  if (cleanIds.length === 0) {
+    const curr = await playerCaseLinksRepo.get(playerId);
+    return curr?.linkedCaseIds || [];
+  }
+  return playerCaseLinksRepo.transact(playerId, (curr) => {
+    const merged = Array.from(new Set([...(curr?.linkedCaseIds || []), ...cleanIds]));
+    const next: PlayerCaseLinksRecord = {
+      id: playerId,
+      linkedCaseIds: merged,
+      updatedAt: new Date().toISOString(),
+    };
+    return { next, result: merged };
+  });
+}
+
+export async function getLinkedCaseIdsForPlayer(playerId: string): Promise<Set<string>> {
+  const rec = await playerCaseLinksRepo.get(playerId);
+  return new Set(rec?.linkedCaseIds || []);
+}
+
+export function doesOwnerMatchPlayerAccount(
+  ownerPlayerId: string | undefined,
+  activePlayerId: string
+): boolean {
+  if (ownerPlayerId === activePlayerId) return true;
+  // In a passcode-protected Chambers deployment, pre-M12 browser-local `counsel_<hex>` briefs
+  // automatically unify under the Primary Chambers Account across phone, PC, and domain aliases!
+  if (isPrimaryChambersPlayerId(activePlayerId)) {
+    if (!ownerPlayerId || isLegacyDeviceCounselPlayerId(ownerPlayerId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function buildPlayerAccountSummary(
+  player: AuthenticatedPlayer
+): Promise<PlayerAccountSummaryPublic> {
+  if (player.authMode === 'FIREBASE_AUTH') {
+    return {
+      playerId: player.playerId,
+      accountMode: 'FIREBASE_AUTH',
+      displayLabel: player.email || 'Signed-In Counsel',
+      syncedAcrossDevices: true,
+    };
+  }
+  if (player.playerId.startsWith('acct_')) {
+    const acc = await playerAccountsRepo.get(player.playerId);
+    const handle = acc?.handleDisplay || player.accountHandle || 'Counsel';
+    return {
+      playerId: player.playerId,
+      accountMode: 'COUNSEL_HANDLE',
+      displayLabel: `@${handle}`,
+      handle,
+      syncedAcrossDevices: true,
+    };
+  }
+  if (isPrimaryChambersPlayerId(player.playerId)) {
+    return {
+      playerId: player.playerId,
+      accountMode: 'PRIMARY_CHAMBERS',
+      displayLabel: 'Primary Chambers Counsel',
+      syncedAcrossDevices: true,
+    };
+  }
+  return {
+    playerId: player.playerId,
+    accountMode: 'DEVICE_SESSION',
+    displayLabel: 'This Browser Only (Sign In to Sync)',
+    syncedAcrossDevices: false,
+  };
 }
 
 // ============================================================================
@@ -238,16 +473,43 @@ export async function authenticateRequest(
     }
 
     if (!verified) {
-      const freshPlayerId = `counsel_${crypto.randomBytes(12).toString('hex')}`;
-      const token = issueSignedSessionToken(freshPlayerId, passcodeMatches || !passcodeRequired);
+      const targetPlayerId = passcodeRequired
+        ? getPrimaryChambersPlayerId()
+        : `counsel_${crypto.randomBytes(12).toString('hex')}`;
+      const token = issueSignedSessionToken(
+        targetPlayerId,
+        passcodeMatches || !passcodeRequired
+      );
       res.setHeader(
         'Set-Cookie',
         `court_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`
       );
       res.setHeader('X-Court-Session-Issued', token);
-      verified = { playerId: freshPlayerId, passcodeVerified: passcodeMatches || !passcodeRequired };
+      verified = {
+        playerId: targetPlayerId,
+        passcodeVerified: passcodeMatches || !passcodeRequired,
+      };
+    } else if (
+      passcodeRequired &&
+      (verified.passcodeVerified || passcodeMatches) &&
+      isLegacyDeviceCounselPlayerId(verified.playerId)
+    ) {
+      // Automatically upgrade pre-M12 browser-local `counsel_<hex>` sessions (both phone & PC!)
+      // to the shared Primary Chambers Account so active cases appear across all devices immediately!
+      const primaryId = getPrimaryChambersPlayerId();
+      const upgraded = issueSignedSessionToken(primaryId, true);
+      res.setHeader(
+        'Set-Cookie',
+        `court_session=${encodeURIComponent(upgraded)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`
+      );
+      res.setHeader('X-Court-Session-Issued', upgraded);
+      verified = { playerId: primaryId, passcodeVerified: true };
     } else if (passcodeMatches && !verified.passcodeVerified) {
-      const upgraded = issueSignedSessionToken(verified.playerId, true);
+      const upgraded = issueSignedSessionToken(
+        verified.playerId,
+        true,
+        verified.accountHandle
+      );
       res.setHeader(
         'Set-Cookie',
         `court_session=${encodeURIComponent(upgraded)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`
@@ -268,6 +530,7 @@ export async function authenticateRequest(
     req.player = {
       playerId: verified.playerId,
       authMode: passcodeRequired ? 'PASSCODE_VERIFIED' : 'SIGNED_SESSION',
+      accountHandle: verified.accountHandle,
       isDeveloperAuthorized: isDeveloperRequest(req),
     };
     next();

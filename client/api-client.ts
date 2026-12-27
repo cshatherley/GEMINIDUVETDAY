@@ -14,6 +14,7 @@ import type {
 import type {
   CaseHistoryEntryPublic,
   CasePublic,
+  PlayerAccountSummaryPublic,
   PostVerdictRevealPublic,
   UmpireJobStatusPublic,
   VerdictLockedPublic,
@@ -193,6 +194,7 @@ export const apiClient = {
     return requestJson<{
       playerId: string;
       authMode: string;
+      account?: PlayerAccountSummaryPublic;
       developerAuthorized?: boolean;
       defaultEngine?: VoiceReasoningEngine;
       providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
@@ -202,6 +204,49 @@ export const apiClient = {
       history: CaseHistoryEntryPublic[];
       usage: SessionUsageSummaryPublic;
     }>('/api/session');
+  },
+
+  signInCounselAccount(params: {
+    handle: string;
+    passphrase: string;
+    adoptCurrentBrowserCases?: boolean;
+  }) {
+    return requestJson<{
+      ok: boolean;
+      createdNew: boolean;
+      sessionToken: string;
+      account: PlayerAccountSummaryPublic;
+      activeJob: UmpireJobStatusPublic | null;
+      history: CaseHistoryEntryPublic[];
+    }>('/api/account/signin', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  signOutCounselAccount() {
+    return requestJson<{
+      ok: boolean;
+      sessionToken: string;
+      account: PlayerAccountSummaryPublic;
+      activeJob: UmpireJobStatusPublic | null;
+      history: CaseHistoryEntryPublic[];
+    }>('/api/account/signout', {
+      method: 'POST',
+    });
+  },
+
+  recoverCaseByReference(referenceCode: string) {
+    return requestJson<{
+      ok: boolean;
+      caseReferenceCode: string;
+      caseData: CasePublic;
+      history: CaseHistoryEntryPublic[];
+      guidedPrompt: GuidedPromptInfo | null;
+    }>('/api/cases/recover-by-reference', {
+      method: 'POST',
+      body: JSON.stringify({ referenceCode }),
+    });
   },
 
   configureVault(params: {

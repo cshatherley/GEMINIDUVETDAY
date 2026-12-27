@@ -23,6 +23,7 @@ import type {
   EvidenceCategory,
   EvidenceItemPublic,
   LiveWitnessNoteEntry,
+  PlayerAccountSummaryPublic,
   PostVerdictRevealPublic,
   UmpireJobStatusPublic,
   VoiceReasoningEngine,
@@ -37,11 +38,17 @@ import {
   setSavedDevToken,
   setSavedEngineMode,
   setSavedPasscode,
+  setSavedSessionToken,
   type GuidedPromptInfo,
   type SessionUsageSummaryPublic,
   type VaultRotationStatusPublic,
 } from './api-client.js';
 import { CourtAudioAndAvatarController } from './audio-engine.js';
+import {
+  renderCounselAccountModal,
+  renderPersistentCaseLibrary,
+  type CaseLibraryTab,
+} from './case-library-ui.js';
 import {
   renderInterviewScratchpadPanel,
   type ScratchpadSubTab,
@@ -62,6 +69,12 @@ interface AppState {
   toastTone: 'INFO' | 'WARN' | 'SUCCESS';
   passcodeRequired: boolean;
   passcodeUnlocked: boolean;
+
+  account: PlayerAccountSummaryPublic | null;
+  libraryTab: CaseLibraryTab;
+  libraryTabManuallySelected: boolean;
+  recoverDrawerOpen: boolean;
+  recoverCodeDraft: string;
 
   providers: Record<string, { configured: boolean; pinnedModel?: string; notes?: string }>;
   vaultStatus: VaultRotationStatusPublic | null;
@@ -146,6 +159,7 @@ interface AppState {
     | 'RULES'
     | 'SETTINGS'
     | 'PASSCODE'
+    | 'COUNSEL_ACCOUNT'
     | 'TENDER_EXHIBIT'
     | 'RAISE_OBJECTION'
     | 'CONFIRM_CONSULTATION'
@@ -173,6 +187,13 @@ const state: AppState = {
   toastTone: 'INFO',
   passcodeRequired: false,
   passcodeUnlocked: true,
+
+  account: null,
+  libraryTab: 'RESUME',
+  libraryTabManuallySelected: false,
+  recoverDrawerOpen: false,
+  recoverCodeDraft: '',
+
   providers: {},
   vaultStatus: null,
   usageSummary: null,
@@ -245,6 +266,12 @@ const state: AppState = {
 
   activeModal: null,
 };
+
+function syncDefaultLibraryTab(): void {
+  if (state.libraryTabManuallySelected) return;
+  const hasActive = state.history.some((h) => !h.verdictOutcome);
+  state.libraryTab = hasActive ? 'RESUME' : 'NEW_CASE';
+}
 
 function esc(s: string | undefined | null): string {
   return String(s ?? '')
@@ -344,6 +371,7 @@ async function bootstrap(): Promise<void> {
 
     const sess = await apiClient.getSession();
     state.passcodeUnlocked = true;
+    state.account = sess.account || null;
     state.providers = sess.providers;
     state.vaultStatus = sess.vaultStatus || null;
     state.usageSummary = sess.usage || null;
@@ -355,6 +383,7 @@ async function bootstrap(): Promise<void> {
     state.rules = sess.rules;
     state.history = sess.history;
     state.activeJob = sess.activeJob;
+    syncDefaultLibraryTab();
 
     // Convenience `?dev=1` query shortcut opens Audio & Vault / Developer Bench unlock modal
     if (window.location.search.includes('dev=1') && !state.devAuthorized) {
@@ -426,7 +455,9 @@ function startJobPolling(jobId: string): void {
             });
           }
           const sess = await apiClient.getSession();
+          state.account = sess.account || state.account;
           state.history = sess.history;
+          syncDefaultLibraryTab();
         }
       }
       render();
@@ -504,9 +535,6 @@ function getDisplayCharacter(c: CasePublic) {
    ========================================================================== */
 
 function renderArrivalView(): string {
-  const resumable = state.history.find((h) => !h.verdictOutcome);
-  const archived = state.history;
-
   return `
     <main class="arrival-hero">
       <header class="arrival-topbar">
@@ -548,111 +576,16 @@ function renderArrivalView(): string {
             : ''
         }
 
-        ${
-          state.activeJob && state.activeJob.stage !== 'CANCELLED'
-            ? `
-          <div class="chamber-card" style="border-color:var(--accent-brass);">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;">
-              <span class="badge badge-brass">${
-                state.activeJob.stage === 'READY' ? 'Fresh Brief Sealed' : 'Umpire Compiling'
-              }</span>
-              <span style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-muted);">${state.activeJob.progressPercent}%</span>
-            </div>
-            <p style="margin:0.35rem 0 0.75rem;font-weight:600;">${esc(state.activeJob.statusHeadline)}</p>
-            ${
-              state.activeJob.stage === 'READY' && state.activeJob.readyCaseId
-                ? `<button id="btn-start-ready-job" data-case-id="${esc(state.activeJob.readyCaseId)}" class="btn btn-brass btn-block" type="button">Break Ribbon &amp; Start Compiled Case</button>`
-                : `<button id="btn-view-compile-desk" class="btn btn-brass btn-block" type="button">View Umpire Preparation Desk</button>`
-            }
-          </div>
-        `
-            : ''
-        }
-
-        <div class="chamber-card">
-          <h2 style="font-size:1.35rem;margin-bottom:0.3rem;">Commission a Fresh Case</h2>
-          <p style="margin:0 0 0.6rem;font-size:0.9rem;color:var(--text-secondary);">
-            ${
-              state.history.length === 0
-                ? 'Your first brief is a freshly compiled Guided Apprenticeship with full Senior Clerk coaching.'
-                : 'Dispatches the Umpire to construct a brand-new factual ledger, dossier, visual exhibits & live witness cast (~3–10 mins).'
-            }
-          </p>
-          <div class="role-selector-row" role="group" aria-label="Preferred Counsel Role">
-            <button type="button" class="role-chip ${state.selectedNewGameRole === 'AUTO' ? 'active' : ''}" data-role-pick="AUTO">Balanced Auto</button>
-            <button type="button" class="role-chip ${state.selectedNewGameRole === 'DEFENCE' ? 'active' : ''}" data-role-pick="DEFENCE">Defence Counsel</button>
-            <button type="button" class="role-chip ${state.selectedNewGameRole === 'PROSECUTION' ? 'active' : ''}" data-role-pick="PROSECUTION">Crown Counsel</button>
-          </div>
-          <div style="margin:0.55rem 0 0.65rem;">
-            <div style="font-family:var(--font-mono);font-size:0.72rem;color:var(--text-muted);margin-bottom:0.3rem;">
-              LIVE VOICE &amp; REASONING ENGINE
-            </div>
-            <div class="role-selector-row" role="group" aria-label="Live Voice and Reasoning Engine">
-              <button type="button" class="role-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE">Fish Live 3 + Claude</button>
-              <button type="button" class="role-chip ${state.selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE">OpenAI GPT-Live-1.1</button>
-            </div>
-          </div>
-          <button id="btn-new-game" class="btn btn-brass btn-block" type="button">
-            New Game — Dispatch Umpire Compiler
-          </button>
-        </div>
-
-        ${
-          resumable
-            ? `
-          <div class="chamber-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
-              <span class="badge">In-Progress Brief</span>
-              <span class="badge badge-brass">${esc(resumable.playerRole)}</span>
-            </div>
-            <h3 style="font-size:1.2rem;margin-bottom:0.25rem;">${esc(resumable.caseTitle)}</h3>
-            <p style="margin:0 0 0.7rem;font-size:0.88rem;color:var(--text-secondary);">${esc(resumable.indictmentCharge)} · ${esc(STAGE_LABELS[resumable.currentStage])}</p>
-            <button class="btn btn-block" type="button" data-open-case="${esc(resumable.caseId)}" id="btn-resume-case">
-              Resume Case
-            </button>
-          </div>
-        `
-            : ''
-        }
-
-        ${
-          archived.length > 0
-            ? `
-          <div class="chamber-card">
-            <h3 style="font-size:1.15rem;margin-bottom:0.55rem;">Chambers Case Archive &amp; Rehearsal Replay</h3>
-            <div style="display:flex;flex-direction:column;gap:0.55rem;">
-              ${archived
-                .slice(0, 8)
-                .map(
-                  (item) => `
-                <div style="padding:0.65rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--bg-panel);">
-                  <div style="display:flex;justify-content:space-between;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.25rem;">
-                    <strong>${esc(item.caseTitle)}</strong>
-                    <div style="display:flex;gap:0.3rem;">
-                      ${item.isReplayMode ? `<span class="badge badge-crimson">REPLAY</span>` : ''}
-                      <span class="badge">${esc(item.playerRole)}</span>
-                      ${
-                        item.verdictOutcome
-                          ? `<span class="badge ${item.playerSucceeded ? 'badge-admitted' : 'badge-excluded'}">${esc(item.verdictOutcome)}</span>`
-                          : ''
-                      }
-                    </div>
-                  </div>
-                  <div style="font-size:0.82rem;color:var(--text-muted);margin-bottom:0.5rem;">${esc(item.indictmentCharge)}</div>
-                  <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
-                    <button type="button" class="btn btn-compact" data-open-case="${esc(item.caseId)}">Open Record</button>
-                    <button type="button" class="btn btn-compact" data-replay-case="${esc(item.caseId)}" data-replay-role="${esc(item.playerRole)}">Replay Frozen Snapshot</button>
-                    <button type="button" class="btn btn-compact" data-replay-case="${esc(item.caseId)}" data-replay-role="${item.playerRole === 'DEFENCE' ? 'PROSECUTION' : 'DEFENCE'}">Replay as ${item.playerRole === 'DEFENCE' ? 'Crown' : 'Defence'}</button>
-                  </div>
-                </div>
-              `
-                )
-                .join('')}
-            </div>
-          </div>
-        `
-            : ''
-        }
+        ${renderPersistentCaseLibrary({
+          account: state.account,
+          history: state.history,
+          activeJob: state.activeJob,
+          activeLibraryTab: state.libraryTab,
+          recoverDrawerOpen: state.recoverDrawerOpen,
+          recoverCodeDraft: state.recoverCodeDraft,
+          selectedNewGameRole: state.selectedNewGameRole,
+          selectedEngine: state.selectedEngine,
+        })}
       </section>
 
       <footer class="fictional-footer">
@@ -1870,6 +1803,11 @@ function renderWorkspaceView(): string {
               ${c.isGuidedTutorial ? 'Guided' : `Hints ${c.hints.remainingConsultations}/3`}
             </span>
             ${
+              c.caseReferenceCode
+                ? `<button type="button" class="docket-ref-pill" data-copy-ref="${esc(c.caseReferenceCode)}" title="Tap to copy Docket Reference ID for cross-device recovery"><span>${esc(c.caseReferenceCode)}</span><span>📋</span></button>`
+                : ''
+            }
+            ${
               state.devAuthorized
                 ? `<span class="badge" style="background:hsl(204,68%,36%);color:#fff;border-color:hsl(204,80%,65%);">🛠 DEV</span>`
                 : ''
@@ -2051,6 +1989,13 @@ function renderModal(): string {
         </form>
       </div>
     `;
+  }
+
+  if (state.activeModal === 'COUNSEL_ACCOUNT') {
+    return renderCounselAccountModal({
+      account: state.account,
+      passcodeRequired: state.passcodeRequired,
+    });
   }
 
   if (state.activeModal === 'RULES') {
@@ -2285,6 +2230,9 @@ function render(): void {
     'input-scratchpad-live-note',
     'textarea-witness-freeform',
     'input-text-question',
+    'input-recover-docket-ref',
+    'input-counsel-handle',
+    'input-counsel-passphrase',
   ]);
   const activeEl = document.activeElement;
   const preserveFieldId =
@@ -2514,6 +2462,160 @@ function bindDomEvents(): void {
     };
   });
 
+  // Persistent Case Library navigation tabs (Resume Case | New Case | Completed)
+  document.querySelectorAll<HTMLElement>('[data-library-tab]').forEach((b) => {
+    b.onclick = () => {
+      const nextTab = b.dataset.libraryTab as CaseLibraryTab | undefined;
+      if (!nextTab) return;
+      state.libraryTab = nextTab;
+      state.libraryTabManuallySelected = true;
+      render();
+    };
+  });
+
+  // 1-tap copy Docket Reference ID (`ALB-XXXX-XXXX`)
+  document.querySelectorAll<HTMLElement>('[data-copy-ref]').forEach((b) => {
+    b.onclick = async (e) => {
+      e.stopPropagation();
+      const ref = b.dataset.copyRef;
+      if (!ref) return;
+      try {
+        await navigator.clipboard?.writeText(ref);
+      } catch {
+        // fallback: still show reference clearly in toast
+      }
+      showToast(
+        `Copied Docket Reference ${ref} — tap 🔑 Docket ID on any device to link this brief.`,
+        'SUCCESS'
+      );
+    };
+  });
+
+  // Toggle Docket Reference recovery drawer
+  const btnToggleRecover = document.getElementById('btn-toggle-recover-ref');
+  if (btnToggleRecover) {
+    btnToggleRecover.onclick = () => {
+      state.recoverDrawerOpen = !state.recoverDrawerOpen;
+      render();
+    };
+  }
+
+  const inputRecoverRef = document.getElementById('input-recover-docket-ref') as HTMLInputElement | null;
+  if (inputRecoverRef) {
+    inputRecoverRef.oninput = () => {
+      state.recoverCodeDraft = inputRecoverRef.value;
+    };
+  }
+
+  const formRecoverRef = document.getElementById('form-recover-docket-ref') as HTMLFormElement | null;
+  if (formRecoverRef) {
+    formRecoverRef.onsubmit = async (e) => {
+      e.preventDefault();
+      const rawCode =
+        (document.getElementById('input-recover-docket-ref') as HTMLInputElement | null)?.value.trim() ||
+        state.recoverCodeDraft.trim();
+      if (!rawCode) return;
+      state.loadingMessage = 'Locating & linking Chambers Brief…';
+      render();
+      try {
+        const out = await apiClient.recoverCaseByReference(rawCode);
+        state.history = out.history;
+        state.recoverDrawerOpen = false;
+        state.recoverCodeDraft = '';
+        state.libraryTabManuallySelected = false;
+        syncDefaultLibraryTab();
+        showToast(
+          `Linked ${out.caseData.caseTitle} (${out.caseReferenceCode}) to your Case Library.`,
+          'SUCCESS'
+        );
+        await openCaseById(out.caseData.caseId);
+      } catch (err) {
+        state.loadingMessage = null;
+        showToast(
+          err instanceof Error ? err.message : 'Could not find a brief with that Docket Reference ID',
+          'WARN'
+        );
+      }
+    };
+  }
+
+  // Open Cross-Device Counsel Account modal
+  const btnAccountModal = document.getElementById('btn-open-account-modal');
+  if (btnAccountModal) {
+    btnAccountModal.onclick = () => {
+      state.activeModal = 'COUNSEL_ACCOUNT';
+      render();
+    };
+  }
+
+  const formCounselAccount = document.getElementById('form-counsel-account-signin') as HTMLFormElement | null;
+  if (formCounselAccount) {
+    formCounselAccount.onsubmit = async (e) => {
+      e.preventDefault();
+      const handle =
+        (document.getElementById('input-counsel-handle') as HTMLInputElement | null)?.value.trim() || '';
+      const passphrase =
+        (document.getElementById('input-counsel-passphrase') as HTMLInputElement | null)?.value || '';
+      if (!handle || !passphrase) return;
+
+      state.loadingMessage = 'Syncing Cross-Device Counsel Account…';
+      render();
+      try {
+        const out = await apiClient.signInCounselAccount({
+          handle,
+          passphrase,
+          adoptCurrentBrowserCases: true,
+        });
+        if (out.sessionToken) {
+          setSavedSessionToken(out.sessionToken);
+        }
+        state.account = out.account;
+        state.history = out.history;
+        state.activeJob = out.activeJob;
+        state.libraryTabManuallySelected = false;
+        syncDefaultLibraryTab();
+        state.activeModal = null;
+        showToast(
+          out.createdNew
+            ? `Created Counsel Account ${out.account.displayLabel} — synced across devices.`
+            : `Signed into ${out.account.displayLabel} (${out.history.length} saved brief${out.history.length === 1 ? '' : 's'}).`,
+          'SUCCESS'
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Counsel sign-in failed', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  const btnSignOutAccount = document.getElementById('btn-signout-counsel-account');
+  if (btnSignOutAccount) {
+    btnSignOutAccount.onclick = async () => {
+      state.loadingMessage = 'Switching Chambers session…';
+      render();
+      try {
+        const out = await apiClient.signOutCounselAccount();
+        if (out.sessionToken) {
+          setSavedSessionToken(out.sessionToken);
+        }
+        state.account = out.account;
+        state.history = out.history;
+        state.activeJob = out.activeJob;
+        state.libraryTabManuallySelected = false;
+        syncDefaultLibraryTab();
+        state.activeModal = null;
+        showToast(`Switched to ${out.account.displayLabel}.`, 'INFO');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not switch account', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
   document.querySelectorAll<HTMLElement>('[data-open-case]').forEach((b) => {
     b.onclick = () => {
       const cid = b.dataset.openCase;
@@ -2531,7 +2633,9 @@ function bindDomEvents(): void {
       try {
         const replay = await apiClient.createReplay(cid, role);
         const sess = await apiClient.getSession();
+        state.account = sess.account || state.account;
         state.history = sess.history;
+        syncDefaultLibraryTab();
         await openCaseById(replay.caseId);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Replay failed', 'WARN');
@@ -2557,8 +2661,10 @@ function bindDomEvents(): void {
       await audioCtrl.stopLiveCharacterCall();
       window.location.hash = '';
       const sess = await apiClient.getSession();
+      state.account = sess.account || state.account;
       state.history = sess.history;
       state.activeJob = sess.activeJob;
+      syncDefaultLibraryTab();
       state.view = 'ARRIVAL';
       render();
     };

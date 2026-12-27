@@ -12,6 +12,7 @@
     "test:m9": "node --import tsx --test tests/m9-stage2-recovery-and-audio.test.ts",
     "test:m10": "node --import tsx --test tests/m10-scoring-and-dev-mode.test.ts",
     "test:m11": "node --import tsx --test tests/m11-interview-scratchpad.test.ts",
+    "test:m12": "node --import tsx --test tests/m12-cross-device-continuity.test.ts",
     "audit:20": "tsx scripts/run-20-case-diversity-batch.ts",
     "dev": "tsx server/index.ts",
     "build:client": "vite build",

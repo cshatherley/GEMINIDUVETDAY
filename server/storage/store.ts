@@ -24,7 +24,9 @@ export type StorageNamespace =
   | 'usage_ledger'
   | 'audit_events'
   | 'server_vault'
-  | 'generated_media';
+  | 'generated_media'
+  | 'player_accounts'
+  | 'player_account_links';
 
 const keyLocks = new Map<string, Promise<unknown>>();
 

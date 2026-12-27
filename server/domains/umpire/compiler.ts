@@ -31,7 +31,15 @@ import {
   resolveFishLive3VoiceForCharacter,
   resolveVoiceReasoningEngine,
 } from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+import {
+  computeCaseReferenceCode,
+  doesOwnerMatchPlayerAccount,
+  getLinkedCaseIdsForPlayer,
+  isPrimaryChambersPlayerId,
+  linkCaseIdsToPlayerAccount,
+  normalizeCaseReferenceCode,
+  recordProviderUsage,
+} from '../../security/session-auth.js';
 import { DomainRepository } from '../../storage/store.js';
 import {
   computeCanonicalTruthHash,
@@ -281,7 +289,9 @@ export function createUmpireCompilationService(options?: {
       statusHeadline: job.statusHeadline,
       umpireSpokenGreeting: job.umpireSpokenGreeting,
       umpireGreetingAudioUrl: job.umpireGreetingAudioUrl,
-      checkpointsCompleted: [...job.checkpointsCompleted],
+      checkpointsCompleted: Array.isArray(job.checkpointsCompleted)
+        ? [...job.checkpointsCompleted]
+        : [],
       startedAt: job.startedAt,
       updatedAt: job.updatedAt,
       completedAt: job.completedAt,
@@ -290,7 +300,9 @@ export function createUmpireCompilationService(options?: {
       readyCaseId: job.readyCaseId,
       errorMessage: job.errorMessage,
       canRetry: job.stage === 'FAILED',
-      usageSummary: { ...job.usageSummary },
+      usageSummary: job.usageSummary
+        ? { ...job.usageSummary }
+        : { llmCalls: 0, imagesGenerated: 0, audioClipsGenerated: 0, estimatedCostUsd: 0 },
     };
   }
 
@@ -1123,6 +1135,7 @@ export function createUmpireCompilationService(options?: {
       const nowIso = new Date().toISOString();
       const casePublic: CasePublic = {
         caseId,
+        caseReferenceCode: computeCaseReferenceCode(caseId),
         caseNumberForPlayer: job.caseNumberForPlayer,
         isGuidedTutorial: job.isGuidedTutorial,
         isReplayMode: false,
@@ -1267,7 +1280,7 @@ export function createUmpireCompilationService(options?: {
       const allJobs = await jobsRepo.listAll();
       const activeForPlayer = allJobs.find(
         (j) =>
-          j.playerId === params.playerId &&
+          doesOwnerMatchPlayerAccount(j.playerId, params.playerId) &&
           j.stage !== 'READY' &&
           j.stage !== 'FAILED' &&
           j.stage !== 'CANCELLED'
@@ -1281,7 +1294,7 @@ export function createUmpireCompilationService(options?: {
       }
 
       const playerCompletedJobs = allJobs.filter(
-        (j) => j.playerId === params.playerId && j.stage === 'READY'
+        (j) => doesOwnerMatchPlayerAccount(j.playerId, params.playerId) && j.stage === 'READY'
       );
       const caseNumberForPlayer = playerCompletedJobs.length + 1;
       const isGuidedTutorial =
@@ -1321,6 +1334,7 @@ export function createUmpireCompilationService(options?: {
       };
 
       await jobsRepo.put(jobId, initialRecord);
+      await linkCaseIdsToPlayerAccount(params.playerId, [generatedCaseId]);
       const p = runCompilationPipeline(jobId);
       runningJobPromises.set(jobId, p);
       return toPublicStatus(initialRecord);
@@ -1335,14 +1349,16 @@ export function createUmpireCompilationService(options?: {
       playerId: string
     ): Promise<UmpireJobStatusPublic | null> {
       const all = (await jobsRepo.listAll())
-        .filter((j) => j.playerId === playerId && j.stage !== 'CANCELLED')
+        .filter(
+          (j) => doesOwnerMatchPlayerAccount(j.playerId, playerId) && j.stage !== 'CANCELLED'
+        )
         .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
       return all[0] ? toPublicStatus(all[0]) : null;
     },
 
     async cancelJob(jobId: string, playerId: string): Promise<UmpireJobStatusPublic> {
       const job = await jobsRepo.get(jobId);
-      if (!job || job.playerId !== playerId) {
+      if (!job || !doesOwnerMatchPlayerAccount(job.playerId, playerId)) {
         throw new Error('Compilation job not found.');
       }
       const updated = await updateJobStage(jobId, {
@@ -1358,7 +1374,7 @@ export function createUmpireCompilationService(options?: {
      */
     async retryFailedJob(jobId: string, playerId: string): Promise<UmpireJobStatusPublic> {
       const job = await jobsRepo.get(jobId);
-      if (!job || job.playerId !== playerId) {
+      if (!job || !doesOwnerMatchPlayerAccount(job.playerId, playerId)) {
         throw new Error('Compilation job not found.');
       }
       if (job.stage !== 'FAILED') {
@@ -1440,6 +1456,7 @@ export function createUmpireCompilationService(options?: {
       const replayCase: CasePublic = {
         ...structuredClone(source),
         caseId: replayCaseId,
+        caseReferenceCode: computeCaseReferenceCode(replayCaseId),
         isReplayMode: true,
         isGuidedTutorial: false,
         replaySourceLabel:
@@ -1518,26 +1535,47 @@ export function createUmpireCompilationService(options?: {
       };
 
       await casesRepo.put(replayCaseId, replayCase);
+      await linkCaseIdsToPlayerAccount(params.playerId, [replayCaseId]);
       return replayCase;
     },
 
     async listPlayerCases(playerId: string): Promise<CaseHistoryEntryPublic[]> {
-      const jobs = await jobsRepo.listAll();
-      const ownedCaseIds = new Set(
-        jobs
-          .filter((j) => j.playerId === playerId && j.readyCaseId)
-          .map((j) => j.readyCaseId!)
-      );
-      const allCases = await casesRepo.listAll();
+      const [jobs, linkedIds, allCases] = await Promise.all([
+        jobsRepo.listAll(),
+        getLinkedCaseIdsForPlayer(playerId),
+        casesRepo.listAll(),
+      ]);
+
+      const ownedByOtherNamedAccounts = new Set<string>();
+      const ownedCaseIds = new Set<string>(linkedIds);
+
+      for (const j of jobs) {
+        if (!j.readyCaseId) continue;
+        if (j.playerId?.startsWith('acct_') && j.playerId !== playerId) {
+          ownedByOtherNamedAccounts.add(j.readyCaseId);
+        }
+        if (doesOwnerMatchPlayerAccount(j.playerId, playerId)) {
+          ownedCaseIds.add(j.readyCaseId);
+        }
+      }
+
+      const isPrimaryChambers = isPrimaryChambersPlayerId(playerId);
+
       return allCases
-        .filter(
-          (c) =>
-            !c.caseId.startsWith('qa_fixture_only_') &&
-            (ownedCaseIds.has(c.caseId) || c.isReplayMode)
-        )
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .filter((c) => {
+          if (c.caseId.startsWith('qa_fixture_only_') || c.caseId.startsWith('e2e_')) {
+            return ownedCaseIds.has(c.caseId);
+          }
+          if (ownedCaseIds.has(c.caseId)) return true;
+          if (isPrimaryChambers && !ownedByOtherNamedAccounts.has(c.caseId)) {
+            return true;
+          }
+          return false;
+        })
+        .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))
         .map((c) => ({
           caseId: c.caseId,
+          caseReferenceCode: c.caseReferenceCode || computeCaseReferenceCode(c.caseId),
           caseNumberForPlayer: c.caseNumberForPlayer,
           caseTitle: c.caseTitle,
           indictmentCharge: c.indictmentCharge,
@@ -1549,9 +1587,62 @@ export function createUmpireCompilationService(options?: {
           playerSucceeded: c.verdict?.playerSucceeded,
           consultationsUsed: c.hints.maxConsultations - c.hints.remainingConsultations,
           exhibitsAdmittedCount: c.dossier.filter((d) => d.exhibitStatus === 'ADMITTED').length,
+          readDocsCount: (c.notebook?.readEvidenceIds || []).length,
+          totalDocsCount: (c.dossier || []).length,
+          pinnedNotesCount: (c.notebook?.annotations || []).length,
+          preparedQuestionsCount: (c.notebook?.witnessQuestions || []).length,
           createdAt: c.createdAt,
           updatedAt: c.updatedAt,
         }));
+    },
+
+    async recoverCaseByReferenceCode(params: {
+      playerId: string;
+      referenceCode: string;
+    }): Promise<{
+      caseData: CasePublic;
+      caseReferenceCode: string;
+      history: CaseHistoryEntryPublic[];
+    }> {
+      const normalized = normalizeCaseReferenceCode(params.referenceCode);
+      if (!normalized) {
+        const err = new Error(
+          'Enter a valid 8-character New Albion Docket Reference ID (e.g. ALB-7K4M-9P2X).'
+        );
+        (err as Error & { code?: string }).code = 'INVALID_DOCKET_REFERENCE';
+        throw err;
+      }
+
+      const allCases = await casesRepo.listAll();
+      const targetBuf = Buffer.from(normalized, 'utf8');
+      let matched: CasePublic | null = null;
+
+      for (const c of allCases) {
+        if (c.caseId.startsWith('qa_fixture_only_')) continue;
+        const code = c.caseReferenceCode || computeCaseReferenceCode(c.caseId);
+        const codeBuf = Buffer.from(code, 'utf8');
+        if (codeBuf.length === targetBuf.length && crypto.timingSafeEqual(codeBuf, targetBuf)) {
+          matched = c;
+          break;
+        }
+      }
+
+      if (!matched) {
+        const err = new Error(`No case found matching Docket Reference ${normalized}.`);
+        (err as Error & { code?: string }).code = 'DOCKET_REFERENCE_NOT_FOUND';
+        throw err;
+      }
+
+      await linkCaseIdsToPlayerAccount(params.playerId, [matched.caseId]);
+      const history = await this.listPlayerCases(params.playerId);
+      return {
+        caseData: {
+          ...matched,
+          caseReferenceCode: normalized,
+        },
+        caseReferenceCode: normalized,
+        history,
+      };
     },
   };
 }

@@ -8,6 +8,7 @@
  * - Binds to `0.0.0.0` on Cloud Run (`K_SERVICE`) and `127.0.0.1` locally (`PORT` default 8080)
  */
 
+import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,16 +27,23 @@ import {
 } from './config.js';
 import {
   authenticateRequest,
+  buildPlayerAccountSummary,
   checkRateLimit,
+  computeCaseReferenceCode,
   getDetailedUsageTelemetry,
+  getPrimaryChambersPlayerId,
   getUsageSummary,
   getVaultRotationStatus,
+  isLegacyDeviceCounselPlayerId,
   issueDeveloperSessionToken,
+  issueSignedSessionToken,
+  linkCaseIdsToPlayerAccount,
   loadEncryptedRuntimeKeysOnBoot,
   recordProviderUsage,
   requireDeveloperSession,
   resetUsageSpendBaseline,
   saveEncryptedRuntimeKeys,
+  signInOrCreateCounselAccount,
   verifyDeveloperAccessCode,
 } from './security/session-auth.js';
 import { rehydrateGeneratedMediaBlob } from './storage/store.js';
@@ -145,10 +153,11 @@ export async function createAppServer() {
   // All subsequent `/api/*` endpoints require authenticated player session
   app.use('/api', authenticateRequest);
 
-  // Session Bootstrap & Legal Ruleset
+  // Session Bootstrap, Cross-Device Account Summary & Legal Ruleset
   app.get('/api/session', async (req, res) => {
     const playerId = req.player!.playerId;
-    const [activeJob, history, usage, vaultStatus] = await Promise.all([
+    const [account, activeJob, history, usage, vaultStatus] = await Promise.all([
+      buildPlayerAccountSummary(req.player!),
       defaultUmpireService.getLatestActiveOrReadyJobForPlayer(playerId),
       defaultUmpireService.listPlayerCases(playerId),
       getUsageSummary(),
@@ -157,6 +166,7 @@ export async function createAppServer() {
     res.json({
       playerId,
       authMode: req.player!.authMode,
+      account,
       developerAuthorized: Boolean(req.player!.isDeveloperAuthorized),
       defaultEngine: resolveVoiceReasoningEngine(),
       providers: getProviderAvailabilitySummary(),
@@ -166,6 +176,157 @@ export async function createAppServer() {
       history,
       usage,
     });
+  });
+
+  // Cross-Device Named Counsel Handle Sign-In / Registration
+  app.post('/api/account/signin', async (req, res, next) => {
+    try {
+      const rateKey = `acct_signin:${req.ip || 'local'}`;
+      if (!checkRateLimit(rateKey, 15)) {
+        res.status(429).json({
+          error: 'ACCOUNT_RATE_LIMITED',
+          message: 'Too many Counsel sign-in attempts. Wait one minute before retrying.',
+        });
+        return;
+      }
+      const Schema = z.object({
+        handle: z.string().min(3).max(32),
+        passphrase: z.string().min(4).max(64),
+        adoptCurrentBrowserCases: z.boolean().optional(),
+      });
+      const body = Schema.parse(req.body || {});
+      const prevPlayerId = req.player!.playerId;
+      const result = await signInOrCreateCounselAccount({
+        handle: body.handle,
+        passphrase: body.passphrase,
+      });
+
+      // If signing in from a standalone anonymous device session (`counsel_<hex>`), optionally bring along its in-progress briefs
+      if (body.adoptCurrentBrowserCases !== false && isLegacyDeviceCounselPlayerId(prevPlayerId)) {
+        const prevCases = await defaultUmpireService.listPlayerCases(prevPlayerId);
+        if (prevCases.length > 0) {
+          await linkCaseIdsToPlayerAccount(
+            result.accountId,
+            prevCases.map((c) => c.caseId)
+          );
+        }
+      }
+
+      const passcodeVerified = Boolean(SERVER_CONFIG.accessPasscode);
+      const token = issueSignedSessionToken(
+        result.accountId,
+        passcodeVerified,
+        result.handleDisplay
+      );
+      res.setHeader(
+        'Set-Cookie',
+        `court_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`
+      );
+      res.setHeader('X-Court-Session-Issued', token);
+
+      const nextPlayer = {
+        ...req.player!,
+        playerId: result.accountId,
+        accountHandle: result.handleDisplay,
+      };
+      const [account, activeJob, history] = await Promise.all([
+        buildPlayerAccountSummary(nextPlayer),
+        defaultUmpireService.getLatestActiveOrReadyJobForPlayer(result.accountId),
+        defaultUmpireService.listPlayerCases(result.accountId),
+      ]);
+
+      res.json({
+        ok: true,
+        createdNew: result.createdNew,
+        sessionToken: token,
+        account,
+        activeJob,
+        history,
+      });
+    } catch (err) {
+      if ((err as Error & { code?: string })?.code === 'INVALID_COUNSEL_CREDENTIALS') {
+        res.status(403).json({
+          error: 'INVALID_COUNSEL_CREDENTIALS',
+          message: err instanceof Error ? err.message : 'Incorrect Counsel Passphrase.',
+        });
+        return;
+      }
+      next(err);
+    }
+  });
+
+  // Return from Named Counsel Handle back to Primary Chambers Account (or fresh browser session)
+  app.post('/api/account/signout', async (req, res, next) => {
+    try {
+      const passcodeRequired = Boolean(SERVER_CONFIG.accessPasscode);
+      const targetPlayerId = passcodeRequired
+        ? getPrimaryChambersPlayerId()
+        : `counsel_${crypto.randomBytes(12).toString('hex')}`;
+      const token = issueSignedSessionToken(targetPlayerId, passcodeRequired);
+      res.setHeader(
+        'Set-Cookie',
+        `court_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`
+      );
+      res.setHeader('X-Court-Session-Issued', token);
+
+      const nextPlayer = {
+        ...req.player!,
+        playerId: targetPlayerId,
+        accountHandle: undefined,
+      };
+      const [account, activeJob, history] = await Promise.all([
+        buildPlayerAccountSummary(nextPlayer),
+        defaultUmpireService.getLatestActiveOrReadyJobForPlayer(targetPlayerId),
+        defaultUmpireService.listPlayerCases(targetPlayerId),
+      ]);
+
+      res.json({
+        ok: true,
+        sessionToken: token,
+        account,
+        activeJob,
+        history,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Cross-Device Case Recovery by Human-Readable Docket Reference ID (e.g. ALB-7K4M-9P2X)
+  app.post('/api/cases/recover-by-reference', async (req, res, next) => {
+    try {
+      const rateKey = `recover_ref:${req.player!.playerId}:${req.ip || 'local'}`;
+      if (!checkRateLimit(rateKey, 12)) {
+        res.status(429).json({
+          error: 'RECOVER_RATE_LIMITED',
+          message: 'Too many Docket Reference lookups. Wait one minute before retrying.',
+        });
+        return;
+      }
+      const referenceCode = String(req.body?.referenceCode || '');
+      const recovered = await defaultUmpireService.recoverCaseByReferenceCode({
+        playerId: req.player!.playerId,
+        referenceCode,
+      });
+      res.json({
+        ok: true,
+        caseReferenceCode: recovered.caseReferenceCode,
+        caseData: recovered.caseData,
+        history: recovered.history,
+        guidedPrompt: getGuidedApprenticeshipPromptForState(recovered.caseData),
+      });
+    } catch (err) {
+      const code = (err as Error & { code?: string })?.code;
+      if (code === 'INVALID_DOCKET_REFERENCE') {
+        res.status(400).json({ error: code, message: (err as Error).message });
+        return;
+      }
+      if (code === 'DOCKET_REFERENCE_NOT_FOUND') {
+        res.status(404).json({ error: code, message: (err as Error).message });
+        return;
+      }
+      next(err);
+    }
   });
 
   // Encrypted Provider Vault & Key Rotation (individual key fields + .env support + optional spend baseline reset)
@@ -508,9 +669,12 @@ export async function createAppServer() {
         res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
         return;
       }
+      const withRef = c.caseReferenceCode
+        ? c
+        : { ...c, caseReferenceCode: computeCaseReferenceCode(c.caseId) };
       res.json({
-        caseData: c,
-        guidedPrompt: getGuidedApprenticeshipPromptForState(c),
+        caseData: withRef,
+        guidedPrompt: getGuidedApprenticeshipPromptForState(withRef),
       });
     } catch (err) {
       next(err);
