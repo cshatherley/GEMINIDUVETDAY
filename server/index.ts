@@ -232,9 +232,10 @@ export async function createAppServer() {
       if (body.verifyKeys) {
         const checks: Array<Promise<void>> = [];
         if (parsed.FISH_API_KEY?.trim()) {
+          const fishKey = parsed.FISH_API_KEY.trim();
           checks.push(
             fetch('https://api.fish.audio/wallet/self/api-credit', {
-              headers: { Authorization: `Bearer ${parsed.FISH_API_KEY.trim()}` },
+              headers: { Authorization: `Bearer ${fishKey}` },
             })
               .then(async (r) => {
                 if (r.ok) {
@@ -246,12 +247,24 @@ export async function createAppServer() {
                         ? `Verified HTTP 200 ($${Number(data.credit).toFixed(2)} credit)`
                         : 'Verified HTTP 200',
                   };
-                } else {
-                  verificationResults.FISH_API_KEY = {
-                    ok: false,
-                    detail: `HTTP ${r.status} rejected`,
-                  };
+                  return;
                 }
+                if (r.status === 403) {
+                  const mRes = await fetch('https://api.fish.audio/model?page_size=1', {
+                    headers: { Authorization: `Bearer ${fishKey}` },
+                  });
+                  if (mRes.ok) {
+                    verificationResults.FISH_API_KEY = {
+                      ok: true,
+                      detail: 'Verified HTTP 200 (scoped key · billing:read omitted)',
+                    };
+                    return;
+                  }
+                }
+                verificationResults.FISH_API_KEY = {
+                  ok: false,
+                  detail: `HTTP ${r.status} rejected`,
+                };
               })
               .catch((e) => {
                 verificationResults.FISH_API_KEY = {
