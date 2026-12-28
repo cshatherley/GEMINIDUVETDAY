@@ -23,8 +23,11 @@ const runtimeVaultKeys: ProviderRuntimeOverrides = {};
 
 export function setRuntimeVaultKeys(overrides: ProviderRuntimeOverrides): void {
   for (const [k, v] of Object.entries(overrides)) {
+    const keyName = k as keyof ProviderRuntimeOverrides;
     if (typeof v === 'string' && v.trim()) {
-      runtimeVaultKeys[k as keyof ProviderRuntimeOverrides] = v.trim();
+      runtimeVaultKeys[keyName] = v.trim();
+    } else if (v === '') {
+      delete runtimeVaultKeys[keyName];
     }
   }
 }
@@ -104,11 +107,11 @@ export const SERVER_CONFIG = {
   // Cost & Rate Guardrails
   limits: {
     maxCompilationSpendUsd: Number(process.env.MAX_COMPILATION_SPEND_USD || 2.5),
-    maxVoiceMinutesPerSession: Number(process.env.MAX_VOICE_MINUTES_PER_SESSION || 20),
-    maxAvatarMinutesPerSession: Number(process.env.MAX_AVATAR_MINUTES_PER_SESSION || 8),
-    avatarIdleTimeoutMs: 90_000,
-    voiceIdleTimeoutMs: 180_000,
-    apiRequestsPerMinutePerSession: 90,
+    maxVoiceMinutesPerSession: Number(process.env.MAX_VOICE_MINUTES_PER_SESSION || 45),
+    maxAvatarMinutesPerSession: Number(process.env.MAX_AVATAR_MINUTES_PER_SESSION || 15),
+    avatarIdleTimeoutMs: 180_000,
+    voiceIdleTimeoutMs: 420_000,
+    apiRequestsPerMinutePerSession: 120,
     maxUmpireRetriesPerStage: 2,
   },
 };

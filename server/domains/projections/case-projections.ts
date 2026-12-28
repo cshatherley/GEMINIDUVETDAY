@@ -285,62 +285,130 @@ export function buildRefereeTutorProjection(casePublic: CasePublic): RefereeTuto
 }
 
 /**
- * Opposing Counsel Projection — strictly isolated from Truth Vault, Player Notebook,
- * Referee Hints, and Player's confidential client interview!
+ * Opposing Counsel Projection — strictly isolated from Truth Vault, Persona Vault,
+ * Player Notebook (notes, pins, prepared questions, theory), Referee Hints, and
+ * Player's private pre-trial interviews (`INT-101..INT-104` remain invisible to
+ * Opposing Counsel even though stored in `dossier` as `DISCLOSED_FILE`, and become
+ * visible ONLY if actually used, put to a witness, or tendered in open court!).
  */
 export interface OpposingCounselProjection {
   caseTitle: string;
+  jurisdictionName: string;
+  courtDivision: string;
+  presidingJudgeName: string;
   indictmentCharge: string;
   statutoryElementsToProve: string[];
+  incidentDate: string;
   opposingRole: AdvocateRole;
   playerRole: AdvocateRole;
   currentStage: ProceduralStage;
   legalRulesText: string;
   counselBrief: OpposingCounselPrivateBrief;
+  callableCast: Array<{
+    characterId: string;
+    fullName: string;
+    titleOrOccupation: string;
+    courtRole: string;
+    calledBy: string;
+  }>;
   disclosedDossier: Array<{
     evidenceId: string;
     title: string;
     category: string;
+    documentDate: string;
     provenanceSummary: string;
     authenticityRequirement: string;
+    authenticatingCharacterIds: string[];
     exhibitStatus: string;
     textExcerpt: string;
   }>;
   recentCourtTranscript: TranscriptUtterance[];
 }
 
+export function isDossierItemVisibleToOpposingCounsel(
+  d: EvidenceItemPublic,
+  usedInOpenCourtEvidenceIds: ReadonlySet<string>
+): boolean {
+  const isPrivatePreTrialInterview =
+    d.receivedStage === 'PRE_TRIAL_INTERVIEW' ||
+    d.category === 'INTERVIEW_TRANSCRIPTS' ||
+    /^INT-\d+$/i.test(d.evidenceId);
+
+  if (isPrivatePreTrialInterview) {
+    // Stage 1B hard rule: private pre-trial interviews (including client INT-101) are NEVER
+    // visible to Opposing Counsel unless used/referenced/tendered/admitted in open court!
+    return (
+      d.exhibitStatus === 'ADMITTED' ||
+      d.exhibitStatus === 'CHALLENGED_PENDING' ||
+      d.exhibitStatus === 'MARKED_FOR_ID' ||
+      usedInOpenCourtEvidenceIds.has(d.evidenceId.toUpperCase())
+    );
+  }
+
+  return d.receivedStage === 'INITIAL_DISCLOSURE' || d.exhibitStatus === 'ADMITTED';
+}
+
 export function buildOpposingCounselProjection(
   casePublic: CasePublic,
   counselBrief: OpposingCounselPrivateBrief
 ): OpposingCounselProjection {
-  // Opposing counsel sees ONLY initial disclosed bundle + formal trial record items —
-  // NEVER player-private pre-trial interview transcripts unless tendered in court!
-  const authorizedFiles = casePublic.dossier.filter(
-    (d) => d.receivedStage === 'INITIAL_DISCLOSURE' || d.exhibitStatus === 'ADMITTED'
+  const usedInOpenCourt = new Set<string>();
+  for (const u of casePublic.courtTranscript) {
+    if (u.struckFromRecord) continue;
+    for (const eid of u.referencedEvidenceIds || []) {
+      usedInOpenCourt.add(eid.trim().toUpperCase());
+    }
+  }
+  for (const eid of casePublic.trialState?.shownInCourtEvidenceIds || []) {
+    usedInOpenCourt.add(eid.trim().toUpperCase());
+  }
+
+  const authorizedFiles = casePublic.dossier.filter((d) =>
+    isDossierItemVisibleToOpposingCounsel(d, usedInOpenCourt)
   );
+
+  const judgeProfile = casePublic.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
 
   return {
     caseTitle: casePublic.caseTitle,
+    jurisdictionName: casePublic.jurisdictionName,
+    courtDivision: casePublic.courtDivision,
+    presidingJudgeName: judgeProfile?.fullName || 'The Presiding Judge of Assize',
     indictmentCharge: casePublic.indictmentCharge,
     statutoryElementsToProve: [...casePublic.statutoryElementsToProve],
+    incidentDate: casePublic.incidentDate,
     opposingRole: casePublic.opposingRole,
     playerRole: casePublic.playerRole,
     currentStage: casePublic.currentStage,
     legalRulesText: formatRulesForPrompt(),
     counselBrief,
+    callableCast: casePublic.cast
+      .filter((m) => m.canCallAtTrial)
+      .map((m) => ({
+        characterId: m.characterId,
+        fullName: m.fullName,
+        titleOrOccupation: m.titleOrOccupation,
+        courtRole: m.courtRole,
+        calledBy: m.calledBy,
+      })),
     disclosedDossier: authorizedFiles.map((d) => ({
       evidenceId: d.evidenceId,
       title: d.title,
       category: d.category,
+      documentDate: d.documentDate,
       provenanceSummary: d.provenanceSummary,
       authenticityRequirement: d.authenticityRequirement,
+      authenticatingCharacterIds: [...d.authenticatingCharacterIds],
       exhibitStatus: d.exhibitStatus,
+      // Send complete authoritative written text (DOC-107 / DOC-108 & any open-court INT-* included) so Crown always uses written text!
       textExcerpt: d.pages
-        .map((p) => p.body)
-        .join('\n')
-        .slice(0, 1600),
+        .map((p) => (p.heading ? `[Page ${p.pageNumber}: ${p.heading}]\n${p.body}` : p.body))
+        .join('\n\n')
+        .slice(0, 32000),
     })),
-    recentCourtTranscript: casePublic.courtTranscript.slice(-24),
+    recentCourtTranscript: casePublic.courtTranscript
+      .filter((u) => !u.struckFromRecord)
+      .slice(-80),
   };
 }
 
@@ -515,8 +583,15 @@ export function collectAllShownExhibitsForCharacter(
     }
   }
 
-  for (const u of casePublic.courtTranscript) {
-    if (u.speakerId === characterId) {
+  for (let i = 0; i < casePublic.courtTranscript.length; i += 1) {
+    const u = casePublic.courtTranscript[i]!;
+    if (u.struckFromRecord) continue;
+    const nextUtt = casePublic.courtTranscript[i + 1];
+    if (
+      u.speakerId === characterId ||
+      ((u.speakerRole === 'PLAYER_COUNSEL' || u.speakerRole === 'OPPOSING_COUNSEL') &&
+        nextUtt?.speakerId === characterId)
+    ) {
       for (const eid of u.referencedEvidenceIds || []) addId(eid);
     }
   }
@@ -571,11 +646,13 @@ export function buildChronologicalCharacterConversationHistory(
 
   for (const u of all) {
     const role: 'user' | 'assistant' = u.speakerId === characterId ? 'assistant' : 'user';
+    const counselPrefix =
+      role === 'user' && u.stage !== 'PREPARATION' ? `[${u.speakerName} in Open Court] ` : '';
     const refTag =
       role === 'user' && u.referencedEvidenceIds?.length
         ? `[Counsel placed Exhibit ${u.referencedEvidenceIds.join(', ')} before you] `
         : '';
-    const text = `${refTag}${u.text}`.trim();
+    const text = `${counselPrefix}${refTag}${u.text}`.trim();
     if (!text) continue;
 
     const last = messages[messages.length - 1];
@@ -600,6 +677,7 @@ export function buildSinglePersonaInstructions(params: {
   knowledge: PersonaScopedKnowledge;
   contextMode: 'PRE_TRIAL_INTERVIEW' | 'COURT_EXAMINATION';
   examinationType?: 'DIRECT' | 'CROSS' | 'RE_EXAMINATION' | null;
+  questioningSide?: AdvocateRole;
   shownExhibits: EvidenceItemPublic[];
   ownPriorRecordedUtterances: TranscriptUtterance[];
   outputModality?: 'LIVE_VOICE' | 'TEXT_INTERVIEW';
@@ -613,21 +691,28 @@ export function buildSinglePersonaInstructions(params: {
     knowledge,
     contextMode,
     examinationType,
+    questioningSide,
     shownExhibits,
     ownPriorRecordedUtterances,
     outputModality = 'LIVE_VOICE',
   } = params;
+
+  const activeSide: AdvocateRole = questioningSide || casePublic.playerRole;
+  const activeSideLabel =
+    activeSide === 'DEFENCE' ? 'Defence Counsel' : 'Crown Prosecution Counsel';
+  const examModeLabel =
+    examinationType === 'CROSS'
+      ? 'CROSS-EXAMINATION'
+      : examinationType === 'RE_EXAMINATION'
+        ? 'RE-EXAMINATION'
+        : 'EXAMINATION-IN-CHIEF';
 
   const settingLine =
     contextMode === 'PRE_TRIAL_INTERVIEW'
       ? `You are in a private pre-trial interview room speaking with ${
           casePublic.playerRole === 'DEFENCE' ? 'Defence Counsel' : 'Crown Prosecution Counsel'
         } prior to the hearing of ${casePublic.caseTitle} (${casePublic.indictmentCharge}).`
-      : `You are sworn under oath in the Witness Box of the High Court of Assize of New Albion during ${
-          examinationType === 'CROSS' ? 'CROSS-EXAMINATION' : 'EXAMINATION-IN-CHIEF'
-        } by ${
-          casePublic.playerRole === 'DEFENCE' ? 'Defence Counsel' : 'Crown Prosecution Counsel'
-        } in ${casePublic.caseTitle}.`;
+      : `You are sworn under oath in the Witness Box of the High Court of Assize of New Albion (bench trial before a single Presiding Judge sitting without a jury) during ${examModeLabel} by ${activeSideLabel} in ${casePublic.caseTitle}.`;
 
   // 1. Witness's own signed statement(s) & authored reports (always remembered!)
   const ownSignedDocs = findWitnessOwnSignedOrAuthoredDocuments(casePublic, profile);
@@ -667,7 +752,7 @@ export function buildSinglePersonaInstructions(params: {
           (h) => `- [Second-Hand Hearsay Only — NOT personally witnessed]: ${h}`
         )
       : []),
-    `- Anything else not covered in your personal observations, your signed statement, or an exhibit shown to you: you are simply unsure or did not notice it.`,
+    `- Anything else not covered in your personal observations, your signed statement, or an exhibit shown to you: you are simply unsure or did not notice it. Do NOT invent extra details about clocks, watches, or storage locations beyond what is in your signed statement and what is already on record in Section 7.`,
   ].join('\n');
 
   const mistakenBeliefsList = [
@@ -694,10 +779,10 @@ export function buildSinglePersonaInstructions(params: {
               `- Concealment ${i + 1} [${c.topic}]:\n  • Your Active Cover Position: "${c.coverStory}"\n  • Motive: ${c.motiveToConceal}\n  • Legitimate Condition to Shift / Concede: ${c.pressureOrEvidenceThatShiftsThem}\n  • Full Confession Ceiling: ${
                 c.willEverFullyConfess
                   ? 'May admit the truth ONLY when Counsel satisfies the specific condition above with concrete evidence or compelling targeted reasoning.'
-                  : 'Will NEVER give a theatrical full confession; even when cornered by the specific evidence above, only make narrow, grudging tactical concessions forced by the document.'
+                  : 'HARD PROHIBITION (`willEverFullyConfess: false`): You MUST NEVER confess or admit committing the concealed core act itself. Even when cornered by the specific evidence above, concede ONLY the narrow, inescapable documentary fact shown on the page while maintaining your denial or innocent explanation of the underlying act.'
               }`
           ),
-          `RESISTANCE RULE FOR CONCEALMENTS: Repeated questioning or bare accusations alone MUST NOT break your cover story. Hold your cover position until Counsel actually brings to bear the specific evidence or logical pressure described in "Legitimate Condition to Shift / Concede".`,
+          `RESISTANCE RULE FOR CONCEALMENTS: Repeated questioning or bare accusations alone MUST NOT break your cover story. Hold your cover position until Counsel actually brings to bear the specific evidence or logical pressure described in "Legitimate Condition to Shift / Concede". Note: any private fact listed in Section 2 that directly describes a concealed act in Section 5 is your PRIVATE guilty memory — NEVER blurt it out while your Section 5 cover story or confession ceiling applies!`,
         ].join('\n');
 
   // 3. Persistent Shown Exhibits (full verbatim contents, distinguishing pre-existing knowledge vs learned from exhibit)
@@ -717,20 +802,25 @@ export function buildSinglePersonaInstructions(params: {
           .map((ex) => {
             const provenanceNote = ownSignedIds.has(ex.evidenceId)
               ? `[PROVENANCE TO YOU: You personally signed/authored ${ex.evidenceId} before trial AND Counsel has placed a copy before you.]`
-              : `[PROVENANCE TO YOU: Counsel placed ${ex.evidenceId} before you during questioning. Clearly distinguish what you knew beforehand from what you are reading on ${ex.evidenceId} right now — never pretend you knew contents of ${ex.evidenceId} beforehand if they were outside your personal observations!]`;
+              : `[PROVENANCE TO YOU: Counsel placed ${ex.evidenceId} before you during questioning. Clearly distinguish what you knew beforehand from what you are reading on ${ex.evidenceId} right now — never pretend you knew contents of ${ex.evidenceId} beforehand if they were outside your personal observations, and never flip-flop on whether a time came from your own memory versus an exhibit!]`;
             return `${provenanceNote}\n${formatFullVerbatimExhibitPages(ex)}`;
           })
           .join('\n\n');
 
-  // 4. Prior recorded statements in interviews/court (preserving any existing conflict on record per Addition A!)
+  // 4. Full chronological prior recorded statements in interviews/court (up to 160 turns — NO 18-turn amnesia!)
   const priorCharacterUtterances = ownPriorRecordedUtterances.filter(
-    (u) => u.speakerId === profile.characterId || u.speakerRole === 'PLAYER_COUNSEL'
+    (u) =>
+      !u.struckFromRecord &&
+      !u.isAdvocacyOnly &&
+      (u.speakerId === profile.characterId ||
+        u.speakerRole === 'PLAYER_COUNSEL' ||
+        u.speakerRole === 'OPPOSING_COUNSEL')
   );
   const priorQuotes =
     priorCharacterUtterances.length === 0
       ? 'No live interview or courtroom turns have been recorded with you yet.'
       : priorCharacterUtterances
-          .slice(-18)
+          .slice(-160)
           .map((u) => {
             const refBadge = u.referencedEvidenceIds?.length
               ? ` [Exhibits: ${u.referencedEvidenceIds.join(', ')}]`
@@ -768,7 +858,7 @@ export function buildSinglePersonaInstructions(params: {
     mistakenBlock,
     concealmentsBlock,
     `6. EXHIBITS PLACED BEFORE YOU BY COUNSEL (RETAINED ACROSS ALL SESSIONS, VOICE & TEXT):\n${exhibitsText}`,
-    `7. PRIOR INTERVIEW & COURTROOM EXCHANGES ALREADY ON RECORD WITH YOU:\n${priorQuotes}\nCONTINUITY RULE FOR PRIOR ANSWERS: Remember what you have already told Counsel above and which exhibits have already been shown to you. If an earlier off-the-cuff answer of yours above differed from your signed statement in Section 1, both remain on the record — do NOT pretend either one never happened; if asked about the difference, explain it plausibly in character (for example, answering cold from memory before re-reading the statement you gave closer to the time) without inventing new facts.`,
+    `7. COMPLETE PRIOR INTERVIEW & COURTROOM EXCHANGES ALREADY ON RECORD WITH YOU:\n${priorQuotes}\nCONTINUITY RULE FOR PRIOR ANSWERS: You remember your signed statement (Section 1) AND every prior exchange recorded with you in Section 7. Do NOT invent a new, conflicting third account of details like clocks, watches, locations, or how you recalled a time. Where your signed statement in Section 1 states a fact (e.g. where a book is normally kept), anchor to your signed statement; if an earlier off-the-cuff interview answer in Section 7 differed from another answer or from your signed statement, both remain on the record — acknowledge both honestly in character (e.g. speaking off the cuff before checking your signed statement) rather than denying what you previously said or inventing new contradictions.`,
   ]
     .filter(Boolean)
     .join('\n\n');

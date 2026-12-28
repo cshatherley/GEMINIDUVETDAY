@@ -81,14 +81,19 @@ export class CourtAudioAndAvatarController {
   private ambienceSource: AudioBufferSourceNode | null = null;
 
   private ws: WebSocket | null = null;
+  private wsPingTimer: ReturnType<typeof setInterval> | null = null;
+  private avatarConnectWatchdog: ReturnType<typeof setTimeout> | null = null;
   private micStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micProcessor: ScriptProcessorNode | null = null;
+  private micZeroGain: GainNode | null = null;
   private avatarView: LiveAvatarView | null = null;
   private activeAvatarContainerEl: HTMLElement | null = null;
 
   private scheduledPlayTime = 0;
   private activePlaybackNodes: AudioBufferSourceNode[] = [];
+  private reportedPlaybackActive = false;
+  private clipQueueToken = 0;
 
   public mix: AudioMixSettings = {
     quietMode: false,
@@ -193,11 +198,13 @@ export class CourtAudioAndAvatarController {
   }
 
   public activeClipUrl: string | null = null;
+  public activeClipLabel: string | null = null;
   public isClipPlaying = false;
   private activeClipNode: AudioBufferSourceNode | null = null;
   private activeClipFallbackAudio: HTMLAudioElement | null = null;
 
   public stopRecordedClip(onStateChange?: () => void): void {
+    this.clipQueueToken += 1;
     if (this.activeClipNode) {
       try {
         this.activeClipNode.onended = null;
@@ -209,6 +216,7 @@ export class CourtAudioAndAvatarController {
     }
     if (this.activeClipFallbackAudio) {
       try {
+        this.activeClipFallbackAudio.onended = null;
         this.activeClipFallbackAudio.pause();
         this.activeClipFallbackAudio.removeAttribute('src');
         this.activeClipFallbackAudio.load();
@@ -220,8 +228,117 @@ export class CourtAudioAndAvatarController {
     const wasPlaying = this.isClipPlaying;
     this.isClipPlaying = false;
     this.activeClipUrl = null;
+    this.activeClipLabel = null;
     if (wasPlaying && onStateChange) {
       onStateChange();
+    }
+  }
+
+  /**
+   * Plays a sequence of recorded courtroom MP3 clips (e.g. Crown Question -> Witness Answer)
+   * back-to-back cleanly; tapping `Skip Audio` (`stopRecordedClip`) cancels immediately.
+   */
+  public async playClipQueue(
+    clips: Array<{ url: string; speakerName?: string }>,
+    opts?: { onStateChange?: () => void }
+  ): Promise<void> {
+    this.stopRecordedClip();
+    if (this.mix.quietMode || clips.length === 0) {
+      opts?.onStateChange?.();
+      return;
+    }
+    const myToken = this.clipQueueToken;
+    for (let i = 0; i < clips.length; i += 1) {
+      if (this.clipQueueToken !== myToken) return;
+      const item = clips[i]!;
+      if (!item.url) continue;
+      this.activeClipLabel = item.speakerName || null;
+      await this.playSingleClipAndWait(item.url, myToken, opts?.onStateChange);
+      if (this.clipQueueToken !== myToken) return;
+      if (i < clips.length - 1) {
+        await new Promise((r) => setTimeout(r, 220));
+      }
+    }
+    if (this.clipQueueToken === myToken) {
+      this.isClipPlaying = false;
+      this.activeClipUrl = null;
+      this.activeClipLabel = null;
+      opts?.onStateChange?.();
+    }
+  }
+
+  private async playSingleClipAndWait(
+    url: string,
+    expectedToken: number,
+    onStateChange?: () => void
+  ): Promise<boolean> {
+    const ctx = this.ensureAudioUnlocked();
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // continue
+      }
+    }
+    if (this.clipQueueToken !== expectedToken) return false;
+
+    this.activeClipUrl = url;
+    this.isClipPlaying = true;
+    onStateChange?.();
+
+    try {
+      const resp = await fetch(url, { credentials: 'same-origin' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const rawBuf = await resp.arrayBuffer();
+      if (rawBuf.byteLength < 512) throw new Error('Empty audio clip');
+      if (this.clipQueueToken !== expectedToken) return false;
+
+      const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+      if (this.clipQueueToken !== expectedToken) return false;
+
+      return await new Promise<boolean>((resolve) => {
+        const src = ctx.createBufferSource();
+        src.buffer = decoded;
+        const clipGain = ctx.createGain();
+        clipGain.gain.value = Math.max(0.85, this.mix.voiceVolume);
+        src.connect(clipGain);
+        clipGain.connect(ctx.destination);
+        this.activeClipNode = src;
+        src.onended = () => {
+          if (this.activeClipNode === src) {
+            this.activeClipNode = null;
+          }
+          resolve(true);
+        };
+        src.start(0);
+      });
+    } catch {
+      return await new Promise<boolean>((resolve) => {
+        if (this.clipQueueToken !== expectedToken) {
+          resolve(false);
+          return;
+        }
+        try {
+          const el = new Audio(url);
+          el.preload = 'auto';
+          el.volume = Math.max(0.85, this.mix.voiceVolume);
+          this.activeClipFallbackAudio = el;
+          el.onended = () => {
+            if (this.activeClipFallbackAudio === el) this.activeClipFallbackAudio = null;
+            resolve(true);
+          };
+          el.onerror = () => {
+            if (this.activeClipFallbackAudio === el) this.activeClipFallbackAudio = null;
+            resolve(false);
+          };
+          void el.play().catch(() => {
+            if (this.activeClipFallbackAudio === el) this.activeClipFallbackAudio = null;
+            resolve(false);
+          });
+        } catch {
+          resolve(false);
+        }
+      });
     }
   }
 
@@ -233,91 +350,33 @@ export class CourtAudioAndAvatarController {
    */
   public async playRecordedClipUrl(
     url: string,
-    opts?: { onStateChange?: () => void; bypassQuietMode?: boolean }
+    opts?: { onStateChange?: () => void; bypassQuietMode?: boolean; label?: string }
   ): Promise<boolean> {
     this.stopRecordedClip();
     if (this.mix.quietMode && !opts?.bypassQuietMode) {
       return false;
     }
 
-    const ctx = this.ensureAudioUnlocked();
-    if (ctx.state === 'suspended') {
-      try {
-        await ctx.resume();
-      } catch {
-        // continue
-      }
+    const myToken = this.clipQueueToken;
+    this.activeClipLabel = opts?.label || null;
+    const ok = await this.playSingleClipAndWait(url, myToken, opts?.onStateChange);
+    if (this.clipQueueToken === myToken) {
+      this.isClipPlaying = false;
+      this.activeClipUrl = null;
+      this.activeClipLabel = null;
+      opts?.onStateChange?.();
     }
+    return ok;
+  }
 
-    this.activeClipUrl = url;
-    this.isClipPlaying = true;
-    opts?.onStateChange?.();
-
-    try {
-      const resp = await fetch(url, { credentials: 'same-origin' });
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} loading audio clip`);
-      }
-      const rawBuf = await resp.arrayBuffer();
-      if (rawBuf.byteLength < 512) {
-        throw new Error('Audio response was empty or truncated');
-      }
-      // If stopRecordedClip was called while fetching, abort cleanly
-      if (this.activeClipUrl !== url) return false;
-
-      const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
-      if (this.activeClipUrl !== url) return false;
-
-      const src = ctx.createBufferSource();
-      src.buffer = decoded;
-      const clipGain = ctx.createGain();
-      clipGain.gain.value = Math.max(0.85, this.mix.voiceVolume);
-      src.connect(clipGain);
-      clipGain.connect(ctx.destination);
-
-      this.activeClipNode = src;
-      src.onended = () => {
-        if (this.activeClipNode === src) {
-          this.activeClipNode = null;
-          this.isClipPlaying = false;
-          this.activeClipUrl = null;
-          opts?.onStateChange?.();
-        }
-      };
-      src.start(0);
-      return true;
-    } catch {
-      // Fallback to off-DOM HTMLAudioElement (never destroyed by root.innerHTML!)
+  private notifyServerPlaybackState(playing: boolean): void {
+    if (this.reportedPlaybackActive === playing) return;
+    this.reportedPlaybackActive = playing;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
-        if (this.activeClipUrl !== url) return false;
-        const el = new Audio(url);
-        el.preload = 'auto';
-        el.volume = Math.max(0.85, this.mix.voiceVolume);
-        this.activeClipFallbackAudio = el;
-        el.onended = () => {
-          if (this.activeClipFallbackAudio === el) {
-            this.activeClipFallbackAudio = null;
-            this.isClipPlaying = false;
-            this.activeClipUrl = null;
-            opts?.onStateChange?.();
-          }
-        };
-        el.onerror = () => {
-          if (this.activeClipFallbackAudio === el) {
-            this.activeClipFallbackAudio = null;
-            this.isClipPlaying = false;
-            this.activeClipUrl = null;
-            opts?.onStateChange?.();
-          }
-        };
-        await el.play();
-        return true;
+        this.ws.send(JSON.stringify({ type: 'playback_active', playing }));
       } catch {
-        this.activeClipFallbackAudio = null;
-        this.isClipPlaying = false;
-        this.activeClipUrl = null;
-        opts?.onStateChange?.();
-        return false;
+        // ignore
       }
     }
   }
@@ -325,12 +384,14 @@ export class CourtAudioAndAvatarController {
   public flushPlaybackQueue(): void {
     for (const node of this.activePlaybackNodes) {
       try {
+        node.onended = null;
         node.stop();
       } catch {
         // ignore
       }
     }
     this.activePlaybackNodes = [];
+    this.notifyServerPlaybackState(false);
     if (this.audioCtx) {
       this.scheduledPlayTime = this.audioCtx.currentTime;
     }
@@ -356,28 +417,36 @@ export class CourtAudioAndAvatarController {
     src.connect(this.voiceGain!);
 
     const now = ctx.currentTime;
-    if (this.scheduledPlayTime < now + 0.02) {
-      this.scheduledPlayTime = now + 0.04;
+    // Start a new reply stream with a smooth 90ms mobile Wi-Fi jitter cushion;
+    // once playing, only re-anchor on an actual buffer underrun (`scheduledPlayTime < now`)
+    // so micro-jitter never injects mid-word gaps over 20+ minute calls!
+    if (this.activePlaybackNodes.length === 0 || this.scheduledPlayTime < now) {
+      this.scheduledPlayTime = now + 0.09;
     }
     src.start(this.scheduledPlayTime);
     this.scheduledPlayTime += audioBuf.duration;
 
     this.activePlaybackNodes.push(src);
+    this.notifyServerPlaybackState(true);
     src.onended = () => {
       const idx = this.activePlaybackNodes.indexOf(src);
       if (idx >= 0) this.activePlaybackNodes.splice(idx, 1);
-      if (this.activePlaybackNodes.length === 0 && onLevel) onLevel(0);
+      if (this.activePlaybackNodes.length === 0) {
+        this.notifyServerPlaybackState(false);
+        if (onLevel) onLevel(0);
+      }
     };
   }
 
   /**
-   * Starts a live two-way `gpt-live-1.1` + `TalkingAvatar` call with a specific character.
+   * Starts a live two-way Fish Live 3 / `gpt-live-1.1` + `TalkingAvatar` call with a specific character.
    */
   public async startLiveCharacterCall(params: {
     caseId: string;
     characterId: string;
     enableVideo: boolean;
     avatarContainerEl: HTMLElement | null;
+    getAvatarContainerEl?: () => HTMLElement | null;
     onStatus: (state: string, detail?: string) => void;
     onTranscriptDelta: (ev: {
       speaker: 'PLAYER' | 'CHARACTER';
@@ -404,6 +473,7 @@ export class CourtAudioAndAvatarController {
     onLatencyMeasured: (kind: 'AUDIO' | 'AVATAR', ms: number) => void;
   }): Promise<void> {
     await this.stopLiveCharacterCall();
+    this.stopRecordedClip();
     const ctx = this.ensureAudioUnlocked();
 
     params.onStatus('REQUESTING_MIC', 'Requesting microphone permission…');
@@ -418,9 +488,14 @@ export class CourtAudioAndAvatarController {
     });
 
     this.avatarVideoEnabled = params.enableVideo;
-    this.activeAvatarContainerEl = params.avatarContainerEl;
+    this.activeAvatarContainerEl = params.getAvatarContainerEl?.() || params.avatarContainerEl;
     this.liveCallOpen = true;
+    this.reportedPlaybackActive = false;
     this.updateMix({});
+
+    if (!params.enableVideo) {
+      params.onAvatarVideoState('FALLBACK', 'Portrait + Live Voice (Video off)');
+    }
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const selectedEngine = getSavedEngineMode();
@@ -441,6 +516,16 @@ export class CourtAudioAndAvatarController {
 
     socket.onopen = () => {
       if (this.ws !== socket) return;
+      if (this.wsPingTimer) clearInterval(this.wsPingTimer);
+      this.wsPingTimer = setInterval(() => {
+        if (this.ws === socket && socket.readyState === WebSocket.OPEN) {
+          try {
+            socket.send(JSON.stringify({ type: 'client_ping', ts: Date.now() }));
+          } catch {
+            // ignore
+          }
+        }
+      }, 20_000);
       params.onStatus(
         'CONNECTING_MODEL',
         selectedEngine === 'FISH_CLAUDE'
@@ -469,11 +554,43 @@ export class CourtAudioAndAvatarController {
           );
         } else if (type === 'avatar_ready') {
           const endpoint = String(msg.endpoint || '');
-          if (params.avatarContainerEl && endpoint && this.avatarVideoEnabled) {
-            params.onAvatarVideoState('CONNECTING');
-            params.avatarContainerEl.innerHTML = '';
+          if (endpoint && this.avatarVideoEnabled) {
+            // Render CONNECTING state FIRST, then resolve the LIVE mounted DOM node in document.body!
+            params.onAvatarVideoState('CONNECTING', 'Connecting live witness video…');
+            const liveMountEl =
+              params.getAvatarContainerEl?.() ||
+              document.getElementById('talking-avatar-mount') ||
+              params.avatarContainerEl;
+            if (!liveMountEl) {
+              params.onAvatarVideoState(
+                'FALLBACK',
+                'Portrait + Live Voice (Video viewport collapsed)'
+              );
+              return;
+            }
+            this.activeAvatarContainerEl = liveMountEl;
+            liveMountEl.innerHTML = '';
+
+            if (this.avatarConnectWatchdog) clearTimeout(this.avatarConnectWatchdog);
+            this.avatarConnectWatchdog = setTimeout(() => {
+              this.avatarConnectWatchdog = null;
+              if (this.ws !== socket) return;
+              if (this.avatarView) {
+                try {
+                  this.avatarView.disconnect();
+                } catch {
+                  // ignore
+                }
+                this.avatarView = null;
+              }
+              params.onAvatarVideoState(
+                'FALLBACK',
+                'Live face video timed out on this network — using Portrait + Live Voice'
+              );
+            }, 12_000);
+
             this.avatarView = new LiveAvatarView({
-              container: params.avatarContainerEl,
+              container: liveMountEl,
               endpoint: async (body) => {
                 const headers: Record<string, string> = { 'Content-Type': 'application/json' };
                 if (tok) headers['X-Court-Session'] = tok;
@@ -489,21 +606,43 @@ export class CourtAudioAndAvatarController {
               onStatus: (st) => {
                 if (this.ws !== socket) return;
                 if (st === 'live') {
+                  if (this.avatarConnectWatchdog) {
+                    clearTimeout(this.avatarConnectWatchdog);
+                    this.avatarConnectWatchdog = null;
+                  }
+                  this.notifyServerPlaybackState(false);
                   if (socket.readyState === WebSocket.OPEN) {
                     socket.send(JSON.stringify({ type: 'avatar_view_connected' }));
                   }
                   params.onAvatarVideoState('LIVE');
                 } else if (st === 'muted') {
+                  if (this.avatarConnectWatchdog) {
+                    clearTimeout(this.avatarConnectWatchdog);
+                    this.avatarConnectWatchdog = null;
+                  }
                   params.onAvatarVideoState('MUTED', 'Tap Unmute Video Sound');
                 } else if (st === 'closed') {
-                  params.onAvatarVideoState('FALLBACK', 'Avatar video closed');
+                  if (this.avatarConnectWatchdog) {
+                    clearTimeout(this.avatarConnectWatchdog);
+                    this.avatarConnectWatchdog = null;
+                  }
+                  params.onAvatarVideoState(
+                    'FALLBACK',
+                    'Portrait + Live Voice (Avatar video closed)'
+                  );
                 }
               },
               onError: (err) => {
                 if (this.ws !== socket) return;
+                if (this.avatarConnectWatchdog) {
+                  clearTimeout(this.avatarConnectWatchdog);
+                  this.avatarConnectWatchdog = null;
+                }
                 params.onAvatarVideoState(
                   'FALLBACK',
-                  err instanceof Error ? err.message : 'Video fallback'
+                  err instanceof Error
+                    ? `Portrait + Live Voice (${err.message})`
+                    : 'Portrait + Live Voice'
                 );
               },
             });
@@ -513,6 +652,10 @@ export class CourtAudioAndAvatarController {
             this.avatarView.connect();
           }
         } else if (type === 'avatar_fallback') {
+          if (this.avatarConnectWatchdog) {
+            clearTimeout(this.avatarConnectWatchdog);
+            this.avatarConnectWatchdog = null;
+          }
           if (this.avatarView) {
             try {
               this.avatarView.disconnect();
@@ -521,18 +664,23 @@ export class CourtAudioAndAvatarController {
             }
             this.avatarView = null;
           }
-          params.onAvatarVideoState('FALLBACK', String(msg.reason || 'Portrait mode'));
+          params.onAvatarVideoState(
+            'FALLBACK',
+            String(msg.reason || 'Portrait + Live Voice')
+          );
         } else if (type === 'audio_delta' && typeof msg.pcm24kBase64 === 'string') {
           if (typeof msg.latencyFromInputMs === 'number' && msg.latencyFromInputMs < 15_000) {
             params.onLatencyMeasured('AUDIO', msg.latencyFromInputMs);
           }
           this.playPcm24kChunk(msg.pcm24kBase64, params.onVoiceLevel);
         } else if (type === 'avatar_speech_started') {
+          this.notifyServerPlaybackState(true);
           if (typeof msg.latencyFromInputMs === 'number' && msg.latencyFromInputMs < 15_000) {
             params.onLatencyMeasured('AVATAR', msg.latencyFromInputMs);
           }
           params.onStatus('CHARACTER_SPEAKING', 'Witness speaking…');
         } else if (type === 'avatar_speech_ended') {
+          this.notifyServerPlaybackState(false);
           params.onStatus('LISTENING', 'Listening…');
         } else if (type === 'flush_audio') {
           this.flushPlaybackQueue();
@@ -563,6 +711,8 @@ export class CourtAudioAndAvatarController {
           });
         } else if (type === 'case_state_synced') {
           params.onCaseSynced();
+        } else if (type === 'status_notice') {
+          params.onStatus('LISTENING', String(msg.message || 'Listening…'));
         } else if (type === 'error') {
           params.onStatus('ERROR', String(msg.message || 'Voice error'));
         } else if (type === 'session_closed') {
@@ -590,7 +740,7 @@ export class CourtAudioAndAvatarController {
   ): void {
     if (!this.micStream) return;
     this.micSource = ctx.createMediaStreamSource(this.micStream);
-    this.micProcessor = ctx.createScriptProcessor(4096, 1, 1);
+    this.micProcessor = ctx.createScriptProcessor(2048, 1, 1);
 
     this.micProcessor.onaudioprocess = (e) => {
       if (!this.liveCallOpen || socket.readyState !== WebSocket.OPEN) return;
@@ -611,6 +761,7 @@ export class CourtAudioAndAvatarController {
 
     const zeroGain = ctx.createGain();
     zeroGain.gain.value = 0;
+    this.micZeroGain = zeroGain;
     this.micSource.connect(this.micProcessor);
     this.micProcessor.connect(zeroGain);
     zeroGain.connect(ctx.destination);
@@ -631,13 +782,19 @@ export class CourtAudioAndAvatarController {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'set_avatar_video', enabled }));
     }
-    if (!enabled && this.avatarView) {
-      try {
-        this.avatarView.disconnect();
-      } catch {
-        // ignore
+    if (!enabled) {
+      if (this.avatarConnectWatchdog) {
+        clearTimeout(this.avatarConnectWatchdog);
+        this.avatarConnectWatchdog = null;
       }
-      this.avatarView = null;
+      if (this.avatarView) {
+        try {
+          this.avatarView.disconnect();
+        } catch {
+          // ignore
+        }
+        this.avatarView = null;
+      }
     }
   }
 
@@ -658,6 +815,14 @@ export class CourtAudioAndAvatarController {
 
   private cleanupMicAndAvatarOnly(): void {
     this.flushPlaybackQueue();
+    if (this.wsPingTimer) {
+      clearInterval(this.wsPingTimer);
+      this.wsPingTimer = null;
+    }
+    if (this.avatarConnectWatchdog) {
+      clearTimeout(this.avatarConnectWatchdog);
+      this.avatarConnectWatchdog = null;
+    }
     if (this.avatarView) {
       try {
         this.avatarView.disconnect();
@@ -670,8 +835,17 @@ export class CourtAudioAndAvatarController {
       this.activeAvatarContainerEl.innerHTML = '';
       this.activeAvatarContainerEl = null;
     }
+    if (this.micZeroGain) {
+      try {
+        this.micZeroGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micZeroGain = null;
+    }
     if (this.micProcessor) {
       try {
+        this.micProcessor.onaudioprocess = null;
         this.micProcessor.disconnect();
       } catch {
         // ignore
@@ -707,6 +881,7 @@ export class CourtAudioAndAvatarController {
       }
     }
     this.liveCallOpen = false;
+    this.reportedPlaybackActive = false;
     this.updateMix({});
   }
 

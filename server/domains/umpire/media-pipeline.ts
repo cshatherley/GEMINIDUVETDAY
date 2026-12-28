@@ -205,11 +205,17 @@ export async function synthesizeSpokenClip(params: {
   caseId?: string;
   jobId?: string;
   text: string;
-  voiceRole: 'UMPIRE_CLERK' | 'PRESIDING_JUDGE' | 'OPPOSING_COUNSEL' | 'AUDIO_EXHIBIT';
+  voiceRole: 'UMPIRE_CLERK' | 'PRESIDING_JUDGE' | 'OPPOSING_COUNSEL' | 'AUDIO_EXHIBIT' | 'WITNESS';
+  fishVoiceReferenceId?: string;
   cacheKey?: string;
   skipExternalForUnitTest?: boolean;
 }): Promise<{ publicUrl?: string; providerUsed?: 'fish' | 'openai' }> {
-  if (params.skipExternalForUnitTest || !params.text.trim()) {
+  const spokenText = params.text
+    .replace(/\*[^*\n]{1,280}\*/g, ' ')
+    .replace(/\*/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  if (params.skipExternalForUnitTest || !spokenText) {
     return {};
   }
 
@@ -246,6 +252,7 @@ export async function synthesizeSpokenClip(params: {
         PRESIDING_JUDGE: 'c4e84d4cd97b4153bcd78560460f1c61', // Patricia (judicial gravitas)
         OPPOSING_COUNSEL: 'b905eff67d954eb7bbe0754e6e62b3ea', // Marco (courtroom advocate)
         AUDIO_EXHIBIT: 'a47bfeff3bc1493cb92a04c8fe4eb762', // Owen (recorded exhibit voice)
+        WITNESS: '1c8ce946e6c847e6a3b32a88cce2a1e4', // Clara (default witness if unspecified)
       };
 
       const fishClient = new FishAudioClient({
@@ -255,8 +262,8 @@ export async function synthesizeSpokenClip(params: {
       });
       const stream = await fishClient.textToSpeech.convert(
         {
-          text: params.text.slice(0, 3800),
-          reference_id: fishVoiceByRole[params.voiceRole],
+          text: spokenText.slice(0, 3800),
+          reference_id: params.fishVoiceReferenceId || fishVoiceByRole[params.voiceRole],
           format: 'mp3',
           mp3_bitrate: 128,
         },
@@ -273,7 +280,7 @@ export async function synthesizeSpokenClip(params: {
           operation: `tts_${params.voiceRole.toLowerCase()}`,
           model: SERVER_CONFIG.models.fishTtsModel,
           mediaCount: 1,
-          estimatedCostUsd: Number(((params.text.length / 1_000_000) * 15).toFixed(5)),
+          estimatedCostUsd: Number(((spokenText.length / 1_000_000) * 15).toFixed(5)),
           latencyMs: Date.now() - startMs,
         });
         return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
@@ -292,16 +299,17 @@ export async function synthesizeSpokenClip(params: {
     const startMs = Date.now();
     try {
       const client = new OpenAI({ apiKey: openAiKey, timeout: 45_000 });
-      const voiceMap: Record<typeof params.voiceRole, 'onyx' | 'nova' | 'echo' | 'fable'> = {
+      const voiceMap: Record<typeof params.voiceRole, 'onyx' | 'nova' | 'echo' | 'fable' | 'shimmer'> = {
         UMPIRE_CLERK: 'fable',
         PRESIDING_JUDGE: 'nova',
         OPPOSING_COUNSEL: 'onyx',
         AUDIO_EXHIBIT: 'echo',
+        WITNESS: 'shimmer',
       };
       const mp3 = await client.audio.speech.create({
         model: 'tts-1-hd',
         voice: voiceMap[params.voiceRole],
-        input: params.text.slice(0, 3800),
+        input: spokenText.slice(0, 3800),
       });
       const buf = Buffer.from(await mp3.arrayBuffer());
       if (isValidMp3Buffer(buf)) {

@@ -17,17 +17,20 @@ import type {
   ProceduralStage,
 } from '../src/shared/rules.js';
 import { STAGE_LABELS } from '../src/shared/rules.js';
-import type {
-  CaseHistoryEntryPublic,
-  CasePublic,
-  EvidenceCategory,
-  EvidenceItemPublic,
-  LiveWitnessNoteEntry,
-  PlayerAccountSummaryPublic,
-  PostVerdictRevealPublic,
-  UmpireJobStatusPublic,
-  VoiceReasoningEngine,
-  WitnessPrepQuestion,
+import {
+  deriveEffectiveTrialState,
+  getEligibleTrialWitnessesForSide,
+  type CaseHistoryEntryPublic,
+  type CasePublic,
+  type EvidenceCategory,
+  type EvidenceItemPublic,
+  type LiveWitnessNoteEntry,
+  type PlayerAccountSummaryPublic,
+  type PostVerdictRevealPublic,
+  type UmpireJobStatusPublic,
+  type VoiceReasoningEngine,
+  type WitnessPrepQuestion,
+  type WitnessQuestionScope,
 } from '../src/shared/types.js';
 import type { DeveloperCaseInspectionBundle } from '../src/shared/dev-types.js';
 import {
@@ -50,6 +53,7 @@ import {
   type CaseLibraryTab,
 } from './case-library-ui.js';
 import {
+  describeExhibitCourtStatus,
   renderInterviewScratchpadPanel,
   type ScratchpadSubTab,
 } from './interview-scratchpad-ui.js';
@@ -141,14 +145,20 @@ interface AppState {
   lastAudioLatencyMs: number | null;
   lastAvatarLatencyMs: number | null;
   shownExhibitInCall: string | null;
+  lastShownReceiptMessage: string | null;
   liveExhibitPickerOpen: boolean;
   liveExhibitFilter: string;
   transcriptSearch: string;
   lastCopiedBadgeKey: string | null;
+  opponentSilentPace: boolean;
+  latestOpponentTenderedEvidenceId: string | null;
 
   // Interview & Cross-Examination Preparation Scratchpad UI state
   scratchpadExpanded: boolean;
   scratchpadSubTab: ScratchpadSubTab;
+  scratchpadQuestionScope: WitnessQuestionScope;
+  scratchpadQuestionScopeManuallySet: boolean;
+  scratchpadHideFinished: boolean;
   scratchpadCharacterId: string | null;
   scratchpadDraftQuestion: string;
   scratchpadDraftExhibitId: string;
@@ -163,7 +173,9 @@ interface AppState {
   scratchpadLiveNotesScope: 'CURRENT_WITNESS' | 'ALL_WITNESSES';
   scratchpadSyncStatus: 'IDLE' | 'SAVING' | 'SAVED';
 
-  // Monologue Recording (Opening & Closing)
+  // Private Teleprompter & Monologue Recording (Opening & Closing + Live Witness Call)
+  teleprompterExpanded: boolean;
+  teleprompterTab: 'OUTLINE' | 'THEORY' | 'EXHIBITS';
   monologueRecording: boolean;
   monologueDraftText: string;
   activeMonologueStopper:
@@ -179,12 +191,17 @@ interface AppState {
     | 'COUNSEL_ACCOUNT'
     | 'TENDER_EXHIBIT'
     | 'RAISE_OBJECTION'
+    | 'CONFIRM_PHASE_END'
     | 'CONFIRM_CONSULTATION'
     | 'FIX_STT_TYPO'
     | 'PIN_NOTE'
     | 'COPY_FALLBACK';
   modalTargetEvidenceId?: string;
   modalTargetUtteranceId?: string;
+  modalObjectionTargetEvidenceId?: string;
+  pendingPhaseEndKind?: 'CONCLUDE_EXAM' | 'REST_CASE' | 'HANDOVER_AFTER_OPPONENT_REST';
+  pendingPhaseEndTitle?: string;
+  pendingPhaseEndBody?: string;
   modalSttDraft?: string;
   pendingConsultationQuestion?: string;
   proceduralHelpReply?: string;
@@ -263,13 +280,19 @@ const state: AppState = {
   lastAudioLatencyMs: null,
   lastAvatarLatencyMs: null,
   shownExhibitInCall: null,
+  lastShownReceiptMessage: null,
   liveExhibitPickerOpen: false,
   liveExhibitFilter: '',
   transcriptSearch: '',
   lastCopiedBadgeKey: null,
+  opponentSilentPace: false,
+  latestOpponentTenderedEvidenceId: null,
 
   scratchpadExpanded: true,
   scratchpadSubTab: 'QUESTIONS',
+  scratchpadQuestionScope: 'INTERVIEW',
+  scratchpadQuestionScopeManuallySet: false,
+  scratchpadHideFinished: false,
   scratchpadCharacterId: null,
   scratchpadDraftQuestion: '',
   scratchpadDraftExhibitId: '',
@@ -284,6 +307,8 @@ const state: AppState = {
   scratchpadLiveNotesScope: 'CURRENT_WITNESS',
   scratchpadSyncStatus: 'IDLE',
 
+  teleprompterExpanded: true,
+  teleprompterTab: 'OUTLINE',
   monologueRecording: false,
   monologueDraftText: '',
   activeMonologueStopper: null,
@@ -571,6 +596,17 @@ async function openCaseById(caseId: string): Promise<void> {
     state.postVerdictReveal = null;
     state.devInspection = null;
     state.view = 'CASE_WORKSPACE';
+    const isTrialStage =
+      caseData.currentStage === 'TRIAL_OPENING' ||
+      caseData.currentStage === 'TRIAL_PROSECUTION_CASE' ||
+      caseData.currentStage === 'TRIAL_DEFENCE_CASE' ||
+      caseData.currentStage === 'TRIAL_CLOSING';
+    state.activeTab =
+      caseData.verdict || caseData.currentStage === 'POST_TRIAL_REVEAL'
+        ? 'DOCKET'
+        : isTrialStage
+          ? 'SPEAK'
+          : 'DOSSIER';
     state.selectedEvidenceId = caseData.dossier[0]?.evidenceId || null;
     state.selectedPageNumber = 1;
     const defaultChar =
@@ -580,12 +616,16 @@ async function openCaseById(caseId: string): Promise<void> {
       null;
     state.selectedCharacterId = defaultChar;
     state.scratchpadCharacterId = defaultChar;
+    state.scratchpadQuestionScope = isTrialStage ? 'COURT' : 'INTERVIEW';
+    state.scratchpadQuestionScopeManuallySet = false;
     state.scratchpadPeekEvidenceId = null;
     state.scratchpadEditingQuestionId = null;
     state.scratchpadSyncStatus = 'IDLE';
     state.liveRollingSpeaker = '';
     state.liveRollingText = '';
     state.shownExhibitInCall = null;
+    state.lastShownReceiptMessage = null;
+    state.latestOpponentTenderedEvidenceId = null;
     state.liveExhibitPickerOpen = false;
     state.liveExhibitFilter = '';
     state.avatarVideoState = 'IDLE';
@@ -616,12 +656,17 @@ function getActiveSceneBackdrop(c: CasePublic): string {
 }
 
 function getDisplayCharacter(c: CasePublic) {
-  const targetId =
-    c.currentStage === 'TRIAL_PROSECUTION_CASE' || c.currentStage === 'TRIAL_DEFENCE_CASE'
-      ? c.activeWitnessId || state.selectedCharacterId
-      : c.currentStage === 'VERDICT_DELIBERATION' || c.currentStage === 'VERDICT_LOCKED'
-        ? c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE')?.characterId
-        : state.selectedCharacterId;
+  const isExam =
+    c.currentStage === 'TRIAL_PROSECUTION_CASE' || c.currentStage === 'TRIAL_DEFENCE_CASE';
+  const eff = isExam ? deriveEffectiveTrialState(c) : null;
+  const oppCharId = c.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL')?.characterId;
+
+  const targetId = isExam
+    ? c.activeWitnessId ||
+      (eff?.turnOwner === 'OPPOSING_COUNSEL' ? oppCharId : state.selectedCharacterId)
+    : c.currentStage === 'VERDICT_DELIBERATION' || c.currentStage === 'VERDICT_LOCKED'
+      ? c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE')?.characterId
+      : state.selectedCharacterId;
   return (
     c.cast.find((m) => m.characterId === targetId) ||
     c.cast.find((m) => m.canCallAtTrial) ||
@@ -825,6 +870,7 @@ function renderDossierTab(c: CasePublic): string {
         return `<div class="chamber-card"><p style="color:var(--text-muted);">Pin a second dossier item to Slot ${slot} to compare dates, quotes, and provenance side by side.</p></div>`;
       }
       const copyKey = `doc:${doc.evidenceId}`;
+      const docSt = describeExhibitCourtStatus(doc, c, state.shownExhibitInCall);
       return `
         <article class="vellum-sheet" style="margin-top:0;">
           <div class="vellum-meta" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.35rem;">
@@ -833,7 +879,7 @@ function renderDossierTab(c: CasePublic): string {
               <button type="button" class="btn-copy-chip ${state.lastCopiedBadgeKey === copyKey ? 'copied-flash' : ''}" data-copy-doc="${esc(doc.evidenceId)}">
                 ${state.lastCopiedBadgeKey === copyKey ? '✓ Copied' : '📋 Copy'}
               </button>
-              <span class="badge" style="color:var(--ink-vellum);border-color:rgba(0,0,0,0.25);">${esc(doc.exhibitStatus)}</span>
+              <span class="badge ${docSt.badgeClass}" style="${docSt.badgeClass ? '' : 'color:var(--ink-vellum);border-color:rgba(0,0,0,0.25);'}">${esc(docSt.shortLabel)}</span>
             </div>
           </div>
           <h3 style="font-size:1.25rem;margin-bottom:0.45rem;">${esc(doc.title)}</h3>
@@ -904,8 +950,17 @@ function renderDossierTab(c: CasePublic): string {
     { id: 'AUDIO_EXHIBITS', label: 'Audio' },
   ];
 
-  const canTenderNow =
+  const isExamStage =
     c.currentStage === 'TRIAL_PROSECUTION_CASE' || c.currentStage === 'TRIAL_DEFENCE_CASE';
+  const effTrial = isExamStage ? deriveEffectiveTrialState(c) : null;
+  const isPrepStage = c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION';
+  const canTenderNow =
+    isExamStage &&
+    Boolean(c.activeWitnessId) &&
+    effTrial?.turnOwner === 'PLAYER';
+  const canShowToWitnessNow =
+    isPrepStage ||
+    (isExamStage && Boolean(c.activeWitnessId) && effTrial?.turnOwner === 'PLAYER');
 
   return `
     <div>
@@ -971,12 +1026,7 @@ function renderDossierTab(c: CasePublic): string {
                 .map((item) => {
                   const isUnread = !readSet.has(item.evidenceId);
                   const isSelected = selectedDoc?.evidenceId === item.evidenceId;
-                  const statusClass =
-                    item.exhibitStatus === 'ADMITTED'
-                      ? 'badge-admitted'
-                      : item.exhibitStatus === 'EXCLUDED'
-                        ? 'badge-excluded'
-                        : '';
+                  const itemStatus = describeExhibitCourtStatus(item, c, state.shownExhibitInCall);
                   return `
                   <div
                     class="dossier-item-card ${isUnread ? 'unread' : ''}"
@@ -987,9 +1037,9 @@ function renderDossierTab(c: CasePublic): string {
                       <span style="font-family:var(--font-mono);font-size:0.8rem;color:var(--accent-brass-strong);">
                         ${bookSet.has(item.evidenceId) ? '★ ' : ''}${esc(item.evidenceId)} · ${esc(item.documentDate)}
                       </span>
-                      <div style="display:flex;gap:0.3rem;">
+                      <div style="display:flex;gap:0.3rem;flex-wrap:wrap;">
                         ${isUnread ? `<span class="badge badge-brass">UNREAD</span>` : ''}
-                        <span class="badge ${statusClass}">${esc(item.exhibitStatus.replace('_', ' '))}</span>
+                        <span class="badge ${itemStatus.badgeClass}" data-testid="exhibit-status-badge-${esc(item.evidenceId)}">${esc(itemStatus.shortLabel)}</span>
                       </div>
                     </div>
                     <div style="font-weight:700;font-size:1rem;margin-bottom:0.2rem;">${esc(item.title)}</div>
@@ -1006,12 +1056,18 @@ function renderDossierTab(c: CasePublic): string {
           ? (() => {
               const docCopyKey = `doc:${selectedDoc.evidenceId}`;
               const isDocCopied = state.lastCopiedBadgeKey === docCopyKey;
+              const selStatus = describeExhibitCourtStatus(
+                selectedDoc,
+                c,
+                state.shownExhibitInCall
+              );
               return `
         <article class="vellum-sheet" id="active-document-viewer">
           <div class="vellum-meta">
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
               <strong>${esc(selectedDoc.evidenceId)} · ${esc(selectedDoc.category.replace(/_/g, ' '))}</strong>
               <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                <span class="badge ${selStatus.badgeClass}" style="${selStatus.badgeClass ? '' : 'color:var(--ink-vellum);border-color:rgba(0,0,0,0.3);'}">${esc(selStatus.label)}</span>
                 <span>Date: ${esc(selectedDoc.documentDate)}</span>
                 <button
                   type="button"
@@ -1124,22 +1180,258 @@ function renderDossierTab(c: CasePublic): string {
             <button type="button" class="btn btn-compact" data-pin-compare="${esc(selectedDoc.evidenceId)}">
               Pin to Compare
             </button>
-            <button type="button" class="btn btn-compact" data-show-witness="${esc(selectedDoc.evidenceId)}">
-              Show Witness
-            </button>
             <button type="button" class="btn btn-compact" data-quick-note="${esc(selectedDoc.evidenceId)}">
               + Pin Note
             </button>
+            <button
+              type="button"
+              class="btn btn-brass btn-compact"
+              data-show-witness="${esc(selectedDoc.evidenceId)}"
+              ${!canShowToWitnessNow ? 'disabled' : ''}
+              title="Place exhibit before witness for questioning (does NOT admit to Judge's record)"
+            >
+              👁 Show Witness ${selStatus.isShownToWitness ? '✓' : ''}
+            </button>
             ${
-              canTenderNow && selectedDoc.exhibitStatus !== 'ADMITTED'
-                ? `<button type="button" class="btn btn-verdigris btn-compact" id="btn-tender-exhibit" data-tender-doc="${esc(selectedDoc.evidenceId)}">Tender Exhibit to Court</button>`
-                : ''
+              selStatus.isAdmitted
+                ? `<span class="badge badge-admitted" style="padding:0.35rem 0.7rem;font-size:0.8rem;">✓ Admitted Court Evidence</span>`
+                : isExamStage
+                  ? `<button
+                      type="button"
+                      class="btn btn-verdigris btn-compact"
+                      id="btn-tender-exhibit"
+                      data-tender-doc="${esc(selectedDoc.evidenceId)}"
+                      ${!canTenderNow ? 'disabled' : ''}
+                      title="Formally submit exhibit for admission into the Blind Judge's Court Record"
+                    >
+                      ⚖ Tender Exhibit ${selStatus.isExcluded ? '(Re-Tender)' : ''}
+                    </button>`
+                  : ''
             }
           </div>
         </article>
       `;
             })()
           : ''
+      }
+    </div>
+  `;
+}
+
+function renderCourtroomTurnBanner(c: CasePublic): string {
+  const isCourtStage =
+    c.currentStage === 'TRIAL_OPENING' ||
+    c.currentStage === 'TRIAL_PROSECUTION_CASE' ||
+    c.currentStage === 'TRIAL_DEFENCE_CASE' ||
+    c.currentStage === 'TRIAL_CLOSING' ||
+    c.currentStage === 'VERDICT_DELIBERATION';
+  if (!isCourtStage) return '';
+
+  const eff = deriveEffectiveTrialState(c);
+  const oppMember = c.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
+  const judgeMember = c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+  const swornWitness = c.activeWitnessId
+    ? c.cast.find((m) => m.characterId === c.activeWitnessId) || null
+    : null;
+
+  const oppSideLabel = c.opposingRole === 'PROSECUTION' ? 'Crown' : 'Defence';
+  const playerSideLabel = c.playerRole === 'PROSECUTION' ? 'Crown' : 'Defence';
+
+  const turnOwnerText =
+    eff.turnOwner === 'PLAYER'
+      ? `YOUR TURN (${playerSideLabel.toUpperCase()} COUNSEL)`
+      : eff.turnOwner === 'OPPOSING_COUNSEL'
+        ? `${oppSideLabel.toUpperCase()} COUNSEL (${oppMember?.fullName || 'Opposing KC'})`
+        : eff.turnOwner === 'JUDGE'
+          ? `PRESIDING BENCH (${judgeMember?.fullName || 'Presiding Judge'})`
+          : 'COURT CONVENED';
+
+  const bannerModifier =
+    eff.turnOwner === 'PLAYER'
+      ? 'player-turn'
+      : eff.turnOwner === 'OPPOSING_COUNSEL'
+        ? 'opponent-turn'
+        : '';
+
+  return `
+    <section
+      class="court-turn-banner ${bannerModifier}"
+      data-testid="courtroom-turn-banner"
+      aria-label="Courtroom Turn and Examination Status"
+    >
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+          <span class="badge ${eff.turnOwner === 'PLAYER' ? 'badge-brass' : eff.turnOwner === 'OPPOSING_COUNSEL' ? 'badge-crimson' : ''}">
+            ${eff.turnOwner === 'PLAYER' ? '● YOUR FLOOR' : eff.turnOwner === 'OPPOSING_COUNSEL' ? `● ${oppSideLabel.toUpperCase()} FLOOR` : '⚖ BENCH'}
+          </span>
+          <span style="font-family:var(--font-mono);font-size:0.73rem;color:var(--accent-brass-strong);">
+            ${esc(STAGE_LABELS[c.currentStage])}
+          </span>
+        </div>
+        ${
+          audioCtrl.isClipPlaying
+            ? `<button
+                type="button"
+                id="btn-banner-skip-audio"
+                class="btn btn-brass btn-compact"
+                style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.73rem;"
+              >
+                ⏭ Skip Audio
+              </button>`
+            : ''
+        }
+      </div>
+
+      <div class="court-turn-grid">
+        <div class="court-turn-cell">
+          <div class="court-turn-kicker">Whose Turn</div>
+          <div class="court-turn-val" data-testid="banner-whose-turn" title="${esc(turnOwnerText)}">${esc(turnOwnerText)}</div>
+        </div>
+        <div class="court-turn-cell">
+          <div class="court-turn-kicker">Examination Type</div>
+          <div class="court-turn-val" data-testid="banner-exam-type" title="${esc(eff.examinationLabel)}">${esc(eff.examinationLabel)}</div>
+        </div>
+        <div class="court-turn-cell" style="grid-column:span 2;">
+          <div class="court-turn-kicker">Current Witness in the Box</div>
+          <div class="court-turn-val" data-testid="banner-current-witness">
+            ${
+              swornWitness
+                ? `${esc(swornWitness.fullName)} — ${esc(swornWitness.titleOrOccupation)}`
+                : 'Witness Box Empty'
+            }
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size:0.8rem;color:var(--text-secondary);line-height:1.35;" data-testid="banner-player-actions">
+        <strong style="color:var(--accent-brass-strong);">Available Action:</strong> ${esc(eff.allowedPlayerActionsSummary)}
+      </div>
+    </section>
+  `;
+}
+
+function renderPrivateMonologueTeleprompter(c: CasePublic, isOpening: boolean): string {
+  const admitted = c.dossier.filter((d) => d.exhibitStatus === 'ADMITTED');
+  const pins = c.notebook.annotations || [];
+  const outlineText = c.notebook.closingPrepNotes?.trim() || '';
+  const theoryText = c.notebook.caseTheorySummary?.trim() || '';
+
+  return `
+    <div
+      class="private-teleprompter ${state.monologueRecording ? 'recording-live' : ''}"
+      data-testid="private-teleprompter"
+    >
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;">
+        <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+          <span style="font-family:var(--font-mono);font-size:0.72rem;font-weight:700;color:var(--accent-brass-strong);">
+            📜 PRIVATE TELEPROMPTER ${state.monologueRecording ? '· LIVE WHILE RECORDING' : ''}
+          </span>
+          <span class="badge badge-brass" style="font-size:0.65rem;">COUNSEL EYES ONLY</span>
+        </div>
+        <button
+          type="button"
+          id="btn-toggle-teleprompter"
+          class="btn btn-compact"
+          style="min-height:26px;padding:0.1rem 0.5rem;font-size:0.72rem;"
+        >
+          ${state.teleprompterExpanded ? 'Minimize ▲' : 'Show Notes ▼'}
+        </button>
+      </div>
+
+      ${
+        !state.teleprompterExpanded
+          ? ''
+          : `
+            <div style="display:flex;gap:0.3rem;flex-wrap:wrap;margin-bottom:0.45rem;">
+              <button
+                type="button"
+                class="filter-chip ${state.teleprompterTab === 'OUTLINE' ? 'active' : ''}"
+                data-teleprompter-tab="OUTLINE"
+                style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.73rem;"
+              >
+                Speech Outline
+              </button>
+              <button
+                type="button"
+                class="filter-chip ${state.teleprompterTab === 'THEORY' ? 'active' : ''}"
+                data-teleprompter-tab="THEORY"
+                style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.73rem;"
+              >
+                Case Theory &amp; Timeline
+              </button>
+              <button
+                type="button"
+                class="filter-chip ${state.teleprompterTab === 'EXHIBITS' ? 'active' : ''}"
+                data-teleprompter-tab="EXHIBITS"
+                style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.73rem;"
+              >
+                ${isOpening ? `Pinned Notes (${pins.length})` : `Admitted (${admitted.length}) &amp; Pins (${pins.length})`}
+              </button>
+            </div>
+
+            <div class="teleprompter-scroll" style="font-size:0.85rem;line-height:1.45;">
+              ${
+                state.teleprompterTab === 'OUTLINE'
+                  ? outlineText
+                    ? `<div style="white-space:pre-wrap;">${esc(outlineText)}</div>`
+                    : theoryText
+                      ? `<div style="white-space:pre-wrap;">${esc(theoryText)}</div>`
+                      : `<div style="color:var(--text-muted);">No speech outline saved in Notebook yet. Switch to <strong>Pinned Notes</strong> or jot points in your Notebook tab—everything stays readable here while your microphone records.</div>`
+                  : state.teleprompterTab === 'THEORY'
+                    ? `
+                      ${
+                        theoryText
+                          ? `<div style="white-space:pre-wrap;margin-bottom:0.45rem;">${esc(theoryText)}</div>`
+                          : `<div style="color:var(--text-muted);margin-bottom:0.4rem;">No working case theory entered yet.</div>`
+                      }
+                      ${
+                        c.notebook.timelineEntries.length > 0
+                          ? `<div style="border-top:1px solid var(--border-subtle);padding-top:0.35rem;">
+                              ${c.notebook.timelineEntries
+                                .map(
+                                  (te) =>
+                                    `<div style="font-size:0.8rem;margin-bottom:0.2rem;"><strong style="font-family:var(--font-mono);color:var(--accent-brass);">${esc(te.inWorldTime)}</strong> — ${esc(te.description)}</div>`
+                                )
+                                .join('')}
+                             </div>`
+                          : ''
+                      }
+                    `
+                    : `
+                      ${
+                        !isOpening
+                          ? `<div style="margin-bottom:0.45rem;">
+                              <strong style="font-family:var(--font-mono);font-size:0.72rem;color:var(--accent-brass-strong);">ADMITTED EXHIBITS ON JUDGE'S RECORD (${admitted.length}):</strong>
+                              ${
+                                admitted.length === 0
+                                  ? `<div style="color:var(--accent-amber-warn);font-size:0.8rem;">None admitted.</div>`
+                                  : admitted
+                                      .map(
+                                        (a) =>
+                                          `<div style="font-size:0.8rem;">• <strong>${esc(a.evidenceId)}</strong> (${esc(a.documentDate)}): ${esc(a.title)}</div>`
+                                      )
+                                      .join('')
+                              }
+                             </div>`
+                          : ''
+                      }
+                      <div>
+                        <strong style="font-family:var(--font-mono);font-size:0.72rem;color:var(--accent-brass-strong);">PINNED NOTES (${pins.length}):</strong>
+                        ${
+                          pins.length === 0
+                            ? `<div style="color:var(--text-muted);font-size:0.8rem;">No pinned exhibit notes.</div>`
+                            : pins
+                                .map(
+                                  (p) =>
+                                    `<div style="font-size:0.8rem;margin-bottom:0.25rem;">• <strong>[${esc(p.evidenceId)}]</strong> ${esc(p.noteText)}</div>`
+                                )
+                                .join('')
+                        }
+                      </div>
+                    `
+              }
+            </div>
+          `
       }
     </div>
   `;
@@ -1152,8 +1444,20 @@ function renderSpeakTab(c: CasePublic): string {
   const isOpening = c.currentStage === 'TRIAL_OPENING';
   const isClosing = c.currentStage === 'TRIAL_CLOSING';
 
+  const eff = deriveEffectiveTrialState(c);
+  const oppMember = c.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
+  const oppSideTitle = c.opposingRole === 'PROSECUTION' ? 'Crown' : 'Defence';
+  const playerSideTitle = c.playerRole === 'PROSECUTION' ? 'Crown' : 'Defence';
+
   const callableCast = c.cast.filter((m) => m.canCallAtTrial);
   const activeChar = getDisplayCharacter(c);
+
+  // Sync default question sheet scope automatically if user hasn't manually overridden it
+  const effectiveQuestionScope: WitnessQuestionScope = state.scratchpadQuestionScopeManuallySet
+    ? state.scratchpadQuestionScope
+    : isPrep
+      ? 'INTERVIEW'
+      : 'COURT';
 
   // Monologue view for Opening Address or Final Closing Speech
   if (isOpening || isClosing) {
@@ -1166,12 +1470,99 @@ function renderSpeakTab(c: CasePublic): string {
           u.speakerRole === 'PLAYER_COUNSEL' &&
           u.isAdvocacyOnly
       );
+    const opponentOpeningUtt = isOpening
+      ? c.courtTranscript.find(
+          (u) => u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly
+        )
+      : undefined;
+
+    const renderOpponentClosingCard = () => {
+      if (!isClosing || !c.opponentClosingTranscript) return '';
+      return `
+        <div class="opponent-floor-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.4rem;">
+            <span class="badge badge-crimson">${esc(oppSideTitle)} Closing Speech · ${esc(oppMember?.fullName || 'Opposing Counsel')}</span>
+            <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+              ${
+                c.opponentClosingAudioUrl
+                  ? `<button
+                      type="button"
+                      class="btn btn-compact btn-brass"
+                      data-play-recorded-clip="${esc(c.opponentClosingAudioUrl)}"
+                      style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.75rem;"
+                    >
+                      ${
+                        audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === c.opponentClosingAudioUrl
+                          ? '⏭ Skip Audio'
+                          : '🔊 Play Spoken Speech'
+                      }
+                    </button>`
+                  : ''
+              }
+              <button type="button" class="btn-copy-chip" data-copy-opponent-closing="1">📋 Copy</button>
+            </div>
+          </div>
+          ${
+            c.opponentClosingAudioUrl
+              ? `<audio
+                  controls
+                  preload="metadata"
+                  data-preserve-audio="opponent-closing"
+                  data-audio-src="${esc(c.opponentClosingAudioUrl)}"
+                  src="${esc(c.opponentClosingAudioUrl)}"
+                  style="width:100%;min-height:48px;display:block;margin-bottom:0.55rem;"
+                ></audio>`
+              : ''
+          }
+          <p style="white-space:pre-wrap;font-size:0.93rem;line-height:1.5;margin:0;">${esc(c.opponentClosingTranscript)}</p>
+        </div>
+      `;
+    };
+
+    const crownClosedFirstBeforeDefence =
+      isClosing && c.opposingRole === 'PROSECUTION' && Boolean(c.opponentClosingTranscript);
 
     return `
       <div>
+        ${renderCourtroomTurnBanner(c)}
+
+        ${
+          isOpening && opponentOpeningUtt
+            ? `
+              <div class="opponent-floor-card" data-testid="opponent-opening-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.4rem;">
+                  <span class="badge badge-crimson">${esc(oppSideTitle)} Opening Address · ${esc(oppMember?.fullName || 'Opposing KC')}</span>
+                  <div style="display:flex;gap:0.35rem;align-items:center;">
+                    ${
+                      c.opponentOpeningAudioUrl
+                        ? `<button
+                            type="button"
+                            class="btn btn-brass btn-compact"
+                            data-play-recorded-clip="${esc(c.opponentOpeningAudioUrl)}"
+                            style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.75rem;"
+                          >
+                            ${
+                              audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === c.opponentOpeningAudioUrl
+                                ? '⏭ Skip Audio'
+                                : '🔊 Hear Opening'
+                            }
+                          </button>`
+                        : ''
+                    }
+                    <button type="button" class="btn-copy-chip" data-copy-utterance="${esc(opponentOpeningUtt.utteranceId)}">📋 Copy</button>
+                  </div>
+                </div>
+                <p style="white-space:pre-wrap;font-size:0.93rem;line-height:1.5;margin:0;">${esc(opponentOpeningUtt.text)}</p>
+              </div>
+            `
+            : ''
+        }
+
+        ${crownClosedFirstBeforeDefence ? renderOpponentClosingCard() : ''}
+
         <div class="chamber-card" style="border-color:var(--accent-brass);">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;">
-            <span class="badge badge-brass">${isOpening ? 'Assize Opening Address' : 'Final Closing Speech to the Bench'}</span>
+            <span class="badge badge-brass">${isOpening ? `Assize Opening Address (${playerSideTitle})` : `Final Closing Speech (${playerSideTitle})`}</span>
             ${
               playerUtterance
                 ? `<button type="button" class="btn-copy-chip" data-copy-utterance="${esc(playerUtterance.utteranceId)}">📋 Copy Delivered Speech</button>`
@@ -1180,29 +1571,23 @@ function renderSpeakTab(c: CasePublic): string {
           </div>
           <h2 style="font-size:1.45rem;margin:0.35rem 0;">${
             isOpening
-              ? 'Deliver Your Opening Address'
-              : 'Deliver Your Final Spoken Closing Argument'
+              ? `Deliver Your ${playerSideTitle} Opening Address`
+              : `Deliver Your Final Spoken Closing Argument`
           }</h2>
           <p style="font-size:0.9rem;color:var(--text-secondary);margin:0 0 0.75rem;">
             ${
               isOpening
-                ? 'Outline your case theory concisely into your microphone. Remember Assize Code § 5: speeches frame your advocacy, while proof requires Admitted Exhibits and Sworn Testimony.'
+                ? 'Outline your case theory concisely into your microphone. Assize Code § 5: speeches frame your advocacy, while proof requires Admitted Exhibits and Sworn Testimony.'
                 : 'Speak naturally into your microphone. Synthesize the Admitted Exhibits and Sworn Testimony against the statutory elements. You may correct speech-recognition mishearings before locking.'
             }
           </p>
 
-          ${
-            c.notebook.closingPrepNotes
-              ? `<div style="padding:0.65rem;background:rgba(255,255,255,0.04);border-radius:var(--radius-sm);margin-bottom:0.75rem;font-size:0.86rem;">
-                  <strong>Your Notebook Prep Notes:</strong><br/>${esc(c.notebook.closingPrepNotes)}
-                 </div>`
-              : ''
-          }
+          ${renderPrivateMonologueTeleprompter(c, isOpening)}
 
           <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.7rem;">
             ${
               !state.monologueRecording
-                ? `<button id="btn-start-monologue-mic" class="btn btn-crimson" style="flex:1;" type="button">● Record Speech via Microphone</button>`
+                ? `<button id="btn-start-monologue-mic" class="btn btn-crimson" style="flex:1;" type="button" ${alreadyDelivered ? 'disabled' : ''}>● Record Speech via Microphone</button>`
                 : `<button id="btn-stop-monologue-mic" class="btn btn-brass" style="flex:1;" type="button">■ Stop &amp; Transcribe Speech</button>`
             }
           </div>
@@ -1227,66 +1612,32 @@ function renderSpeakTab(c: CasePublic): string {
           </div>
         </div>
 
+        ${!crownClosedFirstBeforeDefence ? renderOpponentClosingCard() : ''}
+
         ${
-          isClosing && c.opponentClosingTranscript
+          isClosing && c.closingDeliveredByPlayer && c.closingDeliveredByOpponent
             ? `
-          <div class="chamber-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.4rem;">
-              <span class="badge badge-crimson">Opposing Counsel Closing Reply</span>
-              <div style="display:flex;align-items:center;gap:0.4rem;">
-                <button type="button" class="btn-copy-chip" data-copy-opponent-closing="1">📋 Copy Reply</button>
-                <span style="font-size:0.8rem;color:var(--text-muted);">Recorded as Advocacy</span>
-              </div>
-            </div>
-            ${
-              c.opponentClosingAudioUrl
-                ? `
-                  <button
-                    type="button"
-                    class="btn btn-compact btn-brass"
-                    data-play-recorded-clip="${esc(c.opponentClosingAudioUrl)}"
-                    style="margin-bottom:0.4rem;"
-                  >
-                    ${
-                      audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === c.opponentClosingAudioUrl
-                        ? '⏹ Stop Spoken Reply'
-                        : '🔊 Play Spoken Reply'
-                    }
-                  </button>
-                  <audio
-                    controls
-                    preload="metadata"
-                    data-preserve-audio="opponent-closing"
-                    data-audio-src="${esc(c.opponentClosingAudioUrl)}"
-                    src="${esc(c.opponentClosingAudioUrl)}"
-                    style="width:100%;min-height:54px;display:block;margin-bottom:0.6rem;"
-                  ></audio>
-                `
-                : ''
-            }
-            <p style="white-space:pre-wrap;font-size:0.95rem;margin:0 0 0.85rem;">${esc(c.opponentClosingTranscript)}</p>
-            <button id="btn-request-verdict" class="btn btn-brass btn-block" type="button">
-              Conclude Hearing &amp; Request Blind Judicial Verdict →
-            </button>
-          </div>
-        `
+              <button id="btn-request-verdict" class="btn btn-brass btn-block" style="margin-bottom:0.8rem;" type="button">
+                Conclude Hearing &amp; Request Blind Judicial Verdict →
+              </button>
+            `
             : ''
         }
 
         ${
-          isOpening && c.openingDeliveredByPlayer
+          isOpening && c.openingDeliveredByPlayer && c.openingDeliveredByOpponent
             ? `
-          <button id="btn-proceed-crown-case" class="btn btn-brass btn-block" type="button">
-            Proceed to Crown Case Witness Examination →
-          </button>
-        `
+              <button id="btn-proceed-crown-case" class="btn btn-brass btn-block" type="button">
+                Proceed to Crown Case Witness Examination →
+              </button>
+            `
             : ''
         }
       </div>
     `;
   }
 
-  // Witness Interrogation & Examination Deck
+  // Witness Interrogation & Adversarial Courtroom Examination Deck
   const relevantTranscript = isPrep
     ? c.interviews.find((i) => i.characterId === activeChar.characterId)?.utterances || []
     : c.courtTranscript;
@@ -1300,9 +1651,17 @@ function renderSpeakTab(c: CasePublic): string {
       )
     : relevantTranscript;
 
-  const canQuestionCurrentChar =
-    !(isPrep && !activeChar.canInterviewPreTrial) &&
-    !(isExam && c.activeWitnessId !== activeChar.characterId);
+  const isPlayerActiveCourtTurn =
+    isExam &&
+    eff.turnOwner === 'PLAYER' &&
+    Boolean(c.activeWitnessId) &&
+    c.activeWitnessId === activeChar.characterId;
+
+  const canQuestionCurrentChar = isPrep
+    ? activeChar.canInterviewPreTrial
+    : isPlayerActiveCourtTurn;
+
+  const canTenderInCourtNow = isPlayerActiveCourtTurn;
 
   const liveExFilter = state.liveExhibitFilter.trim().toLowerCase();
   const liveFilteredDossier = liveExFilter
@@ -1320,64 +1679,332 @@ function renderSpeakTab(c: CasePublic): string {
     ? `full-transcript:${activeChar.characterId}`
     : 'full-transcript:court';
 
+  // Eligible witnesses when Player is choosing a witness for Player's Case-in-Chief
+  const eligiblePlayerWitnesses = isExam ? getEligibleTrialWitnessesForSide(c, c.playerRole) : [];
+  const calledCrownSet = new Set(eff.state.prosecutionWitnessIdsCalled);
+
+  // Crown Opening Card when resuming R v. Marchbank right after Defence Opening (`OPPONENT_OPENING_DUE`)
+  const crownOpeningUtt =
+    isExam && eff.subPhase === 'OPPONENT_OPENING_DUE'
+      ? c.courtTranscript.find(
+          (u) => u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly
+        )
+      : undefined;
+
+  // Latest Question & Answer in Court for at-a-glance reading during Opposing Counsel's floor
+  const latestNonAdvocacyTurns = isExam
+    ? c.courtTranscript.filter((u) => !u.isAdvocacyOnly).slice(-2)
+    : [];
+
+  // Active witness's unticked questions for the Live Voice Teleprompter strip
+  const activeWitnessUntickedQs = (c.notebook.witnessQuestions || []).filter(
+    (q) =>
+      q.characterId === activeChar.characterId &&
+      (q.questionScope || 'INTERVIEW') === effectiveQuestionScope &&
+      !q.asked
+  );
+
+  // Honest Avatar Face Video status pill (`1C.4`)
+  const avatarStatusBadgeHtml = !audioCtrl.avatarVideoEnabled
+    ? `<span class="badge" title="Live face video toggled off — audio-only portrait mode">Portrait + Voice</span>`
+    : !audioCtrl.liveCallOpen
+      ? `<span class="badge">Portrait Ready</span>`
+      : state.avatarVideoState === 'LIVE'
+        ? `<span class="badge badge-admitted" data-testid="avatar-status-pill">● Live Face Video</span>`
+        : state.avatarVideoState === 'MUTED'
+          ? `<span class="badge badge-brass" data-testid="avatar-status-pill">● Face Video (Muted)</span>`
+          : state.avatarVideoState === 'CONNECTING'
+            ? `<span class="badge badge-brass" data-testid="avatar-status-pill">◌ Connecting Face…</span>`
+            : `<span class="badge" data-testid="avatar-status-pill" title="${esc(state.avatarFallbackReason || 'Still portrait active while voice continues live')}">Portrait + Live Voice</span>`;
+
   return `
     <div>
-      <div class="chamber-card" style="padding:0.85rem;">
-        <div style="font-family:var(--font-mono);font-size:0.75rem;color:var(--accent-brass);margin-bottom:0.4rem;">
-          ${isPrep ? 'SELECT PARTICIPANT FOR PRE-TRIAL INTERVIEW' : 'CALL OR QUESTION WITNESS IN THE BOX'}
-        </div>
-        <div class="chip-scroll-row" style="margin-bottom:0.4rem;">
-          ${callableCast
-            .map((m) => {
-              const isSelected = activeChar.characterId === m.characterId;
-              const lockedPre = isPrep && !m.canInterviewPreTrial;
-              return `
+      ${renderCourtroomTurnBanner(c)}
+
+      ${
+        isExam && eff.subPhase === 'OPPONENT_OPENING_DUE'
+          ? `
+            <section class="opponent-floor-card" data-testid="crown-opening-stage-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.45rem;">
+                <div>
+                  <span class="badge badge-crimson">1. Crown Opening Address</span>
+                  <strong style="margin-left:0.35rem;font-size:0.95rem;">${esc(oppMember?.fullName || 'Crown Counsel')}</strong>
+                </div>
+                <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
+                  ${
+                    audioCtrl.isClipPlaying
+                      ? `<button type="button" id="btn-skip-opponent-audio" class="btn btn-brass btn-compact" style="min-height:32px;padding:0.15rem 0.6rem;font-size:0.76rem;">⏭ Skip Audio</button>`
+                      : `<button type="button" id="btn-hear-crown-opening" class="btn btn-compact" style="min-height:32px;padding:0.15rem 0.6rem;font-size:0.76rem;">🔊 Hear Crown Opening</button>`
+                  }
+                  ${
+                    crownOpeningUtt
+                      ? `<button type="button" class="btn-copy-chip" data-copy-utterance="${esc(crownOpeningUtt.utteranceId)}">📋 Copy</button>`
+                      : ''
+                  }
+                </div>
+              </div>
+              <div style="padding:0.65rem 0.75rem;background:rgba(0,0,0,0.28);border-radius:var(--radius-sm);border-left:3px solid hsl(356,58%,48%);font-size:0.93rem;line-height:1.5;white-space:pre-wrap;margin-bottom:0.7rem;">${
+                crownOpeningUtt
+                  ? renderFormattedUtteranceHtml(crownOpeningUtt.text)
+                  : 'Crown Counsel stands ready to deliver the Crown Opening Address before calling the first prosecution witness.'
+              }</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                <label style="font-size:0.78rem;color:var(--text-secondary);display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
+                  <input id="chk-opponent-silent-pace" type="checkbox" ${state.opponentSilentPace ? 'checked' : ''} />
+                  <span>Read silently at own pace (skip spoken clips)</span>
+                </label>
                 <button
+                  id="btn-advance-past-crown-opening"
+                  class="btn btn-brass"
+                  style="flex:1;min-width:210px;"
                   type="button"
-                  class="filter-chip ${isSelected ? 'active' : ''}"
-                  data-pick-char="${esc(m.characterId)}"
-                  title="${esc(m.preTrialAccessReason)}"
                 >
-                  ${lockedPre ? '🔒 ' : ''}${esc(m.fullName)} (${esc(m.courtRole === 'CLIENT_ACCUSED' ? 'Accused' : m.calledBy)})
+                  Proceed to Crown’s First Witness →
                 </button>
-              `;
-            })
-            .join('')}
-        </div>
-        <div style="font-size:0.84rem;color:var(--text-secondary);">
-          <strong>${esc(activeChar.fullName)}</strong> — ${esc(activeChar.titleOrOccupation)} ·
-          <span>${esc(isPrep ? activeChar.preTrialAccessReason : activeChar.demeanorSummary)}</span>
-        </div>
-        ${
-          isExam && c.activeWitnessId !== activeChar.characterId
-            ? `<button id="btn-call-selected-witness" data-char-id="${esc(activeChar.characterId)}" class="btn btn-brass btn-block" style="margin-top:0.65rem;" type="button">
-                Call ${esc(activeChar.fullName)} to the Witness Box (${activeChar.calledBy === c.playerRole ? 'Direct Examination' : 'Cross-Examination'})
-               </button>`
+              </div>
+            </section>
+          `
+          : ''
+      }
+
+      ${
+        isExam && eff.subPhase === 'AWAITING_CASE_HANDOVER'
+          ? `
+            <section class="chamber-card" style="border-color:var(--accent-brass);" data-testid="case-handover-card">
+              <span class="badge badge-brass">Case-in-Chief Concluded</span>
+              <h3 style="font-size:1.25rem;margin:0.35rem 0;">
+                The ${esc(eff.caseInChiefSide === 'PROSECUTION' ? 'Crown' : 'Defence')} Has Rested Its Case
+              </h3>
+              <p style="font-size:0.88rem;color:var(--text-secondary);margin:0 0 0.7rem;">
+                ${
+                  eff.caseInChiefSide === 'PROSECUTION'
+                    ? 'All Crown witnesses called in chief have completed direct, cross, and re-examination. Confirm when ready to open the Defence Case.'
+                    : 'All Defence witnesses have completed examination. Confirm when ready to proceed to Final Closing Speeches.'
+                }
+              </p>
+              <button
+                id="btn-confirm-case-handover"
+                class="btn btn-brass btn-block"
+                type="button"
+              >
+                ${
+                  eff.caseInChiefSide === 'PROSECUTION'
+                    ? 'Confirm & Open Defence Case →'
+                    : 'Confirm & Proceed to Closing Speeches →'
+                }
+              </button>
+            </section>
+          `
+          : ''
+      }
+
+      ${
+        isExam &&
+        eff.turnOwner === 'OPPOSING_COUNSEL' &&
+        eff.subPhase !== 'OPPONENT_OPENING_DUE'
+          ? `
+            <section class="opponent-floor-card" data-testid="opponent-floor-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.45rem;">
+                <div>
+                  <span class="badge badge-crimson">${esc(oppSideTitle)} Holds the Floor</span>
+                  <strong style="margin-left:0.35rem;font-size:0.95rem;">
+                    ${esc(oppMember?.fullName || 'Opposing Counsel')} · ${esc(eff.examinationLabel)}
+                  </strong>
+                </div>
+                <label style="font-size:0.76rem;color:var(--text-secondary);display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
+                  <input id="chk-opponent-silent-pace" type="checkbox" ${state.opponentSilentPace ? 'checked' : ''} />
+                  <span>Read silently</span>
+                </label>
+              </div>
+
+              ${
+                latestNonAdvocacyTurns.length > 0
+                  ? `<div style="padding:0.55rem 0.7rem;background:rgba(0,0,0,0.28);border-radius:var(--radius-sm);margin-bottom:0.65rem;display:flex;flex-direction:column;gap:0.4rem;">
+                      ${latestNonAdvocacyTurns
+                        .map(
+                          (u) => `
+                            <div style="font-size:0.88rem;line-height:1.42;${u.struckFromRecord ? 'opacity:0.55;text-decoration:line-through;' : ''}">
+                              <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);">
+                                #${u.sequenceNumber} · ${esc(u.speakerName)} ${u.struckFromRecord ? '(STRUCK)' : ''}
+                              </div>
+                              <div>${renderFormattedUtteranceHtml(u.text)}</div>
+                            </div>
+                          `
+                        )
+                        .join('')}
+                     </div>`
+                  : `<p style="font-size:0.86rem;color:var(--text-secondary);margin:0 0 0.65rem;">
+                      ${
+                        eff.subPhase === 'AWAITING_WITNESS_CALL'
+                          ? `${esc(oppMember?.fullName || 'Opposing Counsel')} is ready to call the next ${esc(oppSideTitle.toLowerCase())} witness to the Witness Box.`
+                          : `${esc(oppMember?.fullName || 'Opposing Counsel')} is examining ${esc(activeChar.fullName)}. Advance at your reading pace or object at any time.`
+                      }
+                     </p>`
+              }
+
+              <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+                <button
+                  id="btn-next-opponent-step"
+                  class="btn btn-brass"
+                  style="flex:2;min-width:175px;"
+                  type="button"
+                >
+                  ▶ ${
+                    eff.subPhase === 'AWAITING_WITNESS_CALL'
+                      ? `Call Next ${esc(oppSideTitle)} Witness`
+                      : `Next ${esc(oppSideTitle)} Question`
+                  }
+                </button>
+                ${
+                  audioCtrl.isClipPlaying
+                    ? `<button id="btn-skip-opponent-audio" class="btn btn-compact" type="button">⏭ Skip Audio</button>`
+                    : ''
+                }
+                <button
+                  id="btn-objection"
+                  class="btn btn-crimson btn-compact"
+                  style="flex:1;min-width:130px;"
+                  type="button"
+                >
+                  ⚖ Raise Objection!
+                </button>
+              </div>
+              ${
+                state.latestOpponentTenderedEvidenceId
+                  ? `<div style="margin-top:0.45rem;">
+                      <button
+                        type="button"
+                        class="btn btn-crimson btn-compact btn-block"
+                        data-object-exhibit="${esc(state.latestOpponentTenderedEvidenceId)}"
+                        style="min-height:34px;font-size:0.78rem;"
+                      >
+                        ⚖ Challenge Admission of Exhibit ${esc(state.latestOpponentTenderedEvidenceId)}
+                      </button>
+                     </div>`
+                  : ''
+              }
+            </section>
+          `
+          : ''
+      }
+
+      ${
+        isPrep
+          ? `
+            <div class="chamber-card" style="padding:0.85rem;">
+              <div style="font-family:var(--font-mono);font-size:0.75rem;color:var(--accent-brass);margin-bottom:0.4rem;">
+                SELECT PARTICIPANT FOR PRE-TRIAL INTERVIEW
+              </div>
+              <div class="chip-scroll-row" style="margin-bottom:0.4rem;">
+                ${callableCast
+                  .map((m) => {
+                    const isSelected = activeChar.characterId === m.characterId;
+                    const lockedPre = !m.canInterviewPreTrial;
+                    return `
+                      <button
+                        type="button"
+                        class="filter-chip ${isSelected ? 'active' : ''}"
+                        data-pick-char="${esc(m.characterId)}"
+                        title="${esc(m.preTrialAccessReason)}"
+                      >
+                        ${lockedPre ? '🔒 ' : ''}${esc(m.fullName)} (${esc(m.courtRole === 'CLIENT_ACCUSED' ? 'Accused' : m.calledBy)})
+                      </button>
+                    `;
+                  })
+                  .join('')}
+              </div>
+              <div style="font-size:0.84rem;color:var(--text-secondary);">
+                <strong>${esc(activeChar.fullName)}</strong> — ${esc(activeChar.titleOrOccupation)} ·
+                <span>${esc(activeChar.preTrialAccessReason)}</span>
+              </div>
+            </div>
+          `
+          : isExam && eff.turnOwner === 'PLAYER' && eff.subPhase === 'AWAITING_WITNESS_CALL'
+            ? `
+              <div class="chamber-card" style="padding:0.85rem;border-color:var(--accent-brass);" data-testid="player-witness-call-card">
+                <div style="font-family:var(--font-mono);font-size:0.75rem;color:var(--accent-brass);margin-bottom:0.35rem;">
+                  CALL WITNESS FOR ${esc(playerSideTitle.toUpperCase())} CASE-IN-CHIEF
+                </div>
+                <p style="font-size:0.83rem;color:var(--text-secondary);margin:0 0 0.55rem;">
+                  ${
+                    c.playerRole === 'PROSECUTION'
+                      ? 'Select a prosecution witness to swear into the Witness Box. Assize Rule: The Crown can never call the Accused.'
+                      : 'Select any Defence witness, the Accused (optional), or any witness the Crown chose not to call.'
+                  }
+                </p>
+                ${
+                  eligiblePlayerWitnesses.length === 0
+                    ? `<p style="font-size:0.86rem;color:var(--accent-brass-strong);margin:0 0 0.65rem;">All eligible ${esc(playerSideTitle.toLowerCase())} witnesses have been called. You may now rest your case.</p>`
+                    : `<div style="display:flex;flex-direction:column;gap:0.45rem;margin-bottom:0.7rem;">
+                        ${eligiblePlayerWitnesses
+                          .map((w) => {
+                            const uncalledCrown =
+                              c.playerRole === 'DEFENCE' &&
+                              w.calledBy === 'PROSECUTION' &&
+                              !calledCrownSet.has(w.characterId);
+                            const roleTag =
+                              w.courtRole === 'CLIENT_ACCUSED'
+                                ? 'Accused (Optional)'
+                                : uncalledCrown
+                                  ? 'Uncalled by Crown — Eligible for Defence'
+                                  : `${w.calledBy === 'DEFENCE' ? 'Defence' : 'Crown'} Witness`;
+                            return `
+                              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;padding:0.55rem 0.65rem;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
+                                <div style="min-width:0;flex:1;">
+                                  <div style="font-weight:700;font-size:0.94rem;">${esc(w.fullName)}</div>
+                                  <div style="font-size:0.78rem;color:var(--text-secondary);">${esc(w.titleOrOccupation)} · <span style="color:var(--accent-brass-strong);">${esc(roleTag)}</span></div>
+                                </div>
+                                <button
+                                  type="button"
+                                  class="btn btn-brass btn-compact"
+                                  data-call-witness-id="${esc(w.characterId)}"
+                                >
+                                  Call to Stand →
+                                </button>
+                              </div>
+                            `;
+                          })
+                          .join('')}
+                       </div>`
+                }
+                <button
+                  id="btn-rest-player-case"
+                  class="btn ${eligiblePlayerWitnesses.length === 0 ? 'btn-brass' : ''} btn-block"
+                  type="button"
+                >
+                  Rest ${esc(playerSideTitle)} Case…
+                </button>
+              </div>
+            `
             : ''
-        }
-      </div>
+      }
 
       <div class="voice-control-deck">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
-          <div>
+          <div style="display:flex;align-items:center;gap:0.32rem;flex-wrap:wrap;">
             <span class="badge ${audioCtrl.liveCallOpen ? 'badge-admitted' : ''}">${esc(state.voiceCallStatus)}</span>
             <span class="badge badge-brass">${state.selectedEngine === 'FISH_CLAUDE' ? 'Fish Live 3 + Claude' : 'OpenAI GPT-Live-1.1'}</span>
+            ${avatarStatusBadgeHtml}
             ${
               state.lastAudioLatencyMs !== null
-                ? `<span class="badge">Voice ${state.lastAudioLatencyMs}ms</span>`
-                : ''
-            }
-            ${
-              state.lastAvatarLatencyMs !== null
-                ? `<span class="badge badge-brass">Avatar ${state.lastAvatarLatencyMs}ms</span>`
+                ? `<span class="badge" title="Measured turnaround from speech end to first witness audio packet">Reply ${state.lastAudioLatencyMs}ms</span>`
                 : ''
             }
           </div>
-          <label style="font-size:0.82rem;display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;">
+          <label style="font-size:0.8rem;display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;">
             <input id="chk-avatar-video" type="checkbox" ${audioCtrl.avatarVideoEnabled ? 'checked' : ''} />
-            Live Face Video
+            <span>Enable Face Video</span>
           </label>
         </div>
+
+        ${
+          audioCtrl.liveCallOpen && state.avatarVideoState === 'FALLBACK' && state.avatarFallbackReason
+            ? `<div style="font-size:0.75rem;color:var(--text-muted);margin-top:0.25rem;">
+                Portrait mode active (${esc(state.avatarFallbackReason)}) — two-way voice is live.
+               </div>`
+            : ''
+        }
+
         <div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-top:0.45rem;" role="group" aria-label="Select Live Voice Engine">
           <button type="button" class="filter-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE" style="flex:1;justify-content:center;">
             Fish Live 3 + Claude
@@ -1386,10 +2013,23 @@ function renderSpeakTab(c: CasePublic): string {
             OpenAI GPT-Live-1.1
           </button>
         </div>
-        <p style="font-size:0.84rem;color:var(--text-secondary);margin:0.4rem 0 0;">
-          ${esc(state.voiceCallDetail)}
-          ${state.shownExhibitInCall ? ` · On Lectern: <strong>${esc(state.shownExhibitInCall)}</strong>` : ''}
-        </p>
+
+        ${
+          isExam && !canQuestionCurrentChar
+            ? `<div data-testid="out-of-turn-lock-notice" style="margin-top:0.5rem;padding:0.48rem 0.65rem;border-radius:var(--radius-sm);background:rgba(180,48,54,0.16);border:1px solid hsla(356,56%,48%,0.5);font-size:0.81rem;color:var(--text-primary);">
+                🔒 <strong>Questioning Locked:</strong> ${
+                  eff.turnOwner === 'OPPOSING_COUNSEL'
+                    ? `${esc(oppMember?.fullName || 'Opposing Counsel')} currently holds the floor (${esc(eff.examinationLabel)}). You may raise an Objection above or prepare questions in your Court Pad below.`
+                    : !c.activeWitnessId
+                      ? 'Call an eligible witness into the Witness Box above before questioning.'
+                      : 'Wait for your active examination turn.'
+                }
+               </div>`
+            : `<p style="font-size:0.84rem;color:var(--text-secondary);margin:0.4rem 0 0;">
+                ${esc(state.voiceCallDetail)}
+                ${state.shownExhibitInCall ? ` · On Lectern: <strong>${esc(state.shownExhibitInCall)}</strong>` : ''}
+               </p>`
+        }
 
         <div class="voice-btn-grid">
           ${
@@ -1397,7 +2037,11 @@ function renderSpeakTab(c: CasePublic): string {
               ? `<button id="btn-mic-toggle" class="btn btn-brass" style="grid-column:span 2;" type="button" ${
                   !canQuestionCurrentChar ? 'disabled' : ''
                 }>
-                  🎙 Start Live Voice &amp; Witness Session
+                  🎙 ${
+                    isExam
+                      ? `Start Live ${esc(eff.examinationLabel)} Voice Session`
+                      : 'Start Live Voice & Witness Session'
+                  }
                  </button>`
               : `
                 <button id="btn-mic-mute" class="btn ${audioCtrl.micMuted ? 'btn-crimson' : ''}" type="button">
@@ -1417,7 +2061,68 @@ function renderSpeakTab(c: CasePublic): string {
           }
         </div>
 
-        <!-- M13 Item 5: Mobile-Friendly Live Voice Exhibit Presentation (No Disconnection!) -->
+        ${
+          (audioCtrl.liveCallOpen || (isExam && canQuestionCurrentChar)) &&
+          activeWitnessUntickedQs.length > 0
+            ? `
+              <div class="private-teleprompter ${audioCtrl.liveCallOpen ? 'recording-live' : ''}" style="margin-top:0.65rem;margin-bottom:0;" data-testid="live-voice-teleprompter">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;margin-bottom:0.3rem;">
+                  <span style="font-family:var(--font-mono);font-size:0.7rem;font-weight:700;color:var(--accent-brass-strong);">
+                    📜 NEXT ${esc(effectiveQuestionScope)} QUESTIONS · ${esc(activeChar.fullName.toUpperCase())} (${activeWitnessUntickedQs.length} LEFT)
+                  </span>
+                  <button
+                    type="button"
+                    id="btn-toggle-teleprompter"
+                    class="btn btn-compact"
+                    style="min-height:24px;padding:0.06rem 0.45rem;font-size:0.69rem;"
+                  >
+                    ${state.teleprompterExpanded ? 'Hide ▲' : 'Show ▼'}
+                  </button>
+                </div>
+                ${
+                  state.teleprompterExpanded
+                    ? `<div style="display:flex;flex-direction:column;gap:0.3rem;max-height:135px;overflow-y:auto;">
+                        ${activeWitnessUntickedQs
+                          .slice(0, 4)
+                          .map(
+                            (q) => `
+                              <div style="display:flex;align-items:flex-start;gap:0.4rem;font-size:0.83rem;line-height:1.35;">
+                                <button
+                                  type="button"
+                                  class="scratchpad-tick-btn"
+                                  style="width:22px;height:22px;min-width:22px;font-size:0.72rem;"
+                                  data-toggle-prep-q="${esc(q.questionId)}"
+                                  title="Tick off question"
+                                >✓</button>
+                                <div style="flex:1;min-width:0;">
+                                  ${esc(q.questionText)}
+                                  ${
+                                    q.linkedEvidenceId
+                                      ? `<button type="button" class="badge badge-brass" style="margin-left:0.25rem;cursor:pointer;font-size:0.66rem;" data-peek-exhibit="${esc(q.linkedEvidenceId)}">👁 ${esc(q.linkedEvidenceId)}</button>`
+                                      : ''
+                                  }
+                                </div>
+                              </div>
+                            `
+                          )
+                          .join('')}
+                       </div>`
+                    : ''
+                }
+              </div>
+            `
+            : ''
+        }
+
+        ${
+          state.lastShownReceiptMessage
+            ? `<div data-testid="exhibit-shown-receipt" style="margin-top:0.55rem;padding:0.42rem 0.6rem;border-radius:var(--radius-sm);background:hsla(156,42%,22%,0.42);border:1px solid hsla(156,55%,52%,0.55);font-size:0.79rem;color:#e8fff2;">
+                ✓ ${esc(state.lastShownReceiptMessage)}
+               </div>`
+            : ''
+        }
+
+        <!-- Stage 1D.3 & M13 Item 5: Distinct Show Witness vs Tender Exhibit vs Admitted Drawer -->
         <div class="live-exhibit-bar">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:0.45rem;flex-wrap:wrap;">
             <button
@@ -1429,11 +2134,11 @@ function renderSpeakTab(c: CasePublic): string {
               aria-expanded="${state.liveExhibitPickerOpen ? 'true' : 'false'}"
               ${!canQuestionCurrentChar ? 'disabled' : ''}
             >
-              📄 Put Exhibit to Witness ${state.liveExhibitPickerOpen ? '▲' : '▼'}
+              📄 ${isExam ? 'Show Witness / Tender Exhibit' : 'Put Exhibit to Witness'} ${state.liveExhibitPickerOpen ? '▲' : '▼'}
             </button>
             ${
               shownDoc
-                ? `<span class="badge badge-brass" title="${esc(shownDoc.title)}">Lectern: ${esc(shownDoc.evidenceId)}</span>`
+                ? `<span class="badge badge-brass" title="${esc(shownDoc.title)}">Shown: ${esc(shownDoc.evidenceId)}</span>`
                 : ''
             }
           </div>
@@ -1444,11 +2149,7 @@ function renderSpeakTab(c: CasePublic): string {
                 <div class="live-exhibit-drawer" data-testid="live-exhibit-drawer">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.4rem;">
                     <span style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);">
-                      ${
-                        audioCtrl.liveCallOpen
-                          ? `LIVE VOICE PRESENTATION TO ${esc(activeChar.fullName.toUpperCase())}`
-                          : `STAGE EXHIBIT FOR ${esc(activeChar.fullName.toUpperCase())}`
-                      }
+                      EXHIBITS · ${esc(activeChar.fullName.toUpperCase())}
                     </span>
                     <input
                       id="input-live-exhibit-filter"
@@ -1459,47 +2160,64 @@ function renderSpeakTab(c: CasePublic): string {
                       value="${esc(state.liveExhibitFilter)}"
                     />
                   </div>
-                  <p style="font-size:0.77rem;color:var(--text-muted);margin:0 0 0.5rem;">
-                    ${
-                      audioCtrl.liveCallOpen
-                        ? 'Witness receives full exhibit contents immediately without disconnecting your voice call, acknowledges aloud, and responds naturally. Private presentation does not auto-admit courtroom evidence.'
-                        : 'Select an exhibit to place on the lectern (or start your live voice call first to hear the witness acknowledge it aloud).'
-                    }
+                  <p style="font-size:0.76rem;color:var(--text-muted);margin:0 0 0.5rem;">
+                    <strong>👁 Show Witness</strong> places the document on the witness lectern for questioning (without disconnecting live voice).
+                    ${isExam ? '<strong>⚖ Tender</strong> formally submits it for admission into the Blind Judge’s Court Record.' : 'Private presentation never auto-admits courtroom evidence.'}
                   </p>
                   ${
                     liveFilteredDossier.length === 0
                       ? `<div style="font-size:0.82rem;color:var(--text-muted);">No exhibits match that filter.</div>`
                       : liveFilteredDossier
                           .map((doc) => {
+                            const docSt = describeExhibitCourtStatus(
+                              doc,
+                              c,
+                              state.shownExhibitInCall
+                            );
                             const isOnLectern = state.shownExhibitInCall === doc.evidenceId;
                             return `
                               <div class="live-exhibit-row ${isOnLectern ? 'on-lectern' : ''}">
                                 <div style="min-width:0;flex:1;">
-                                  <div style="font-family:var(--font-mono);font-size:0.73rem;color:var(--accent-brass-strong);">
-                                    ${esc(doc.evidenceId)} · ${esc(doc.documentDate)}
-                                    ${isOnLectern ? ' · <strong>ON LECTERN</strong>' : ''}
+                                  <div style="display:flex;align-items:center;gap:0.3rem;flex-wrap:wrap;font-family:var(--font-mono);font-size:0.72rem;color:var(--accent-brass-strong);">
+                                    <span>${esc(doc.evidenceId)} · ${esc(doc.documentDate)}</span>
+                                    <span class="badge ${docSt.badgeClass}" style="font-size:0.64rem;padding:0.06rem 0.38rem;">${esc(docSt.shortLabel)}</span>
                                   </div>
-                                  <div style="font-size:0.85rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                                  <div style="font-size:0.84rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                                     ${esc(doc.title)}
                                   </div>
                                 </div>
-                                <div style="display:flex;gap:0.3rem;flex-shrink:0;">
+                                <div style="display:flex;gap:0.28rem;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
                                   <button
                                     type="button"
                                     class="btn btn-compact"
-                                    style="min-height:32px;padding:0.15rem 0.48rem;font-size:0.73rem;"
+                                    style="min-height:32px;padding:0.14rem 0.44rem;font-size:0.72rem;"
                                     data-peek-exhibit="${esc(doc.evidenceId)}"
                                   >
-                                    👁 Peek
+                                    Peek
                                   </button>
                                   <button
                                     type="button"
                                     class="btn btn-brass btn-compact"
-                                    style="min-height:32px;padding:0.15rem 0.6rem;font-size:0.74rem;"
+                                    style="min-height:32px;padding:0.14rem 0.52rem;font-size:0.73rem;"
                                     data-put-live-exhibit="${esc(doc.evidenceId)}"
                                   >
-                                    ${audioCtrl.liveCallOpen ? 'Put Live' : 'Stage'}
+                                    👁 Show Witness
                                   </button>
+                                  ${
+                                    isExam
+                                      ? docSt.isAdmitted
+                                        ? `<span class="badge badge-admitted" style="display:inline-flex;align-items:center;font-size:0.69rem;padding:0.15rem 0.45rem;">✓ Admitted</span>`
+                                        : `<button
+                                            type="button"
+                                            class="btn btn-verdigris btn-compact"
+                                            style="min-height:32px;padding:0.14rem 0.52rem;font-size:0.73rem;"
+                                            data-tender-doc="${esc(doc.evidenceId)}"
+                                            ${!canTenderInCourtNow ? 'disabled' : ''}
+                                          >
+                                            ⚖ Tender
+                                          </button>`
+                                      : ''
+                                  }
                                 </div>
                               </div>
                             `;
@@ -1519,13 +2237,17 @@ function renderSpeakTab(c: CasePublic): string {
         }
 
         ${
-          isExam && c.activeWitnessId
+          isExam && isPlayerActiveCourtTurn
             ? `
-          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.7rem;padding-top:0.7rem;border-top:1px solid var(--border-subtle);">
-            <button id="btn-objection" class="btn btn-crimson btn-compact" style="flex:1;" type="button">Raise Objection!</button>
-            <button id="btn-opponent-cross" class="btn btn-compact" style="flex:1;" type="button">Let Opposing KC Question</button>
-          </div>
-        `
+              <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.7rem;padding-top:0.7rem;border-top:1px solid var(--border-subtle);">
+                <button id="btn-conclude-exam-phase" class="btn btn-brass btn-compact" style="flex:2;" type="button">
+                  ✓ Conclude ${esc(eff.examinationLabel)}…
+                </button>
+                <button id="btn-objection" class="btn btn-crimson btn-compact" style="flex:1;" type="button">
+                  ⚖ Object
+                </button>
+              </div>
+            `
             : ''
         }
       </div>
@@ -1537,6 +2259,8 @@ function renderSpeakTab(c: CasePublic): string {
         scratchpadCharacterId: state.scratchpadCharacterId || activeChar.characterId,
         expanded: state.scratchpadExpanded,
         activeSubTab: state.scratchpadSubTab,
+        questionScope: effectiveQuestionScope,
+        hideFinishedQuestions: state.scratchpadHideFinished,
         draftQuestionText: state.scratchpadDraftQuestion,
         draftQuestionExhibitId: state.scratchpadDraftExhibitId,
         editingQuestionId: state.scratchpadEditingQuestionId,
@@ -1550,6 +2274,9 @@ function renderSpeakTab(c: CasePublic): string {
         liveNotesFilterMode: state.scratchpadLiveNotesScope,
         syncStatusLabel: state.scratchpadSyncStatus,
         liveCallOpen: audioCtrl.liveCallOpen,
+        canShowExhibitNow: canQuestionCurrentChar,
+        canTenderExhibitNow: canTenderInCourtNow,
+        shownExhibitInCall: state.shownExhibitInCall,
       })}
 
       <!-- Accessible Text Interrogation & Outage Fallback -->
@@ -1558,8 +2285,8 @@ function renderSpeakTab(c: CasePublic): string {
           <label for="input-text-question" style="font-size:0.76rem;font-family:var(--font-mono);color:var(--text-muted);">
             TEXT / ACCESSIBILITY QUESTION FALLBACK
           </label>
-          <select id="select-confront-exhibit" class="select-field" style="width:auto;max-width:100%;min-height:34px;padding:0.2rem 0.5rem;font-size:0.8rem;">
-            <option value="">Optional: Put Exhibit…</option>
+          <select id="select-confront-exhibit" class="select-field" style="width:auto;max-width:100%;min-height:34px;padding:0.2rem 0.5rem;font-size:0.8rem;" ${!canQuestionCurrentChar ? 'disabled' : ''}>
+            <option value="">Optional: Show Exhibit…</option>
             ${c.dossier
               .map(
                 (d) =>
@@ -1575,7 +2302,11 @@ function renderSpeakTab(c: CasePublic): string {
             id="input-text-question"
             class="input-field"
             type="text"
-            placeholder="Ask ${esc(activeChar.fullName)} a question…"
+            placeholder="${
+              canQuestionCurrentChar
+                ? `Ask ${esc(activeChar.fullName)} a question…`
+                : 'Questioning locked until your examination turn…'
+            }"
             ${!canQuestionCurrentChar ? 'disabled' : ''}
           />
           <button id="btn-send-text-q" class="btn btn-brass btn-compact" type="submit" ${
@@ -1611,7 +2342,11 @@ function renderSpeakTab(c: CasePublic): string {
       <div class="transcript-feed">
         ${
           visibleUtterances.length === 0
-            ? `<div class="chamber-card"><p style="margin:0;color:var(--text-muted);font-size:0.88rem;">No recorded turns yet for ${esc(activeChar.fullName)}. Start a live microphone call or send a question above.</p></div>`
+            ? `<div class="chamber-card"><p style="margin:0;color:var(--text-muted);font-size:0.88rem;">${
+                isPrep
+                  ? `No recorded turns yet for ${esc(activeChar.fullName)}. Start a live microphone call or send a question above.`
+                  : 'No courtroom transcript turns match this filter yet.'
+              }</p></div>`
             : visibleUtterances
                 .slice()
                 .reverse()
@@ -1621,11 +2356,11 @@ function renderSpeakTab(c: CasePublic): string {
                   return `
                 <div class="utterance-card ${u.speakerRole === 'PLAYER_COUNSEL' ? 'player' : ''} ${u.struckFromRecord ? 'struck' : ''}">
                   <div class="utterance-header">
-                    <span>#${u.sequenceNumber} · <strong>${esc(u.speakerName)}</strong> ${u.isAdvocacyOnly ? '(ADVOCACY)' : ''}</span>
+                    <span>#${u.sequenceNumber} · <strong>${esc(u.speakerName)}</strong> ${u.isAdvocacyOnly ? '(PROCEDURAL / ADVOCACY)' : ''}</span>
                     <span style="display:inline-flex;align-items:center;gap:0.28rem;flex-wrap:wrap;">
                       ${u.struckFromRecord ? '<strong style="color:#e57373;">STRUCK</strong>' : ''}
                       ${
-                        u.speakerRole !== 'PLAYER_COUNSEL'
+                        u.speakerRole !== 'PLAYER_COUNSEL' && !u.isAdvocacyOnly
                           ? `<button type="button" class="btn-copy-chip ${state.lastCopiedBadgeKey === qaCopyKey ? 'copied-flash' : ''}" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;" data-copy-qa="${esc(u.utteranceId)}" title="Copy Counsel question + Witness answer">${state.lastCopiedBadgeKey === qaCopyKey ? '✓ Q&amp;A' : '📋 Q&amp;A'}</button>`
                           : ''
                       }
@@ -1664,31 +2399,15 @@ function renderSpeakTab(c: CasePublic): string {
                 .join('')
         }
       </div>
-
-      ${
-        c.currentStage === 'TRIAL_PROSECUTION_CASE'
-          ? `
-        <div style="margin-top:0.85rem;">
-          <button class="btn btn-brass btn-block" type="button" data-goto-stage="TRIAL_DEFENCE_CASE">
-            Rest Crown Case Examination → Proceed to Defence Case
-          </button>
-        </div>
-      `
-          : c.currentStage === 'TRIAL_DEFENCE_CASE'
-            ? `
-        <div style="margin-top:0.85rem;">
-          <button class="btn btn-brass btn-block" type="button" data-goto-stage="TRIAL_CLOSING">
-            Rest Defence Case → Proceed to Final Closing Speeches
-          </button>
-        </div>
-      `
-            : ''
-      }
     </div>
   `;
 }
 
 function renderNotebookTab(c: CasePublic): string {
+  const allQs = c.notebook.witnessQuestions || [];
+  const courtQsTotal = allQs.filter((q) => (q.questionScope || 'INTERVIEW') === 'COURT').length;
+  const intvQsTotal = allQs.filter((q) => (q.questionScope || 'INTERVIEW') === 'INTERVIEW').length;
+
   return `
     <div>
       <div class="chamber-card">
@@ -1703,9 +2422,9 @@ function renderNotebookTab(c: CasePublic): string {
             ${state.lastCopiedBadgeKey === 'notebook:full' ? '✓ Copied Notebook' : '📋 Copy Full Notebook'}
           </button>
         </div>
-        <h2 style="font-size:1.35rem;margin:0.35rem 0 0.2rem;">Private Case Theory &amp; Closing Prep</h2>
+        <h2 style="font-size:1.35rem;margin:0.35rem 0 0.2rem;">Private Case Theory &amp; Teleprompter Notes</h2>
         <p style="font-size:0.84rem;color:var(--text-muted);margin:0 0 0.7rem;">
-          Strictly private to your Chambers. Never visible to Opposing Counsel or the Presiding Judge.
+          Strictly private to your Chambers. Never visible to Opposing Counsel or the Presiding Judge. Visible on your Private Teleprompter while recording speeches.
         </p>
 
         <label style="display:block;font-size:0.83rem;margin-bottom:0.25rem;" for="nb-theory">Working Case Theory &amp; Contradictions:</label>
@@ -1713,7 +2432,7 @@ function renderNotebookTab(c: CasePublic): string {
           c.notebook.caseTheorySummary
         )}</textarea>
 
-        <label style="display:block;font-size:0.83rem;margin:0.7rem 0 0.25rem;" for="nb-closing">Closing Speech Outline (Visible while recording your Final Speech):</label>
+        <label style="display:block;font-size:0.83rem;margin:0.7rem 0 0.25rem;" for="nb-closing">Speech Teleprompter Outline (Stays Readable While Recording Opening &amp; Closing):</label>
         <textarea id="nb-closing" class="textarea-field" placeholder="Key admitted exhibits to cite and statutory doubts/proofs to press…">${esc(
           c.notebook.closingPrepNotes
         )}</textarea>
@@ -1793,10 +2512,10 @@ function renderNotebookTab(c: CasePublic): string {
 
       <div class="chamber-card">
         <h3 style="font-size:1.2rem;margin-bottom:0.35rem;">
-          Witness Interview Question Sheets (${(c.notebook.witnessQuestions || []).length} Qs · ${(c.notebook.liveWitnessNotes || []).length} Live Notes)
+          Witness Question Sheets (${courtQsTotal} Court · ${intvQsTotal} Interview · ${(c.notebook.liveWitnessNotes || []).length} Live Notes)
         </h3>
         <p style="font-size:0.83rem;color:var(--text-muted);margin:0 0 0.6rem;">
-          Synced directly with your collapsible Counsel Interview Pad on the Speak screen.
+          Separate tick lists are preserved for Pre-Trial Interviews and Courtroom Examinations.
         </p>
         <div style="display:flex;flex-direction:column;gap:0.45rem;">
           ${c.cast
@@ -1807,10 +2526,9 @@ function renderNotebookTab(c: CasePublic): string {
                 m.courtRole !== 'REFEREE_CLERK'
             )
             .map((m) => {
-              const qs = (c.notebook.witnessQuestions || []).filter(
-                (q) => q.characterId === m.characterId
-              );
-              const done = qs.filter((q) => q.asked).length;
+              const charQs = allQs.filter((q) => q.characterId === m.characterId);
+              const courtQs = charQs.filter((q) => (q.questionScope || 'INTERVIEW') === 'COURT');
+              const intvQs = charQs.filter((q) => (q.questionScope || 'INTERVIEW') === 'INTERVIEW');
               const lNotes = (c.notebook.liveWitnessNotes || []).filter(
                 (n) => n.characterId === m.characterId
               );
@@ -1820,16 +2538,17 @@ function renderNotebookTab(c: CasePublic): string {
                   <div>
                     <strong>${esc(m.fullName)}</strong>
                     <div style="font-size:0.78rem;color:var(--text-secondary);">
-                      ${done}/${qs.length} questions ticked · ${lNotes.length} live observations
+                      ⚖ Court: ${courtQs.filter((q) => q.asked).length}/${courtQs.length} · 🗂 Interview: ${intvQs.filter((q) => q.asked).length}/${intvQs.length} · ${lNotes.length} live notes
                     </div>
                   </div>
-                  <div style="display:flex;gap:0.35rem;align-items:center;">
+                  <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
                     <button
                       type="button"
                       class="btn-copy-chip ${state.lastCopiedBadgeKey === qCopyKey ? 'copied-flash' : ''}"
                       data-copy-q-sheet="${esc(m.characterId)}"
+                      data-copy-q-scope="BOTH"
                     >
-                      ${state.lastCopiedBadgeKey === qCopyKey ? '✓ Copied' : '📋 Copy Qs'}
+                      ${state.lastCopiedBadgeKey === qCopyKey ? '✓ Copied' : '📋 Copy Sheets'}
                     </button>
                     <button
                       type="button"
@@ -1857,6 +2576,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
 
   return `
     <div>
+      ${renderCourtroomTurnBanner(c)}
       ${
         c.verdict
           ? `
@@ -1983,22 +2703,23 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                 : ''
             }
             ${
-              c.currentStage === 'TRIAL_OPENING'
-                ? `<button class="btn btn-brass btn-compact" type="button" data-goto-stage="TRIAL_PROSECUTION_CASE">Advance to Crown Case →</button>`
+              c.currentStage === 'TRIAL_OPENING' &&
+              c.openingDeliveredByPlayer &&
+              c.openingDeliveredByOpponent
+                ? `<button class="btn btn-brass btn-compact" type="button" data-goto-stage="TRIAL_PROSECUTION_CASE">Proceed to Crown Case →</button>`
                 : ''
             }
             ${
-              c.currentStage === 'TRIAL_PROSECUTION_CASE'
-                ? `<button class="btn btn-brass btn-compact" type="button" data-goto-stage="TRIAL_DEFENCE_CASE">Advance to Defence Case →</button>`
-                : ''
-            }
-            ${
+              c.currentStage === 'TRIAL_PROSECUTION_CASE' ||
               c.currentStage === 'TRIAL_DEFENCE_CASE'
-                ? `<button class="btn btn-brass btn-compact" type="button" data-goto-stage="TRIAL_CLOSING">Advance to Closing Speeches →</button>`
+                ? `<button class="btn btn-brass btn-block" type="button" data-tab="SPEAK">Go to Courtroom Examination Floor →</button>`
                 : ''
             }
             ${
-              c.currentStage === 'TRIAL_CLOSING' || c.currentStage === 'VERDICT_DELIBERATION'
+              (c.currentStage === 'TRIAL_CLOSING' &&
+                c.closingDeliveredByPlayer &&
+                c.closingDeliveredByOpponent) ||
+              c.currentStage === 'VERDICT_DELIBERATION'
                 ? `<button id="btn-request-verdict-docket" class="btn btn-brass btn-block" type="button">Submit Admitted Record to Blind Judge for Verdict →</button>`
                 : ''
             }
@@ -2459,26 +3180,57 @@ function renderModal(): string {
   }
 
   if (state.activeModal === 'RAISE_OBJECTION') {
+    const targetEvId = state.modalObjectionTargetEvidenceId;
     return `
       <div class="modal-backdrop">
         <form id="form-raise-objection" class="modal-sheet">
-          <h2 style="font-size:1.4rem;margin-bottom:0.4rem;">Raise Courtroom Objection</h2>
+          <h2 style="font-size:1.4rem;margin-bottom:0.35rem;">
+            ${targetEvId ? `Challenge Exhibit ${esc(targetEvId)}` : 'Raise Courtroom Objection'}
+          </h2>
+          ${
+            targetEvId
+              ? `<p style="font-size:0.85rem;color:var(--text-secondary);margin:0 0 0.55rem;">Objecting to Opposing Counsel’s tender of <strong>${esc(targetEvId)}</strong> under Assize Code § 2 &amp; § 3.</p>`
+              : ''
+          }
           <label for="sel-obj-ground" style="display:block;font-size:0.83rem;margin-bottom:0.25rem;">Assize Code Ground:</label>
           <select id="sel-obj-ground" class="select-field" style="margin-bottom:0.65rem;">
+            <option value="LEADING_ON_DIRECT" ${!targetEvId ? 'selected' : ''}>Leading Witness on Direct Examination (§ 4)</option>
             <option value="SPECULATION">Speculation Outside Personal Knowledge (§ 4)</option>
-            <option value="LEADING_ON_DIRECT">Leading Witness on Direct Examination (§ 4)</option>
-            <option value="MISSTATES_THE_RECORD">Misstates the Admitted Record (§ 4)</option>
             <option value="ASSUMES_FACTS_NOT_IN_EVIDENCE">Assumes Facts Not in Evidence (§ 2)</option>
-            <option value="LACKS_FOUNDATION_OR_PROVENANCE">Lacks Foundation or Provenance (§ 3)</option>
+            <option value="LACKS_FOUNDATION_OR_PROVENANCE" ${targetEvId ? 'selected' : ''}>Lacks Foundation or Provenance (§ 3)</option>
+            <option value="MISSTATES_THE_RECORD">Misstates the Admitted Record (§ 4)</option>
+            <option value="UNPROVEN_HEARSAY">Unproven Second-Hand Hearsay (§ 3)</option>
             <option value="HARASSMENT_OR_BADGERING">Badgering or Argumentative (§ 4)</option>
+            <option value="IRRELEVANT_DISTRACTION">Irrelevant Distraction (§ 2)</option>
           </select>
           <label for="input-obj-arg" style="display:block;font-size:0.83rem;margin-bottom:0.25rem;">Submission to Presiding Bench:</label>
-          <textarea id="input-obj-arg" class="textarea-field" required>My Lady, my learned friend’s question invites improper conjecture contrary to Assize Code § 4.</textarea>
+          <textarea id="input-obj-arg" class="textarea-field" required>${
+            targetEvId
+              ? `My Lord, Exhibit ${esc(targetEvId)} lacks proper foundation through this witness contrary to Assize Code § 3.`
+              : `My Lord, my learned friend’s question is improper under Assize Code § 4 and should be struck.`
+          }</textarea>
           <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
             <button type="button" class="btn" data-close-modal="1">Withdraw</button>
             <button type="submit" class="btn btn-crimson" style="flex:1;">Stand &amp; Object</button>
           </div>
         </form>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'CONFIRM_PHASE_END' && state.currentCase) {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet" data-testid="modal-confirm-phase-end">
+          <h2 style="font-size:1.4rem;margin-bottom:0.4rem;">${esc(state.pendingPhaseEndTitle || 'Confirm Courtroom Phase Transition?')}</h2>
+          <p style="font-size:0.92rem;color:var(--text-secondary);margin:0 0 0.85rem;">
+            ${esc(state.pendingPhaseEndBody || 'Once confirmed, the floor will pass to the next procedural phase.')}
+          </p>
+          <div style="display:flex;gap:0.5rem;">
+            <button type="button" class="btn" data-close-modal="1">Stay in Current Phase</button>
+            <button type="button" id="btn-confirm-phase-end-yes" class="btn btn-brass" style="flex:1;">Confirm &amp; Proceed →</button>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -2619,12 +3371,12 @@ function render(): void {
       ? activeEl
       : null;
 
-  // Preserve active TalkingAvatar video DOM node across UI re-renders ONLY when displaying the exact same character!
+  // Preserve active TalkingAvatar video mount ELEMENT ITSELF across UI re-renders when displaying the exact same character!
   const existingAvatarMount = document.getElementById('talking-avatar-mount');
   const preservedAvatarCharId = existingAvatarMount?.dataset.avatarChar || '';
-  const preservedChildren = existingAvatarMount
-    ? Array.from(existingAvatarMount.childNodes)
-    : [];
+  const hasMountedAvatarDom = Boolean(
+    existingAvatarMount && existingAvatarMount.childNodes.length > 0
+  );
 
   // Preserve mounted <audio data-preserve-audio="..."> elements across 2.5s poll ticks & toast re-renders
   // so native HTML5 audio playback is NEVER reset or interrupted!
@@ -2704,11 +3456,12 @@ function render(): void {
     }
   }
 
-  if (preservedChildren.length > 0) {
+  if (hasMountedAvatarDom && existingAvatarMount) {
     const newMount = document.getElementById('talking-avatar-mount');
-    if (newMount && newMount.dataset.avatarChar === preservedAvatarCharId) {
-      newMount.innerHTML = '';
-      for (const child of preservedChildren) newMount.appendChild(child);
+    if (newMount && newMount !== existingAvatarMount && newMount.dataset.avatarChar === preservedAvatarCharId) {
+      existingAvatarMount.style.display = newMount.style.display;
+      existingAvatarMount.className = newMount.className;
+      newMount.replaceWith(existingAvatarMount);
     }
   }
 
@@ -3428,18 +4181,49 @@ function bindDomEvents(): void {
     };
   });
 
+  const performShowExhibitToActiveWitness = async (eid: string) => {
+    const doc = c.dossier.find((d) => d.evidenceId === eid);
+    const activeChar = getDisplayCharacter(c);
+    state.shownExhibitInCall = eid;
+    state.liveExhibitPickerOpen = false;
+    const sentLive = audioCtrl.showExhibitOnLiveCall(eid);
+    if (sentLive) {
+      state.voiceCallDetail = `Put ${eid}${doc ? ` (${doc.title})` : ''} to ${activeChar.fullName} — listening to acknowledgement…`;
+      state.lastShownReceiptMessage = `Shown to ${activeChar.fullName} on Live Lectern: ${eid}${doc ? ` (${doc.title})` : ''} — NOT yet admitted to Judge’s Record.`;
+      showToast(
+        `Shown ${eid} to ${activeChar.fullName} (voice call remains live).`,
+        'SUCCESS'
+      );
+      render();
+      return;
+    }
+
+    try {
+      const out = await apiClient.showExhibitInCourt(c.caseId, {
+        characterId: activeChar.characterId,
+        evidenceId: eid,
+      });
+      state.currentCase = out.caseData;
+      state.activeTab = 'SPEAK';
+      state.lastShownReceiptMessage = `Shown to ${out.shownToWitnessName}: ${out.shownEvidenceId} (${out.shownExhibitTitle}) — NOT yet admitted to Judge’s Record.`;
+      showToast(
+        `Placed ${out.shownEvidenceId} before ${out.shownToWitnessName}. Ask your question or Tender to admit.`,
+        'SUCCESS'
+      );
+    } catch (err) {
+      state.activeTab = 'SPEAK';
+      showToast(
+        err instanceof Error ? err.message : `Could not show ${eid} right now`,
+        'WARN'
+      );
+    }
+    render();
+  };
+
   document.querySelectorAll<HTMLElement>('[data-show-witness]').forEach((b) => {
     b.onclick = () => {
       const eid = b.dataset.showWitness!;
-      state.shownExhibitInCall = eid;
-      const sentLive = audioCtrl.showExhibitOnLiveCall(eid);
-      if (sentLive) {
-        showToast(`Placed ${eid} on the witness lectern in your live call.`, 'SUCCESS');
-      } else {
-        state.activeTab = 'SPEAK';
-        showToast(`Selected ${eid} to put to the witness in Speak.`, 'INFO');
-      }
-      render();
+      void performShowExhibitToActiveWitness(eid);
     };
   });
 
@@ -3479,14 +4263,14 @@ function bindDomEvents(): void {
     };
   }
 
-  const btnTender = document.getElementById('btn-tender-exhibit');
-  if (btnTender) {
-    btnTender.onclick = () => {
-      state.modalTargetEvidenceId = btnTender.dataset.tenderDoc;
+  document.querySelectorAll<HTMLElement>('[data-tender-doc]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      state.modalTargetEvidenceId = btn.dataset.tenderDoc;
       state.activeModal = 'TENDER_EXHIBIT';
       render();
     };
-  }
+  });
 
   const formTender = document.getElementById('form-tender-exhibit') as HTMLFormElement | null;
   if (formTender && state.modalTargetEvidenceId) {
@@ -3503,8 +4287,8 @@ function bindDomEvents(): void {
         audioCtrl.playUiChime('RULING');
         showToast(
           r.exhibit.exhibitStatus === 'ADMITTED'
-            ? `${r.exhibit.evidenceId} ADMITTED into the Court Record.`
-            : `${r.exhibit.evidenceId} EXCLUDED: ${r.exhibit.exclusionReason || 'Foundation required.'}`,
+            ? `${r.exhibit.evidenceId} ADMITTED into the Blind Judge’s Court Record.`
+            : `${r.exhibit.evidenceId} REFUSED / EXCLUDED: ${r.exhibit.exclusionReason || 'Foundation required.'}`,
           r.exhibit.exhibitStatus === 'ADMITTED' ? 'SUCCESS' : 'WARN'
         );
       } catch (err) {
@@ -3539,34 +4323,43 @@ function bindDomEvents(): void {
     };
   });
 
+  const handleCallWitnessToStand = async (cid: string) => {
+    if (!cid) return;
+    await audioCtrl.stopLiveCharacterCall();
+    state.loadingMessage = 'Swearing Witness into the Box…';
+    render();
+    try {
+      const r = await apiClient.callWitness(c.caseId, cid);
+      state.currentCase = r.caseData;
+      state.guidedPrompt = r.guidedPrompt;
+      state.selectedCharacterId = cid;
+      state.scratchpadCharacterId = cid;
+      if (!state.scratchpadQuestionScopeManuallySet) {
+        state.scratchpadQuestionScope = 'COURT';
+      }
+      state.liveRollingSpeaker = '';
+      state.liveRollingText = '';
+      state.shownExhibitInCall = null;
+      state.lastShownReceiptMessage = null;
+      state.liveExhibitPickerOpen = false;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not call witness', 'WARN');
+    } finally {
+      state.loadingMessage = null;
+      render();
+    }
+  };
+
   const btnCallWitness = document.getElementById('btn-call-selected-witness');
   if (btnCallWitness) {
-    btnCallWitness.onclick = async () => {
-      const cid = btnCallWitness.dataset.charId!;
-      await audioCtrl.stopLiveCharacterCall();
-      state.loadingMessage = 'Swearing Witness into the Box…';
-      render();
-      try {
-        const r = await apiClient.callWitness(c.caseId, cid);
-        state.currentCase = r.caseData;
-        state.guidedPrompt = r.guidedPrompt;
-        state.selectedCharacterId = cid;
-        state.scratchpadCharacterId = cid;
-        state.liveRollingSpeaker = '';
-        state.liveRollingText = '';
-        state.shownExhibitInCall = null;
-        state.liveExhibitPickerOpen = false;
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Could not call witness', 'WARN');
-      } finally {
-        state.loadingMessage = null;
-        render();
-      }
-    };
+    btnCallWitness.onclick = () => void handleCallWitnessToStand(btnCallWitness.dataset.charId || '');
   }
+  document.querySelectorAll<HTMLElement>('[data-call-witness-id]').forEach((b) => {
+    b.onclick = () => void handleCallWitnessToStand(b.dataset.callWitnessId || '');
+  });
 
   // ==========================================================================
-  // M13 Item 5: Live Voice Exhibit Presentation Controls (Zero Disconnection!)
+  // M13 Item 5 & Stage 1D.3: Live Voice Exhibit Presentation Controls
   // ==========================================================================
   const btnToggleLiveExPicker = document.getElementById('btn-toggle-live-exhibit-picker');
   if (btnToggleLiveExPicker) {
@@ -3587,24 +4380,7 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-put-live-exhibit]').forEach((b) => {
     b.onclick = () => {
       const eid = b.dataset.putLiveExhibit!;
-      const doc = c.dossier.find((d) => d.evidenceId === eid);
-      const activeChar = getDisplayCharacter(c);
-      state.shownExhibitInCall = eid;
-      state.liveExhibitPickerOpen = false;
-      const sentLive = audioCtrl.showExhibitOnLiveCall(eid);
-      if (sentLive) {
-        state.voiceCallDetail = `Put ${eid}${doc ? ` (${doc.title})` : ''} to ${activeChar.fullName} — listening to acknowledgement…`;
-        showToast(
-          `Put ${eid} before ${activeChar.fullName} (private interview presentation; voice remains live).`,
-          'SUCCESS'
-        );
-      } else {
-        showToast(
-          `Staged ${eid} on ${activeChar.fullName}’s lectern — start a voice call or ask below.`,
-          'INFO'
-        );
-      }
-      render();
+      void performShowExhibitToActiveWitness(eid);
     };
   });
 
@@ -3741,11 +4517,13 @@ function bindDomEvents(): void {
   document.querySelectorAll<HTMLElement>('[data-copy-q-sheet]').forEach((b) => {
     b.onclick = async () => {
       const cid = b.dataset.copyQSheet!;
+      const rawScope = b.dataset.copyQScope as 'INTERVIEW' | 'COURT' | 'BOTH' | undefined;
       const member = c.cast.find((m) => m.characterId === cid);
       if (!member) return;
+      const scope = rawScope || 'BOTH';
       await triggerCopyWithFeedback(
-        formatWitnessQuestionSheetForCopy(c, member),
-        `${member.fullName} prepared question sheet`,
+        formatWitnessQuestionSheetForCopy(c, member, scope),
+        `${member.fullName} ${scope === 'COURT' ? 'Court' : scope === 'INTERVIEW' ? 'Interview' : 'prepared'} question sheet`,
         `qsheet:${member.characterId}`
       );
     };
@@ -3849,6 +4627,71 @@ function bindDomEvents(): void {
     };
   });
 
+  document.querySelectorAll<HTMLElement>('[data-scratchpad-q-scope]').forEach((b) => {
+    b.onclick = () => {
+      const nextScope = b.dataset.scratchpadQScope as WitnessQuestionScope;
+      if (nextScope === 'COURT' || nextScope === 'INTERVIEW') {
+        state.scratchpadQuestionScope = nextScope;
+        state.scratchpadQuestionScopeManuallySet = true;
+        state.scratchpadEditingQuestionId = null;
+        render();
+      }
+    };
+  });
+
+  const btnHideTicked = document.getElementById('btn-toggle-hide-ticked');
+  if (btnHideTicked) {
+    btnHideTicked.onclick = () => {
+      state.scratchpadHideFinished = !state.scratchpadHideFinished;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-import-unasked-to-court]').forEach((b) => {
+    b.onclick = () => {
+      const charId = b.dataset.importUnaskedToCourt!;
+      const existing = c.notebook.witnessQuestions || [];
+      const existingCourtTexts = new Set(
+        existing
+          .filter(
+            (q) =>
+              q.characterId === charId &&
+              (q.questionScope || 'INTERVIEW') === 'COURT'
+          )
+          .map((q) => q.questionText.trim().toLowerCase())
+      );
+      const unaskedInterview = existing.filter(
+        (q) =>
+          q.characterId === charId &&
+          (q.questionScope || 'INTERVIEW') === 'INTERVIEW' &&
+          !q.asked &&
+          !existingCourtTexts.has(q.questionText.trim().toLowerCase())
+      );
+      if (unaskedInterview.length === 0) {
+        showToast('All unasked interview questions are already on this Court Sheet.', 'INFO');
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const copiedItems: WitnessPrepQuestion[] = unaskedInterview.map((q, idx) => ({
+        questionId: `wq_court_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        characterId: charId,
+        questionScope: 'COURT',
+        questionText: q.questionText,
+        linkedEvidenceId: q.linkedEvidenceId,
+        asked: false,
+        createdAt: nowIso,
+      }));
+      const nextQuestions = [...existing, ...copiedItems];
+      c.notebook.witnessQuestions = nextQuestions;
+      enqueueScratchpadSave(c.caseId, { witnessQuestions: nextQuestions });
+      showToast(
+        `Copied ${copiedItems.length} question${copiedItems.length === 1 ? '' : 's'} into Court Sheet (Interview Sheet preserved).`,
+        'SUCCESS'
+      );
+      render();
+    };
+  });
+
   document.querySelectorAll<HTMLElement>('[data-scratchpad-char]').forEach((b) => {
     b.onclick = () => {
       state.scratchpadCharacterId = b.dataset.scratchpadChar!;
@@ -3881,6 +4724,12 @@ function bindDomEvents(): void {
       if (!rawText) return;
       const targetCharId = state.scratchpadCharacterId || getDisplayCharacter(c).characterId;
       const linkedEv = (exField?.value ?? state.scratchpadDraftExhibitId) || undefined;
+      const isPrepStage = c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION';
+      const activeScope: WitnessQuestionScope = state.scratchpadQuestionScopeManuallySet
+        ? state.scratchpadQuestionScope
+        : isPrepStage
+          ? 'INTERVIEW'
+          : 'COURT';
 
       // Support single question OR pasting a multi-line bulleted/numbered list of questions!
       const lines = rawText
@@ -3893,6 +4742,7 @@ function bindDomEvents(): void {
       const newItems: WitnessPrepQuestion[] = lines.map((lineText, idx) => ({
         questionId: `wq_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
         characterId: targetCharId,
+        questionScope: activeScope,
         questionText: lineText.slice(0, 800),
         linkedEvidenceId: linkedEv,
         asked: false,
@@ -4191,6 +5041,25 @@ function bindDomEvents(): void {
     };
   });
 
+  // Private Teleprompter controls (active during Opening, Closing, and Live Witness Examination)
+  const btnToggleTeleprompter = document.getElementById('btn-toggle-teleprompter');
+  if (btnToggleTeleprompter) {
+    btnToggleTeleprompter.onclick = () => {
+      state.teleprompterExpanded = !state.teleprompterExpanded;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-teleprompter-tab]').forEach((b) => {
+    b.onclick = () => {
+      const next = b.dataset.teleprompterTab as AppState['teleprompterTab'];
+      if (next) {
+        state.teleprompterTab = next;
+        render();
+      }
+    };
+  });
+
   // Live GPT-Live-1.1 / Fish Live 3 + TalkingAvatar Controls
   const chkVideo = document.getElementById('chk-avatar-video') as HTMLInputElement | null;
   if (chkVideo) {
@@ -4214,6 +5083,7 @@ function bindDomEvents(): void {
           characterId: char.characterId,
           enableVideo: audioCtrl.avatarVideoEnabled,
           avatarContainerEl: document.getElementById('talking-avatar-mount') || mountEl,
+          getAvatarContainerEl: () => document.getElementById('talking-avatar-mount'),
           onStatus: (st, detail) => {
             state.voiceCallStatus = st;
             if (detail) state.voiceCallDetail = detail;
@@ -4251,6 +5121,7 @@ function bindDomEvents(): void {
             }
             state.shownExhibitInCall = ev.evidenceId;
             state.voiceCallDetail = `${currentChar.fullName} received ${ev.evidenceId}: ${ev.title}`;
+            state.lastShownReceiptMessage = `Confirmed by ${currentChar.fullName}: ${ev.evidenceId} (${ev.title}) received on lectern — NOT yet admitted to Judge’s Record.`;
             render();
           },
           onAvatarVideoState: (avSt, reason) => {
@@ -4394,6 +5265,8 @@ function bindDomEvents(): void {
           state.liveRollingText = out.replyText;
           if (chosenEx) {
             state.shownExhibitInCall = chosenEx;
+            const shownDocObj = out.caseData.dossier.find((d) => d.evidenceId === chosenEx);
+            state.lastShownReceiptMessage = `Shown to ${char.fullName}: ${chosenEx}${shownDocObj ? ` (${shownDocObj.title})` : ''} — NOT yet admitted to Judge’s Record.`;
           }
         }
         void refreshDeveloperInspection(true);
@@ -4425,14 +5298,244 @@ function bindDomEvents(): void {
     };
   }
 
-  // Objections & Opponent Cross
+  // ==========================================================================
+  // Stage 1A: Adversarial Opponent Floor Driver, Audio Skip, Objections & Confirmed Phase Transitions
+  // ==========================================================================
+  const chkSilentPace = document.getElementById('chk-opponent-silent-pace') as HTMLInputElement | null;
+  if (chkSilentPace) {
+    chkSilentPace.onchange = () => {
+      state.opponentSilentPace = chkSilentPace.checked;
+      if (state.opponentSilentPace && audioCtrl.isClipPlaying) {
+        audioCtrl.stopRecordedClip(() => render());
+      } else {
+        render();
+      }
+    };
+  }
+
+  const skipAnyClipHandler = () => {
+    audioCtrl.stopRecordedClip(() => render());
+    render();
+  };
+  const btnSkipOppAudio = document.getElementById('btn-skip-opponent-audio');
+  const btnBannerSkipAudio = document.getElementById('btn-banner-skip-audio');
+  if (btnSkipOppAudio) btnSkipOppAudio.onclick = skipAnyClipHandler;
+  if (btnBannerSkipAudio) btnBannerSkipAudio.onclick = skipAnyClipHandler;
+
+  const executeOpponentStep = async (opts?: { advancePastOpening?: boolean; forceHearOpeningOnly?: boolean }) => {
+    audioCtrl.ensureAudioUnlocked();
+    audioCtrl.stopRecordedClip();
+    if (audioCtrl.liveCallOpen) {
+      await audioCtrl.stopLiveCharacterCall();
+    }
+    const oppSideTitle = c.opposingRole === 'PROSECUTION' ? 'Crown' : 'Defence';
+    state.loadingMessage = opts?.forceHearOpeningOnly
+      ? `Synthesizing ${oppSideTitle} Opening voice…`
+      : opts?.advancePastOpening
+        ? `${oppSideTitle} calling first witness to the Box…`
+        : `${oppSideTitle} Counsel addressing the Witness Box…`;
+    render();
+    try {
+      const skipTts = opts?.forceHearOpeningOnly
+        ? false
+        : state.opponentSilentPace || audioCtrl.mix.quietMode;
+      const out = await apiClient.opponentTrialStep(c.caseId, {
+        skipTts,
+        advancePastOpening: Boolean(opts?.advancePastOpening),
+      });
+      state.currentCase = out.caseData;
+      state.guidedPrompt = out.guidedPrompt;
+      state.latestOpponentTenderedEvidenceId = out.tenderedEvidenceId || null;
+
+      if (out.caseData.activeWitnessId) {
+        state.selectedCharacterId = out.caseData.activeWitnessId;
+        state.scratchpadCharacterId = out.caseData.activeWitnessId;
+      }
+
+      const lastTurn = out.caseData.courtTranscript[out.caseData.courtTranscript.length - 1];
+      if (lastTurn) {
+        state.liveRollingSpeaker = lastTurn.speakerName;
+        state.liveRollingText = lastTurn.text;
+      }
+
+      if (out.stepType === 'EXAMINATION_PHASE_CONCLUDED') {
+        const nextEff = deriveEffectiveTrialState(out.caseData);
+        showToast(
+          nextEff.turnOwner === 'PLAYER'
+            ? `Your turn: ${nextEff.examinationLabel}!`
+            : `${oppSideTitle} concluded examination phase.`,
+          'SUCCESS'
+        );
+      } else if (out.stepType === 'OPPONENT_CASE_RESTED') {
+        showToast(`The ${oppSideTitle} rests its case! Confirm handover when ready.`, 'SUCCESS');
+      } else if (out.tenderedEvidenceId) {
+        showToast(
+          `${oppSideTitle} tendered ${out.tenderedEvidenceId} into the Record (you may challenge foundation).`,
+          'INFO'
+        );
+      }
+
+      void refreshDeveloperInspection(true);
+      state.loadingMessage = null;
+      render();
+
+      if (!skipTts && out.audioClips && out.audioClips.length > 0) {
+        void audioCtrl.playClipQueue(
+          out.audioClips.map((cl) => ({ url: cl.url, label: cl.speakerName })),
+          {
+            bypassQuietMode: Boolean(opts?.forceHearOpeningOnly),
+            onClipChange: (label) => {
+              if (label) {
+                render();
+              } else {
+                render();
+              }
+            },
+          }
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Opponent step failed', 'WARN');
+      state.loadingMessage = null;
+      render();
+    }
+  };
+
+  const btnHearCrownOpening = document.getElementById('btn-hear-crown-opening');
+  if (btnHearCrownOpening) {
+    btnHearCrownOpening.onclick = async () => {
+      if (c.opponentOpeningAudioUrl) {
+        audioCtrl.ensureAudioUnlocked();
+        await audioCtrl.playRecordedClipUrl(c.opponentOpeningAudioUrl, {
+          bypassQuietMode: true,
+          onStateChange: () => render(),
+        });
+        return;
+      }
+      await executeOpponentStep({ forceHearOpeningOnly: true });
+    };
+  }
+
+  const btnAdvancePastOpening = document.getElementById('btn-advance-past-crown-opening');
+  if (btnAdvancePastOpening) {
+    btnAdvancePastOpening.onclick = () => void executeOpponentStep({ advancePastOpening: true });
+  }
+
+  const btnNextOppStep = document.getElementById('btn-next-opponent-step');
+  if (btnNextOppStep) {
+    btnNextOppStep.onclick = () => void executeOpponentStep();
+  }
+
+  // Confirmed Phase-End Triggers (`Conclude Examination`, `Rest Case`, `Confirm Case Handover`)
+  const btnConcludeExam = document.getElementById('btn-conclude-exam-phase');
+  if (btnConcludeExam) {
+    btnConcludeExam.onclick = () => {
+      const eff = deriveEffectiveTrialState(c);
+      const witness = c.cast.find((w) => w.characterId === c.activeWitnessId);
+      const oppSideTitle = c.opposingRole === 'PROSECUTION' ? 'Crown' : 'Defence';
+      state.pendingPhaseEndKind = 'CONCLUDE_EXAM';
+      state.pendingPhaseEndTitle = `Conclude ${eff.examinationLabel}?`;
+      state.pendingPhaseEndBody =
+        c.activeExaminationMode === 'DIRECT'
+          ? `Have you finished your Examination-in-Chief of ${witness?.fullName || 'this witness'} and tendered any exhibits requiring their authentication? Confirming hands the witness to ${oppSideTitle} Counsel for Cross-Examination.`
+          : c.activeExaminationMode === 'CROSS'
+            ? `Have you finished Cross-Examining ${witness?.fullName || 'this witness'}? Confirming hands the floor to ${oppSideTitle} Counsel for brief Re-Examination.`
+            : `Confirm releasing ${witness?.fullName || 'this witness'} from the Witness Box?`;
+      state.activeModal = 'CONFIRM_PHASE_END';
+      render();
+    };
+  }
+
+  const btnRestPlayerCase = document.getElementById('btn-rest-player-case');
+  if (btnRestPlayerCase) {
+    btnRestPlayerCase.onclick = () => {
+      const playerSideTitle = c.playerRole === 'PROSECUTION' ? 'Crown' : 'Defence';
+      state.pendingPhaseEndKind = 'REST_CASE';
+      state.pendingPhaseEndTitle = `Rest the ${playerSideTitle} Case?`;
+      state.pendingPhaseEndBody =
+        c.playerRole === 'PROSECUTION'
+          ? 'Once the Crown rests its case-in-chief, no further prosecution witnesses may be called and the floor passes to the Defence Case.'
+          : 'Once the Defence rests its case, witness testimony closes and both sides proceed to Final Closing Speeches before the Blind Judge.';
+      state.activeModal = 'CONFIRM_PHASE_END';
+      render();
+    };
+  }
+
+  const btnConfirmHandover = document.getElementById('btn-confirm-case-handover');
+  if (btnConfirmHandover) {
+    btnConfirmHandover.onclick = () => {
+      const eff = deriveEffectiveTrialState(c);
+      state.pendingPhaseEndKind = 'HANDOVER_AFTER_OPPONENT_REST';
+      state.pendingPhaseEndTitle =
+        eff.caseInChiefSide === 'PROSECUTION'
+          ? 'Open the Defence Case?'
+          : 'Proceed to Final Closing Speeches?';
+      state.pendingPhaseEndBody =
+        eff.caseInChiefSide === 'PROSECUTION'
+          ? 'The Crown has rested its case. Confirm to open the Defence Case-in-Chief, where you may call Defence witnesses, the Accused (optional), or any witness uncalled by the Crown.'
+          : 'The Defence has rested its case. Confirm to close witness evidence and enter Final Closing Speeches.';
+      state.activeModal = 'CONFIRM_PHASE_END';
+      render();
+    };
+  }
+
+  const btnConfirmPhaseYes = document.getElementById('btn-confirm-phase-end-yes');
+  if (btnConfirmPhaseYes) {
+    btnConfirmPhaseYes.onclick = async () => {
+      const kind = state.pendingPhaseEndKind;
+      state.activeModal = null;
+      audioCtrl.stopRecordedClip();
+      if (audioCtrl.liveCallOpen) {
+        await audioCtrl.stopLiveCharacterCall();
+      }
+      state.loadingMessage = 'Recording procedural transition…';
+      render();
+      try {
+        if (kind === 'CONCLUDE_EXAM') {
+          const out = await apiClient.concludeExamPhase(c.caseId, true);
+          state.currentCase = out.caseData;
+          state.guidedPrompt = out.guidedPrompt;
+          state.shownExhibitInCall = null;
+          state.lastShownReceiptMessage = null;
+        } else if (kind === 'REST_CASE' || kind === 'HANDOVER_AFTER_OPPONENT_REST') {
+          const out = await apiClient.restCase(c.caseId, {
+            confirmed: true,
+            skipTts: state.opponentSilentPace || audioCtrl.mix.quietMode,
+          });
+          state.currentCase = out.caseData;
+          state.guidedPrompt = out.guidedPrompt;
+          state.shownExhibitInCall = null;
+          state.lastShownReceiptMessage = null;
+        }
+        void refreshDeveloperInspection(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Phase transition failed', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  }
+
+  // Objections (Question OR Exhibit Tender)
   const btnObjection = document.getElementById('btn-objection');
   if (btnObjection) {
     btnObjection.onclick = () => {
+      audioCtrl.stopRecordedClip();
+      state.modalObjectionTargetEvidenceId = undefined;
       state.activeModal = 'RAISE_OBJECTION';
       render();
     };
   }
+
+  document.querySelectorAll<HTMLElement>('[data-object-exhibit]').forEach((b) => {
+    b.onclick = () => {
+      audioCtrl.stopRecordedClip();
+      state.modalObjectionTargetEvidenceId = b.dataset.objectExhibit || undefined;
+      state.activeModal = 'RAISE_OBJECTION';
+      render();
+    };
+  });
 
   const formObj = document.getElementById('form-raise-objection') as HTMLFormElement | null;
   if (formObj) {
@@ -4441,16 +5544,28 @@ function bindDomEvents(): void {
       const ground = (document.getElementById('sel-obj-ground') as HTMLSelectElement)
         .value as ObjectionGround;
       const argument = (document.getElementById('input-obj-arg') as HTMLTextAreaElement).value.trim();
+      const targetEvidenceId = state.modalObjectionTargetEvidenceId;
       state.loadingMessage = 'Bench Ruling on Objection…';
       render();
       try {
-        const out = await apiClient.raiseObjection(c.caseId, { ground, argument });
+        const out = await apiClient.raiseObjection(c.caseId, {
+          ground,
+          argument,
+          targetEvidenceId,
+        });
         state.currentCase = out.caseData;
         state.guidedPrompt = out.guidedPrompt;
         state.activeModal = null;
+        state.modalObjectionTargetEvidenceId = undefined;
+        if (targetEvidenceId && out.ruling.ruling === 'SUSTAINED') {
+          state.latestOpponentTenderedEvidenceId = null;
+        }
         audioCtrl.playUiChime('RULING');
         void refreshDeveloperInspection(true);
-        showToast(`${out.ruling.ruling}: ${out.ruling.explanation}`, 'SUCCESS');
+        showToast(
+          `${out.ruling.ruling}: ${out.ruling.explanation}`,
+          out.ruling.ruling === 'SUSTAINED' ? 'SUCCESS' : 'INFO'
+        );
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Objection failed', 'WARN');
       } finally {
@@ -4462,27 +5577,7 @@ function bindDomEvents(): void {
 
   const btnOppCross = document.getElementById('btn-opponent-cross');
   if (btnOppCross) {
-    btnOppCross.onclick = async () => {
-      state.loadingMessage = 'Opposing Counsel examining witness…';
-      render();
-      try {
-        const out = await apiClient.triggerOpponentCross(c.caseId);
-        state.currentCase = out.caseData;
-        state.guidedPrompt = out.guidedPrompt;
-        const lastTwo = out.caseData.courtTranscript.slice(-2);
-        if (lastTwo[0]) {
-          state.liveRollingSpeaker = lastTwo[0].speakerName;
-          state.liveRollingText = lastTwo[0].text;
-        }
-        void refreshDeveloperInspection(true);
-        showToast('Opposing Counsel questioned the witness. You may Object if improper!', 'INFO');
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Opponent turn error', 'WARN');
-      } finally {
-        state.loadingMessage = null;
-        render();
-      }
-    };
+    btnOppCross.onclick = () => void executeOpponentStep();
   }
 
   // Opening & Closing Speech Monologue Recording + Delivery

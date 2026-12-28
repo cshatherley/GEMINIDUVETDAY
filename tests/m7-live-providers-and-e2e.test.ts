@@ -442,8 +442,13 @@ test('M7.4 — Anthropic Outage Safe 503 Pause (Zero OpenAI Fallback) & Witness 
       body: JSON.stringify({ targetStage: 'TRIAL_CLOSING' }),
     });
 
+    const { getProviderKey, setRuntimeVaultKeys } = await import('../server/config.js');
+    const savedVaultOrEnvKey = getProviderKey('ANTHROPIC_API_KEY');
     const savedAnthropicKey = process.env.ANTHROPIC_API_KEY;
+    const savedTrsAnthropicKey = process.env.TRS_ANTHROPIC_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.TRS_ANTHROPIC_API_KEY;
+    setRuntimeVaultKeys({ ANTHROPIC_API_KEY: '' });
     try {
       const outageRes = await fetch(`${baseUrl}/api/cases/${caseId}/verdict`, {
         method: 'POST',
@@ -461,6 +466,12 @@ test('M7.4 — Anthropic Outage Safe 503 Pause (Zero OpenAI Fallback) & Witness 
     } finally {
       if (savedAnthropicKey !== undefined) {
         process.env.ANTHROPIC_API_KEY = savedAnthropicKey;
+      }
+      if (savedTrsAnthropicKey !== undefined) {
+        process.env.TRS_ANTHROPIC_API_KEY = savedTrsAnthropicKey;
+      }
+      if (savedVaultOrEnvKey) {
+        setRuntimeVaultKeys({ ANTHROPIC_API_KEY: savedVaultOrEnvKey });
       }
     }
   } finally {

@@ -116,9 +116,12 @@ export interface ArgumentGroup {
   counterpointNote: string;
 }
 
+export type WitnessQuestionScope = 'INTERVIEW' | 'COURT';
+
 export interface WitnessPrepQuestion {
   questionId: string;
   characterId: string;
+  questionScope?: WitnessQuestionScope; // Defaults to 'INTERVIEW' for existing pre-trial questions
   questionText: string;
   linkedEvidenceId?: string;
   asked: boolean;
@@ -372,6 +375,42 @@ export interface PostVerdictRevealPublic {
   verdictJustificationBreakdown?: VerdictJustificationBreakdownPublic;
 }
 
+export type TrialSubPhase =
+  | 'NOT_IN_EXAMINATION'
+  | 'OPPONENT_OPENING_DUE'
+  | 'AWAITING_WITNESS_CALL'
+  | 'DIRECT_EXAMINATION'
+  | 'CROSS_EXAMINATION'
+  | 'RE_EXAMINATION'
+  | 'AWAITING_CASE_HANDOVER';
+
+export interface TrialProceedingsState {
+  crownOpeningPresented: boolean;
+  defenceOpeningPresented: boolean;
+  prosecutionWitnessIdsCalled: string[];
+  defenceWitnessIdsCalled: string[];
+  prosecutionCaseRested: boolean;
+  defenceCaseRested: boolean;
+  witnessCallingParty: AdvocateRole | null;
+  directQuestionsAskedForActiveWitness: number;
+  crossQuestionsAskedForActiveWitness: number;
+  reExamQuestionsAskedForActiveWitness: number;
+  shownInCourtEvidenceIds: string[];
+  latestStepAudioUrl?: string;
+  latestStepAudioLabel?: string;
+  latestStepUtteranceIds?: string[];
+  opponentCrownClosingDeliveredFirst?: boolean;
+}
+
+export interface EffectiveTrialTurnStatus {
+  state: TrialProceedingsState;
+  caseInChiefSide: AdvocateRole | null;
+  subPhase: TrialSubPhase;
+  turnOwner: 'PLAYER' | 'OPPOSING_COUNSEL' | 'JUDGE' | 'NONE';
+  examinationLabel: string;
+  allowedPlayerActionsSummary: string;
+}
+
 export interface CasePublic {
   caseId: string;
   caseReferenceCode?: string; // Deterministic human-readable Docket Ref e.g. ALB-7K4M-9P2X
@@ -408,11 +447,13 @@ export interface CasePublic {
   } | null;
   openingDeliveredByPlayer: boolean;
   openingDeliveredByOpponent: boolean;
+  opponentOpeningAudioUrl?: string;
   closingDeliveredByPlayer: boolean;
   closingDeliveredByOpponent: boolean;
   playerClosingTranscript?: string;
   opponentClosingTranscript?: string;
   opponentClosingAudioUrl?: string;
+  trialState?: TrialProceedingsState;
   cast: CharacterPublicProfile[];
   dossier: EvidenceItemPublic[];
   interviews: InterviewRecordPublic[];
@@ -423,6 +464,251 @@ export interface CasePublic {
   verdict: VerdictLockedPublic | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * Pure backward-compatible derivation of the authoritative courtroom trial state.
+ * Works identically on pre-existing saved cases (like paused R v. Marchbank) without
+ * requiring any upfront mutation of saved case JSON.
+ */
+export function deriveEffectiveTrialState(c: CasePublic): EffectiveTrialTurnStatus {
+  const existing = c.trialState;
+  const hasAnySwornTurns = c.courtTranscript.some((u) => !u.isAdvocacyOnly);
+
+  // Reconcile historical witness calls from courtEvents if trialState wasn't persisted yet
+  const prosSet = new Set<string>(existing?.prosecutionWitnessIdsCalled || []);
+  const defSet = new Set<string>(existing?.defenceWitnessIdsCalled || []);
+  for (const ev of c.courtEvents) {
+    if (ev.eventType === 'WITNESS_CALLED' && ev.relatedCharacterId) {
+      if (ev.stage === 'TRIAL_PROSECUTION_CASE') prosSet.add(ev.relatedCharacterId);
+      else if (ev.stage === 'TRIAL_DEFENCE_CASE') defSet.add(ev.relatedCharacterId);
+    }
+  }
+
+  // Reconcile exhibits referenced in open court
+  const shownSet = new Set<string>(existing?.shownInCourtEvidenceIds || []);
+  for (const u of c.courtTranscript) {
+    if (!u.struckFromRecord) {
+      for (const eid of u.referencedEvidenceIds || []) shownSet.add(eid);
+    }
+  }
+
+  // On a pre-Stage-1 paused Defence case at TRIAL_PROSECUTION_CASE with 0 sworn turns (like R v. Marchbank),
+  // Crown's Opening Address has not yet been presented aloud on the courtroom stage — present it first!
+  const defaultCrownOpeningPresented =
+    c.playerRole === 'PROSECUTION'
+      ? c.openingDeliveredByPlayer
+      : hasAnySwornTurns ||
+        c.activeWitnessId !== null ||
+        (c.currentStage !== 'TRIAL_OPENING' && c.currentStage !== 'TRIAL_PROSECUTION_CASE');
+
+  const crownOpeningPresented =
+    existing?.crownOpeningPresented !== undefined
+      ? existing.crownOpeningPresented
+      : defaultCrownOpeningPresented;
+
+  const defenceOpeningPresented =
+    existing?.defenceOpeningPresented !== undefined
+      ? existing.defenceOpeningPresented
+      : c.playerRole === 'DEFENCE'
+        ? c.openingDeliveredByPlayer
+        : c.openingDeliveredByOpponent;
+
+  const defaultCallingParty: AdvocateRole | null = c.activeWitnessId
+    ? existing?.witnessCallingParty ||
+      (c.currentStage === 'TRIAL_PROSECUTION_CASE'
+        ? 'PROSECUTION'
+        : c.currentStage === 'TRIAL_DEFENCE_CASE'
+          ? 'DEFENCE'
+          : null)
+    : null;
+
+  const state: TrialProceedingsState = {
+    crownOpeningPresented,
+    defenceOpeningPresented,
+    prosecutionWitnessIdsCalled: Array.from(prosSet),
+    defenceWitnessIdsCalled: Array.from(defSet),
+    prosecutionCaseRested:
+      existing?.prosecutionCaseRested ??
+      (c.currentStage !== 'BRIEFING' &&
+        c.currentStage !== 'PREPARATION' &&
+        c.currentStage !== 'TRIAL_OPENING' &&
+        c.currentStage !== 'TRIAL_PROSECUTION_CASE'),
+    defenceCaseRested:
+      existing?.defenceCaseRested ??
+      (c.currentStage === 'TRIAL_CLOSING' ||
+        c.currentStage === 'VERDICT_DELIBERATION' ||
+        c.currentStage === 'VERDICT_LOCKED' ||
+        c.currentStage === 'POST_TRIAL_REVEAL'),
+    witnessCallingParty: defaultCallingParty,
+    directQuestionsAskedForActiveWitness: existing?.directQuestionsAskedForActiveWitness ?? 0,
+    crossQuestionsAskedForActiveWitness: existing?.crossQuestionsAskedForActiveWitness ?? 0,
+    reExamQuestionsAskedForActiveWitness: existing?.reExamQuestionsAskedForActiveWitness ?? 0,
+    shownInCourtEvidenceIds: Array.from(shownSet),
+    latestStepAudioUrl: existing?.latestStepAudioUrl,
+    latestStepAudioLabel: existing?.latestStepAudioLabel,
+    latestStepUtteranceIds: existing?.latestStepUtteranceIds,
+    opponentCrownClosingDeliveredFirst: existing?.opponentCrownClosingDeliveredFirst,
+  };
+
+  if (
+    c.currentStage !== 'TRIAL_PROSECUTION_CASE' &&
+    c.currentStage !== 'TRIAL_DEFENCE_CASE'
+  ) {
+    return {
+      state,
+      caseInChiefSide: null,
+      subPhase: 'NOT_IN_EXAMINATION',
+      turnOwner: c.activeTurnOwner,
+      examinationLabel: c.currentStage.replace(/_/g, ' '),
+      allowedPlayerActionsSummary:
+        c.currentStage === 'PREPARATION' || c.currentStage === 'BRIEFING'
+          ? 'Inspect dossier, prepare question sheets & interview eligible participants.'
+          : c.currentStage === 'TRIAL_OPENING'
+            ? 'Deliver Opening Address to frame your case theory.'
+            : c.currentStage === 'TRIAL_CLOSING'
+              ? 'Deliver Final Closing Argument based on the Admitted Record.'
+              : 'Review judicial proceedings.',
+    };
+  }
+
+  const caseInChiefSide: AdvocateRole =
+    c.currentStage === 'TRIAL_PROSECUTION_CASE' ? 'PROSECUTION' : 'DEFENCE';
+
+  if (
+    c.currentStage === 'TRIAL_PROSECUTION_CASE' &&
+    c.opposingRole === 'PROSECUTION' &&
+    !state.crownOpeningPresented
+  ) {
+    return {
+      state,
+      caseInChiefSide,
+      subPhase: 'OPPONENT_OPENING_DUE',
+      turnOwner: 'OPPOSING_COUNSEL',
+      examinationLabel: 'Crown Opening Address',
+      allowedPlayerActionsSummary:
+        'Read or listen to Crown Counsel’s Opening Address (or Skip Audio), then proceed to Crown’s first witness.',
+    };
+  }
+
+  const sideHasRested =
+    caseInChiefSide === 'PROSECUTION' ? state.prosecutionCaseRested : state.defenceCaseRested;
+  if (sideHasRested && !c.activeWitnessId) {
+    return {
+      state,
+      caseInChiefSide,
+      subPhase: 'AWAITING_CASE_HANDOVER',
+      turnOwner: 'PLAYER',
+      examinationLabel:
+        caseInChiefSide === 'PROSECUTION'
+          ? 'Crown Case Rested — Handover to Defence Case'
+          : 'Defence Case Rested — Handover to Closing Speeches',
+      allowedPlayerActionsSummary:
+        caseInChiefSide === 'PROSECUTION'
+          ? 'Confirm advancing to the Defence Case.'
+          : 'Confirm advancing to Final Closing Speeches.',
+    };
+  }
+
+  if (!c.activeWitnessId) {
+    const turnOwner = c.playerRole === caseInChiefSide ? 'PLAYER' : 'OPPOSING_COUNSEL';
+    return {
+      state,
+      caseInChiefSide,
+      subPhase: 'AWAITING_WITNESS_CALL',
+      turnOwner,
+      examinationLabel:
+        caseInChiefSide === 'PROSECUTION'
+          ? 'Crown Case — Calling Next Crown Witness'
+          : 'Defence Case — Calling Next Defence Witness',
+      allowedPlayerActionsSummary:
+        turnOwner === 'PLAYER'
+          ? `Select and call your next ${caseInChiefSide === 'PROSECUTION' ? 'Crown' : 'Defence'} witness, or confirm resting your case.`
+          : `${caseInChiefSide === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel calls the next witness to the Witness Box.`,
+    };
+  }
+
+  const callingParty: AdvocateRole = state.witnessCallingParty || caseInChiefSide;
+  const otherParty: AdvocateRole = callingParty === 'PROSECUTION' ? 'DEFENCE' : 'PROSECUTION';
+  const mode = c.activeExaminationMode || 'DIRECT';
+  const activeExaminingSide: AdvocateRole =
+    mode === 'CROSS' ? otherParty : callingParty;
+  const turnOwner = activeExaminingSide === c.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
+  const subPhase: TrialSubPhase =
+    mode === 'DIRECT'
+      ? 'DIRECT_EXAMINATION'
+      : mode === 'CROSS'
+        ? 'CROSS_EXAMINATION'
+        : 'RE_EXAMINATION';
+  const modeTitle =
+    mode === 'DIRECT'
+      ? 'Examination-in-Chief'
+      : mode === 'CROSS'
+        ? 'Cross-Examination'
+        : 'Re-Examination';
+  const sideTitle = activeExaminingSide === 'PROSECUTION' ? 'Crown' : 'Defence';
+
+  return {
+    state,
+    caseInChiefSide,
+    subPhase,
+    turnOwner,
+    examinationLabel: `${sideTitle} ${modeTitle}`,
+    allowedPlayerActionsSummary:
+      turnOwner === 'PLAYER'
+        ? `Your turn (${modeTitle}): Question witness via Mic or Text, Show Exhibit to Witness, Tender Exhibit to Court, or confirm concluding ${modeTitle}.`
+        : `${sideTitle} Counsel’s turn (${modeTitle}): Read at your pace, Play/Skip Audio, or Raise Objection at any time. Out-of-turn questioning is locked.`,
+  };
+}
+
+/**
+ * Authoritative Witness Eligibility Rules (Stage 1A):
+ * - The Crown (`PROSECUTION`) can NEVER call the Accused (`CLIENT_ACCUSED`). Only the Defence can.
+ * - During the Crown Case, the Crown calls uncalled `PROSECUTION` / neutral non-Defence witnesses.
+ * - During the Defence Case, the Defence may call:
+ *   1. The Accused (`CLIENT_ACCUSED`),
+ *   2. Any `DEFENCE` witness, AND
+ *   3. ANY witness the Crown did NOT call (Adrian Colebrook and Dr Priya Raman included!).
+ */
+export function getEligibleTrialWitnessesForSide(
+  c: CasePublic,
+  callingSide: AdvocateRole,
+  opts?: { forAiOpponentAutoSelection?: boolean }
+): CharacterPublicProfile[] {
+  const eff = deriveEffectiveTrialState(c).state;
+  const prosCalled = new Set(eff.prosecutionWitnessIdsCalled);
+  const defCalled = new Set(eff.defenceWitnessIdsCalled);
+
+  return c.cast.filter((m) => {
+    if (!m.canCallAtTrial) return false;
+    if (m.courtRole === 'OPPOSING_COUNSEL' || m.courtRole === 'PRESIDING_JUDGE' || m.courtRole === 'REFEREE_CLERK') {
+      return false;
+    }
+
+    if (callingSide === 'PROSECUTION') {
+      // HARD RULE: The Crown can NEVER call the accused!
+      if (m.courtRole === 'CLIENT_ACCUSED') return false;
+      if (prosCalled.has(m.characterId)) return false;
+      // Crown calls Crown witnesses (and neutral experts assigned to Crown or Court)
+      if (opts?.forAiOpponentAutoSelection) {
+        return m.calledBy === 'PROSECUTION';
+      }
+      return m.calledBy === 'PROSECUTION' || m.calledBy === 'COURT' || m.courtRole === 'NEUTRAL_EXPERT_OR_WITNESS';
+    }
+
+    // DEFENCE side:
+    if (defCalled.has(m.characterId)) return false;
+    // Cannot re-call a witness already called & cross-examined in the Crown's case
+    if (prosCalled.has(m.characterId)) return false;
+
+    if (opts?.forAiOpponentAutoSelection) {
+      // When AI plays Defence against a Prosecution player, AI calls its assigned Defence witnesses (including Accused if assigned to Defence)
+      return m.calledBy === 'DEFENCE';
+    }
+
+    // Player Defence can call the Accused, Defence witnesses, AND any witness the Crown didn't call!
+    return true;
+  });
 }
 
 export type UmpireCompilationStage =

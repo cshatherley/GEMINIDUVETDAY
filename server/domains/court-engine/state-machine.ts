@@ -13,20 +13,72 @@ import type {
   ObjectionGround,
   ProceduralStage,
 } from '../../../src/shared/rules.js';
-import type {
-  CasePublic,
-  CourtEventPublic,
-  EvidenceItemPublic,
-  TranscriptUtterance,
-  VerdictLockedPublic,
+import {
+  deriveEffectiveTrialState,
+  getEligibleTrialWitnessesForSide,
+  type CasePublic,
+  type CourtEventPublic,
+  type EvidenceItemPublic,
+  type TranscriptUtterance,
+  type TrialProceedingsState,
+  type VerdictLockedPublic,
 } from '../../../src/shared/types.js';
 import { DomainRepository } from '../../storage/store.js';
 
 export class LegalRuleError extends Error {
-  public readonly statusCode = 400;
-  constructor(public readonly code: string, message: string) {
+  public readonly statusCode: number;
+  constructor(
+    public readonly code: string,
+    message: string,
+    statusCode = 400
+  ) {
     super(message);
     this.name = 'LegalRuleError';
+    this.statusCode = statusCode;
+  }
+}
+
+export function assertPlayerTurnForWitnessExamination(
+  casePublic: CasePublic,
+  characterId: string
+): void {
+  if (
+    casePublic.currentStage !== 'TRIAL_PROSECUTION_CASE' &&
+    casePublic.currentStage !== 'TRIAL_DEFENCE_CASE'
+  ) {
+    return;
+  }
+  const eff = deriveEffectiveTrialState(casePublic);
+  if (eff.subPhase === 'OPPONENT_OPENING_DUE') {
+    throw new LegalRuleError(
+      'OUT_OF_TURN_QUESTION',
+      'Crown Counsel has the floor to deliver the Crown Opening Address before witness examination begins.',
+      409
+    );
+  }
+  if (!casePublic.activeWitnessId) {
+    throw new LegalRuleError(
+      'NO_ACTIVE_WITNESS',
+      eff.turnOwner === 'OPPOSING_COUNSEL'
+        ? 'Opposing Counsel currently holds the floor to call the next witness.'
+        : 'Call a witness to the Witness Box before beginning examination.',
+      409
+    );
+  }
+  if (casePublic.activeWitnessId !== characterId) {
+    const activeW = casePublic.cast.find((m) => m.characterId === casePublic.activeWitnessId);
+    throw new LegalRuleError(
+      'NOT_ACTIVE_WITNESS',
+      `${activeW?.fullName || 'Another witness'} is currently sworn in the Witness Box.`,
+      409
+    );
+  }
+  if (eff.turnOwner !== 'PLAYER') {
+    throw new LegalRuleError(
+      'OUT_OF_TURN_QUESTION',
+      `Out-of-turn question blocked: Opposing Counsel currently holds the floor for ${eff.examinationLabel}. You may raise an objection or wait for your handover.`,
+      409
+    );
   }
 }
 
@@ -249,7 +301,7 @@ export function createCourtEngine(baseDir?: string) {
           const validCharIds = new Set(curr.cast.map((m) => m.characterId));
           const validEvIds = new Set(curr.dossier.map((d) => d.evidenceId));
           curr.notebook.witnessQuestions = patch.witnessQuestions
-            .slice(0, 300)
+            .slice(0, 600)
             .filter(
               (q) =>
                 q &&
@@ -262,6 +314,7 @@ export function createCourtEngine(baseDir?: string) {
             .map((q) => ({
               questionId: String(q.questionId).slice(0, 80),
               characterId: q.characterId,
+              questionScope: q.questionScope === 'COURT' ? ('COURT' as const) : ('INTERVIEW' as const),
               questionText: String(q.questionText).trim().slice(0, 800),
               linkedEvidenceId:
                 q.linkedEvidenceId && validEvIds.has(q.linkedEvidenceId)
@@ -444,7 +497,44 @@ export function createCourtEngine(baseDir?: string) {
     },
 
     /**
-     * Call a witness to the Witness Box in Open Court
+     * Marks the Crown Opening Address as presented on the courtroom stage (seamless resume bridge for R v. Marchbank).
+     */
+    async acknowledgeCrownOpeningInCourt(
+      caseId: string,
+      opts?: { audioUrl?: string }
+    ): Promise<CasePublic> {
+      return casesRepo.transact(caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${caseId} not found.`);
+        const eff = deriveEffectiveTrialState(curr).state;
+        const nextTrial: TrialProceedingsState = {
+          ...eff,
+          crownOpeningPresented: true,
+          ...(opts?.audioUrl
+            ? {
+                latestStepAudioUrl: opts.audioUrl,
+                latestStepAudioLabel: 'Crown Opening Address',
+              }
+            : {}),
+        };
+        if (opts?.audioUrl) {
+          curr.opponentOpeningAudioUrl = opts.audioUrl;
+        }
+        curr.trialState = nextTrial;
+        if (curr.currentStage === 'TRIAL_PROSECUTION_CASE' && !curr.activeWitnessId) {
+          curr.activeTurnOwner =
+            curr.playerRole === 'PROSECUTION' ? 'PLAYER' : 'OPPOSING_COUNSEL';
+        }
+        curr.updatedAt = new Date().toISOString();
+        return { next: curr, result: curr };
+      });
+    },
+
+    /**
+     * Call a witness to the Witness Box in Open Court (Stage 1A Strict Rules):
+     * - Only PROSECUTION calls witnesses during TRIAL_PROSECUTION_CASE.
+     * - Only DEFENCE calls witnesses during TRIAL_DEFENCE_CASE.
+     * - The Crown (`PROSECUTION`) can NEVER call the Accused (`CLIENT_ACCUSED`). Only the Defence can.
+     * - The Defence may call the Accused, Defence witnesses, AND any witness the Crown didn't call.
      */
     async callWitnessToStand(
       caseId: string,
@@ -462,6 +552,26 @@ export function createCourtEngine(baseDir?: string) {
             'Witnesses may only be called during the Crown Case or Defence Case examination stages.'
           );
         }
+        const expectedSide: AdvocateRole =
+          curr.currentStage === 'TRIAL_PROSECUTION_CASE' ? 'PROSECUTION' : 'DEFENCE';
+        if (callingParty !== expectedSide) {
+          throw new LegalRuleError(
+            'OUT_OF_TURN_WITNESS_CALL',
+            callingParty === 'DEFENCE'
+              ? 'The Defence cannot call witnesses during the Crown Case. Wait until the Crown rests.'
+              : 'The Crown cannot call witnesses during the Defence Case.',
+            409
+          );
+        }
+        if (curr.activeWitnessId) {
+          const activeW = curr.cast.find((m) => m.characterId === curr.activeWitnessId);
+          throw new LegalRuleError(
+            'WITNESS_ALREADY_ON_STAND',
+            `${activeW?.fullName || 'Current witness'} must be released from the stand before calling another witness.`,
+            409
+          );
+        }
+
         const witness = curr.cast.find((c) => c.characterId === characterId);
         if (!witness || !witness.canCallAtTrial) {
           throw new LegalRuleError(
@@ -469,29 +579,393 @@ export function createCourtEngine(baseDir?: string) {
             'Selected participant cannot be called to the witness stand.'
           );
         }
+
+        // HARD RULE: The Crown can NEVER call the accused!
+        if (callingParty === 'PROSECUTION' && witness.courtRole === 'CLIENT_ACCUSED') {
+          throw new LegalRuleError(
+            'CROWN_CANNOT_CALL_ACCUSED',
+            'Under Assize Code procedure, the Crown can never compel or call the Accused as a prosecution witness. Only the Defence may call the Accused.',
+            403
+          );
+        }
+
+        const eligible = getEligibleTrialWitnessesForSide(curr, callingParty);
+        if (!eligible.some((m) => m.characterId === characterId)) {
+          throw new LegalRuleError(
+            'WITNESS_ALREADY_EXAMINED_OR_INELIGIBLE',
+            `${witness.fullName} has already been called and examined or is not eligible in this phase.`,
+            409
+          );
+        }
+
+        const eff = deriveEffectiveTrialState(curr).state;
+        const nextTrial: TrialProceedingsState = {
+          ...eff,
+          crownOpeningPresented: true,
+          prosecutionWitnessIdsCalled:
+            callingParty === 'PROSECUTION'
+              ? Array.from(new Set([...eff.prosecutionWitnessIdsCalled, characterId]))
+              : eff.prosecutionWitnessIdsCalled,
+          defenceWitnessIdsCalled:
+            callingParty === 'DEFENCE'
+              ? Array.from(new Set([...eff.defenceWitnessIdsCalled, characterId]))
+              : eff.defenceWitnessIdsCalled,
+          witnessCallingParty: callingParty,
+          directQuestionsAskedForActiveWitness: 0,
+          crossQuestionsAskedForActiveWitness: 0,
+          reExamQuestionsAskedForActiveWitness: 0,
+        };
+
+        curr.trialState = nextTrial;
         curr.activeWitnessId = characterId;
-        const witnessSide: AdvocateRole =
-          witness.calledBy === 'PROSECUTION'
-            ? 'PROSECUTION'
-            : witness.calledBy === 'DEFENCE'
-              ? 'DEFENCE'
-              : callingParty;
-        curr.activeExaminationMode = witnessSide === curr.playerRole ? 'DIRECT' : 'CROSS';
-        curr.activeTurnOwner = 'PLAYER';
+        curr.activeExaminationMode = 'DIRECT';
+        curr.activeTurnOwner = callingParty === curr.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
         curr.pendingObjection = null;
+
+        const callerTitle = callingParty === 'PROSECUTION' ? 'Crown Counsel' : 'Defence Counsel';
         curr.courtEvents.push(
           createCourtEvent(
             curr.currentStage,
             nextSeq(curr.courtEvents),
             'WITNESS_CALLED',
-            callingParty === curr.playerRole ? 'Player Counsel' : 'Opposing Counsel',
-            `${witness.fullName} (${witness.titleOrOccupation}) sworn into the Witness Box (${curr.activeExaminationMode} examination).`,
+            callerTitle,
+            `${callerTitle} calls ${witness.fullName} (${witness.titleOrOccupation}) to the Witness Box for Examination-in-Chief.`,
             { relatedCharacterId: characterId }
           )
         );
+        curr.courtTranscript.push({
+          utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+          sequenceNumber: nextSeq(curr.courtTranscript),
+          timestamp: new Date().toISOString(),
+          stage: curr.currentStage,
+          speakerId: 'clerk_of_assize',
+          speakerName: 'Clerk of Assize',
+          speakerRole: 'REFEREE_CLERK',
+          text: `${callerTitle} calls ${witness.fullName} (${witness.titleOrOccupation}). Witness sworn into the Witness Box for Examination-in-Chief.`,
+          referencedEvidenceIds: [],
+          struckFromRecord: false,
+          isAdvocacyOnly: true,
+        });
+
         if (curr.isGuidedTutorial && !curr.hints.completedTutorialCheckpoints.includes('CALLED_WITNESS')) {
           curr.hints.completedTutorialCheckpoints.push('CALLED_WITNESS');
         }
+        curr.updatedAt = new Date().toISOString();
+        return { next: curr, result: curr };
+      });
+    },
+
+    /**
+     * Transitions the active witness cleanly through:
+     *   DIRECT -> CROSS -> RE_EXAMINATION -> WITNESS_RELEASED
+     * Requires explicit `confirmed: true` whenever the Player is ending their own examination turn!
+     */
+    async concludeActiveExaminationPhase(params: {
+      caseId: string;
+      actingSide: AdvocateRole;
+      confirmed?: boolean;
+      spokenTransitionNote?: string;
+    }): Promise<CasePublic> {
+      return casesRepo.transact(params.caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
+        if (!curr.activeWitnessId) {
+          throw new LegalRuleError('NO_ACTIVE_WITNESS', 'No active witness is currently on the stand.');
+        }
+        const effStatus = deriveEffectiveTrialState(curr);
+        const eff = effStatus.state;
+        const expectedSide: AdvocateRole =
+          effStatus.turnOwner === 'PLAYER' ? curr.playerRole : curr.opposingRole;
+
+        if (params.actingSide !== expectedSide) {
+          throw new LegalRuleError(
+            'OUT_OF_TURN_PHASE_TRANSITION',
+            'Cannot conclude an examination phase currently held by opposing counsel.',
+            409
+          );
+        }
+        if (params.actingSide === curr.playerRole && params.confirmed !== true) {
+          throw new LegalRuleError(
+            'PHASE_END_CONFIRMATION_REQUIRED',
+            'Please confirm before concluding your examination phase.'
+          );
+        }
+
+        const witness = curr.cast.find((m) => m.characterId === curr.activeWitnessId);
+        const witnessName = witness?.fullName || 'the witness';
+        const callingParty: AdvocateRole =
+          eff.witnessCallingParty ||
+          (curr.currentStage === 'TRIAL_PROSECUTION_CASE' ? 'PROSECUTION' : 'DEFENCE');
+        const opposingToCaller: AdvocateRole =
+          callingParty === 'PROSECUTION' ? 'DEFENCE' : 'PROSECUTION';
+        const mode = curr.activeExaminationMode || 'DIRECT';
+
+        if (mode === 'DIRECT') {
+          curr.activeExaminationMode = 'CROSS';
+          curr.activeTurnOwner =
+            opposingToCaller === curr.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
+          curr.trialState = { ...eff };
+          const handText =
+            params.spokenTransitionNote ||
+            `${callingParty === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel concludes Examination-in-Chief of ${witnessName}. Floor handed to ${opposingToCaller === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel for Cross-Examination.`;
+          curr.courtTranscript.push({
+            utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+            sequenceNumber: nextSeq(curr.courtTranscript),
+            timestamp: new Date().toISOString(),
+            stage: curr.currentStage,
+            speakerId: 'clerk_of_assize',
+            speakerName: 'Clerk of Assize',
+            speakerRole: 'REFEREE_CLERK',
+            text: handText,
+            referencedEvidenceIds: [],
+            struckFromRecord: false,
+            isAdvocacyOnly: true,
+          });
+        } else if (mode === 'CROSS') {
+          curr.activeExaminationMode = 'RE_EXAMINATION';
+          curr.activeTurnOwner =
+            callingParty === curr.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
+          curr.trialState = { ...eff };
+          const handText =
+            params.spokenTransitionNote ||
+            `${opposingToCaller === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel concludes Cross-Examination of ${witnessName}. Floor returned to ${callingParty === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel for Re-Examination.`;
+          curr.courtTranscript.push({
+            utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+            sequenceNumber: nextSeq(curr.courtTranscript),
+            timestamp: new Date().toISOString(),
+            stage: curr.currentStage,
+            speakerId: 'clerk_of_assize',
+            speakerName: 'Clerk of Assize',
+            speakerRole: 'REFEREE_CLERK',
+            text: handText,
+            referencedEvidenceIds: [],
+            struckFromRecord: false,
+            isAdvocacyOnly: true,
+          });
+        } else {
+          // RE_EXAMINATION complete -> Release witness from the stand
+          const releasedId = curr.activeWitnessId;
+          curr.activeWitnessId = null;
+          curr.activeExaminationMode = null;
+          const caseSide: AdvocateRole =
+            curr.currentStage === 'TRIAL_PROSECUTION_CASE' ? 'PROSECUTION' : 'DEFENCE';
+          curr.activeTurnOwner = caseSide === curr.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
+          curr.trialState = {
+            ...eff,
+            witnessCallingParty: null,
+            directQuestionsAskedForActiveWitness: 0,
+            crossQuestionsAskedForActiveWitness: 0,
+            reExamQuestionsAskedForActiveWitness: 0,
+          };
+          const relText =
+            params.spokenTransitionNote ||
+            `Re-examination concluded. ${witnessName} is released from the Witness Box.`;
+          curr.courtEvents.push(
+            createCourtEvent(
+              curr.currentStage,
+              nextSeq(curr.courtEvents),
+              'WITNESS_RELEASED',
+              'Clerk of Assize',
+              relText,
+              { relatedCharacterId: releasedId }
+            )
+          );
+          curr.courtTranscript.push({
+            utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+            sequenceNumber: nextSeq(curr.courtTranscript),
+            timestamp: new Date().toISOString(),
+            stage: curr.currentStage,
+            speakerId: 'clerk_of_assize',
+            speakerName: 'Clerk of Assize',
+            speakerRole: 'REFEREE_CLERK',
+            text: relText,
+            referencedEvidenceIds: [],
+            struckFromRecord: false,
+            isAdvocacyOnly: true,
+          });
+        }
+
+        curr.updatedAt = new Date().toISOString();
+        return { next: curr, result: curr };
+      });
+    },
+
+    /**
+     * Formally rests the Crown Case or Defence Case and hands over to the next trial stage.
+     * Requires explicit `confirmed: true` when resting the Player's case or confirming handover.
+     */
+    async restCaseInChief(params: {
+      caseId: string;
+      side: AdvocateRole;
+      confirmed?: boolean;
+      spokenRestAnnouncement?: string;
+      autoAdvanceStage?: boolean;
+    }): Promise<CasePublic> {
+      return casesRepo.transact(params.caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
+        if (curr.activeWitnessId) {
+          throw new LegalRuleError(
+            'WITNESS_STILL_ON_STAND',
+            'Complete examination and release the active witness before resting this case.',
+            409
+          );
+        }
+        if (params.side === curr.playerRole && params.confirmed !== true) {
+          throw new LegalRuleError(
+            'PHASE_END_CONFIRMATION_REQUIRED',
+            'Please confirm before resting your case.'
+          );
+        }
+
+        const eff = deriveEffectiveTrialState(curr).state;
+        const judgeProfile = curr.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+        const judgeHonorific = judgeProfile?.fullName.startsWith('Mr ') ? 'My Lord' : 'My Lady';
+
+        if (params.side === 'PROSECUTION') {
+          if (curr.currentStage !== 'TRIAL_PROSECUTION_CASE') {
+            throw new LegalRuleError('INVALID_STAGE_TO_REST', 'The Crown Case is not currently open.');
+          }
+          if (!eff.prosecutionCaseRested) {
+            const counselProfile = curr.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
+            const speakerName =
+              curr.playerRole === 'PROSECUTION'
+                ? 'Crown Counsel'
+                : counselProfile?.fullName || 'Crown Counsel';
+            const speakerRole =
+              curr.playerRole === 'PROSECUTION' ? 'PLAYER_COUNSEL' : 'OPPOSING_COUNSEL';
+            curr.courtTranscript.push({
+              utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+              sequenceNumber: nextSeq(curr.courtTranscript),
+              timestamp: new Date().toISOString(),
+              stage: curr.currentStage,
+              speakerId: curr.playerRole === 'PROSECUTION' ? 'player_crown' : counselProfile?.characterId || 'char_opponent',
+              speakerName,
+              speakerRole,
+              text:
+                params.spokenRestAnnouncement ||
+                `${judgeHonorific}, that is the case for the Crown.`,
+              referencedEvidenceIds: [],
+              struckFromRecord: false,
+              isAdvocacyOnly: true,
+            });
+          }
+
+          const nextTrial: TrialProceedingsState = {
+            ...eff,
+            crownOpeningPresented: true,
+            prosecutionCaseRested: true,
+          };
+          curr.trialState = nextTrial;
+
+          if (params.autoAdvanceStage !== false) {
+            curr.currentStage = 'TRIAL_DEFENCE_CASE';
+            curr.activeTurnOwner =
+              curr.playerRole === 'DEFENCE' ? 'PLAYER' : 'OPPOSING_COUNSEL';
+            curr.courtEvents.push(
+              createCourtEvent(
+                'TRIAL_DEFENCE_CASE',
+                nextSeq(curr.courtEvents),
+                'STAGE_CHANGED',
+                'Clerk of Assize',
+                'Crown Case rested. The Defence Case is now open.'
+              )
+            );
+          } else {
+            curr.activeTurnOwner = 'PLAYER';
+          }
+        } else {
+          if (curr.currentStage !== 'TRIAL_DEFENCE_CASE') {
+            throw new LegalRuleError('INVALID_STAGE_TO_REST', 'The Defence Case is not currently open.');
+          }
+          if (!eff.defenceCaseRested) {
+            const counselProfile = curr.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
+            const speakerName =
+              curr.playerRole === 'DEFENCE'
+                ? 'Defence Counsel'
+                : counselProfile?.fullName || 'Defence Counsel';
+            const speakerRole =
+              curr.playerRole === 'DEFENCE' ? 'PLAYER_COUNSEL' : 'OPPOSING_COUNSEL';
+            curr.courtTranscript.push({
+              utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+              sequenceNumber: nextSeq(curr.courtTranscript),
+              timestamp: new Date().toISOString(),
+              stage: curr.currentStage,
+              speakerId: curr.playerRole === 'DEFENCE' ? 'player_defence' : counselProfile?.characterId || 'char_opponent',
+              speakerName,
+              speakerRole,
+              text:
+                params.spokenRestAnnouncement ||
+                `${judgeHonorific}, that is the case for the Defence.`,
+              referencedEvidenceIds: [],
+              struckFromRecord: false,
+              isAdvocacyOnly: true,
+            });
+          }
+
+          const nextTrial: TrialProceedingsState = {
+            ...eff,
+            defenceCaseRested: true,
+          };
+          curr.trialState = nextTrial;
+
+          if (params.autoAdvanceStage !== false) {
+            curr.currentStage = 'TRIAL_CLOSING';
+            curr.activeTurnOwner = 'PLAYER';
+            curr.courtEvents.push(
+              createCourtEvent(
+                'TRIAL_CLOSING',
+                nextSeq(curr.courtEvents),
+                'STAGE_CHANGED',
+                'Clerk of Assize',
+                'Defence Case rested. Proceedings advanced to Final Closing Speeches.'
+              )
+            );
+          }
+        }
+
+        curr.updatedAt = new Date().toISOString();
+        return { next: curr, result: curr };
+      });
+    },
+
+    /**
+     * Records that an exhibit was placed on the witness lectern in open court (`Show Witness`),
+     * WITHOUT automatically tendering or admitting it into the Court Record!
+     * Per Stage 1B, if a pre-trial interview (`INT-10X`) is shown in open court, it becomes
+     * visible to Opposing Counsel in open court while remaining un-admitted to the Judge until tendered & admitted.
+     */
+    async recordExhibitShownToWitnessInCourt(params: {
+      caseId: string;
+      actorSide: AdvocateRole;
+      witnessId: string;
+      evidenceId: string;
+    }): Promise<CasePublic> {
+      return casesRepo.transact(params.caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
+        const norm = params.evidenceId.trim().toUpperCase();
+        const exhibit = curr.dossier.find((d) => d.evidenceId.toUpperCase() === norm);
+        if (!exhibit) {
+          throw new LegalRuleError('EXHIBIT_DOES_NOT_EXIST', `Exhibit ${params.evidenceId} does not exist.`);
+        }
+        const eff = deriveEffectiveTrialState(curr).state;
+        curr.trialState = {
+          ...eff,
+          shownInCourtEvidenceIds: Array.from(
+            new Set([...eff.shownInCourtEvidenceIds, exhibit.evidenceId])
+          ),
+        };
+        const witness = curr.cast.find((m) => m.characterId === params.witnessId);
+        const actorLabel =
+          params.actorSide === 'PROSECUTION' ? 'Crown Counsel' : 'Defence Counsel';
+        curr.courtEvents.push(
+          createCourtEvent(
+            curr.currentStage,
+            nextSeq(curr.courtEvents),
+            'EXHIBIT_MARKED',
+            actorLabel,
+            `${actorLabel} placed ${exhibit.evidenceId} ("${exhibit.title}") on the witness lectern before ${witness?.fullName || 'the witness'} (shown for questioning — not yet admitted).`,
+            { relatedEvidenceId: exhibit.evidenceId, relatedCharacterId: params.witnessId }
+          )
+        );
         curr.updatedAt = new Date().toISOString();
         return { next: curr, result: curr };
       });
@@ -533,6 +1007,35 @@ export function createCourtEngine(baseDir?: string) {
           isAdvocacyOnly: params.isAdvocacyOnly,
         };
         curr.courtTranscript.push(utterance);
+
+        if (
+          (curr.currentStage === 'TRIAL_PROSECUTION_CASE' ||
+            curr.currentStage === 'TRIAL_DEFENCE_CASE') &&
+          !params.isAdvocacyOnly
+        ) {
+          const eff = deriveEffectiveTrialState(curr).state;
+          const nextShown = Array.from(
+            new Set([...eff.shownInCourtEvidenceIds, ...validRefs])
+          );
+          const isCounselQuestion =
+            params.speakerRole === 'PLAYER_COUNSEL' || params.speakerRole === 'OPPOSING_COUNSEL';
+          curr.trialState = {
+            ...eff,
+            shownInCourtEvidenceIds: nextShown,
+            directQuestionsAskedForActiveWitness:
+              isCounselQuestion && curr.activeExaminationMode === 'DIRECT'
+                ? eff.directQuestionsAskedForActiveWitness + 1
+                : eff.directQuestionsAskedForActiveWitness,
+            crossQuestionsAskedForActiveWitness:
+              isCounselQuestion && curr.activeExaminationMode === 'CROSS'
+                ? eff.crossQuestionsAskedForActiveWitness + 1
+                : eff.crossQuestionsAskedForActiveWitness,
+            reExamQuestionsAskedForActiveWitness:
+              isCounselQuestion && curr.activeExaminationMode === 'RE_EXAMINATION'
+                ? eff.reExamQuestionsAskedForActiveWitness + 1
+                : eff.reExamQuestionsAskedForActiveWitness,
+          };
+        }
 
         if (curr.currentStage === 'TRIAL_OPENING' && params.isAdvocacyOnly) {
           if (params.speakerRole === 'PLAYER_COUNSEL') curr.openingDeliveredByPlayer = true;
@@ -621,6 +1124,9 @@ export function createCourtEngine(baseDir?: string) {
 
     /**
      * Tender an existing dossier item into the Court Record (Assize Code § 2 & § 3).
+     * Appends live tender, challenge, and judicial ruling utterances (`isAdvocacyOnly: true`)
+     * directly into `courtTranscript` so every tender and ruling appears live in the transcript
+     * while remaining completely invisible to `JudgeSessionInput` unless ADMITTED!
      */
     async tenderExhibitToCourt(params: {
       caseId: string;
@@ -677,12 +1183,26 @@ export function createCourtEngine(baseDir?: string) {
               .filter((c) => exhibit.authenticatingCharacterIds.includes(c.characterId))
               .map((c) => c.fullName)
               .join(' or ');
-            effectiveReason = `Excluded for lack of foundation under Assize Code § 3: ${exhibit.evidenceId} requires authentication on the stand by ${neededNames || 'a witness with personal knowledge'}.`;
+            effectiveReason = `Refused for lack of foundation under Assize Code § 3: ${exhibit.evidenceId} requires authentication on the stand by ${neededNames || 'a witness with personal knowledge'}.`;
           }
         }
 
-        const actorLabel =
-          params.tenderingSide === curr.playerRole ? 'Player Counsel' : 'Opposing Counsel';
+        const isPlayerTendering = params.tenderingSide === curr.playerRole;
+        const oppProfile = curr.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
+        const judgeProfile = curr.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+        const tenderingSpeakerName = isPlayerTendering
+          ? `${curr.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`
+          : oppProfile?.fullName || `${params.tenderingSide === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`;
+        const actorLabel = isPlayerTendering ? 'Player Counsel' : 'Opposing Counsel';
+
+        // Mark as used in open court so Opposing Counsel knows it was tendered in open court
+        const eff = deriveEffectiveTrialState(curr).state;
+        curr.trialState = {
+          ...eff,
+          shownInCourtEvidenceIds: Array.from(
+            new Set([...eff.shownInCourtEvidenceIds, exhibit.evidenceId])
+          ),
+        };
 
         curr.courtEvents.push(
           createCourtEvent(
@@ -690,23 +1210,55 @@ export function createCourtEngine(baseDir?: string) {
             nextSeq(curr.courtEvents),
             'EXHIBIT_TENDERED',
             actorLabel,
-            `${actorLabel} tendered ${exhibit.evidenceId} ("${exhibit.title}"): ${params.foundationArgument}`,
+            `${tenderingSpeakerName} tendered ${exhibit.evidenceId} ("${exhibit.title}"): ${params.foundationArgument}`,
             { relatedEvidenceId: exhibit.evidenceId }
           )
         );
+        curr.courtTranscript.push({
+          utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+          sequenceNumber: nextSeq(curr.courtTranscript),
+          timestamp: new Date().toISOString(),
+          stage: curr.currentStage,
+          speakerId: isPlayerTendering ? 'player_counsel' : oppProfile?.characterId || 'char_opponent',
+          speakerName: tenderingSpeakerName,
+          speakerRole: isPlayerTendering ? 'PLAYER_COUNSEL' : 'OPPOSING_COUNSEL',
+          text: `[EXHIBIT TENDER — ${exhibit.evidenceId}] Tendering "${exhibit.title}" into the Court Record: ${params.foundationArgument}`,
+          referencedEvidenceIds: [exhibit.evidenceId],
+          struckFromRecord: false,
+          isAdvocacyOnly: true,
+        });
 
         if (params.challengedByOpponent) {
+          const challengerName = isPlayerTendering
+            ? oppProfile?.fullName || 'Opposing Counsel'
+            : `${curr.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`;
           curr.courtEvents.push(
             createCourtEvent(
               curr.currentStage,
               nextSeq(curr.courtEvents),
               'OBJECTION_RAISED',
-              params.tenderingSide === curr.playerRole ? 'Opposing Counsel' : 'Player Counsel',
+              isPlayerTendering ? 'Opposing Counsel' : 'Player Counsel',
               `Objection (${params.challengedByOpponent.ground}): ${params.challengedByOpponent.argument}`,
               { relatedEvidenceId: exhibit.evidenceId }
             )
           );
+          curr.courtTranscript.push({
+            utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+            sequenceNumber: nextSeq(curr.courtTranscript),
+            timestamp: new Date().toISOString(),
+            stage: curr.currentStage,
+            speakerId: isPlayerTendering ? oppProfile?.characterId || 'char_opponent' : 'player_counsel',
+            speakerName: challengerName,
+            speakerRole: isPlayerTendering ? 'OPPOSING_COUNSEL' : 'PLAYER_COUNSEL',
+            text: `[OBJECTION — ${params.challengedByOpponent.ground}] ${params.challengedByOpponent.argument}`,
+            referencedEvidenceIds: [exhibit.evidenceId],
+            struckFromRecord: false,
+            isAdvocacyOnly: true,
+          });
         }
+
+        const judgeName = judgeProfile?.fullName || 'Presiding Judge';
+        const judgeId = judgeProfile?.characterId || 'char_judge';
 
         if (effectiveRuling === 'ADMITTED') {
           exhibit.exhibitStatus = 'ADMITTED';
@@ -722,6 +1274,19 @@ export function createCourtEngine(baseDir?: string) {
               { relatedEvidenceId: exhibit.evidenceId, rulingOutcome: 'ADMITTED' }
             )
           );
+          curr.courtTranscript.push({
+            utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+            sequenceNumber: nextSeq(curr.courtTranscript),
+            timestamp: new Date().toISOString(),
+            stage: curr.currentStage,
+            speakerId: judgeId,
+            speakerName: judgeName,
+            speakerRole: 'PRESIDING_JUDGE',
+            text: `[RULING — EXHIBIT ${exhibit.evidenceId} ADMITTED] "${exhibit.title}" is admitted into the Court Record. ${effectiveReason}`,
+            referencedEvidenceIds: [exhibit.evidenceId],
+            struckFromRecord: false,
+            isAdvocacyOnly: true,
+          });
           if (curr.isGuidedTutorial && !curr.hints.completedTutorialCheckpoints.includes('ADMITTED_EXHIBIT')) {
             curr.hints.completedTutorialCheckpoints.push('ADMITTED_EXHIBIT');
           }
@@ -738,6 +1303,19 @@ export function createCourtEngine(baseDir?: string) {
               { relatedEvidenceId: exhibit.evidenceId, rulingOutcome: 'EXCLUDED' }
             )
           );
+          curr.courtTranscript.push({
+            utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+            sequenceNumber: nextSeq(curr.courtTranscript),
+            timestamp: new Date().toISOString(),
+            stage: curr.currentStage,
+            speakerId: judgeId,
+            speakerName: judgeName,
+            speakerRole: 'PRESIDING_JUDGE',
+            text: `[RULING — EXHIBIT ${exhibit.evidenceId} REFUSED / EXCLUDED] ${effectiveReason}`,
+            referencedEvidenceIds: [exhibit.evidenceId],
+            struckFromRecord: false,
+            isAdvocacyOnly: true,
+          });
         }
 
         curr.updatedAt = new Date().toISOString();
@@ -747,8 +1325,10 @@ export function createCourtEngine(baseDir?: string) {
 
     /**
      * Record an objection to a courtroom question/testimony and enforce the ruling.
-     * If SUSTAINED, the target utterance is marked `struckFromRecord = true` and
-     * physically excised from `CourtRecordProjection` / `JudgeSessionInput`.
+     * - Appends both the Objection and the Judge's concise Ruling directly into `courtTranscript`
+     *   (`isAdvocacyOnly: true`, so they appear live in the transcript while never leaking into `JudgeSessionInput`).
+     * - If SUSTAINED, strikes BOTH the target utterance AND any immediate witness answer to that
+     *   question (`struckFromRecord = true`), physically excising them from `CourtRecordProjection` / `JudgeSessionInput`.
      */
     async ruleOnObjection(params: {
       caseId: string;
@@ -761,27 +1341,65 @@ export function createCourtEngine(baseDir?: string) {
     }): Promise<CasePublic> {
       return casesRepo.transact(params.caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
-        const raiserName = params.raisedBy === 'PLAYER' ? 'Player Counsel' : 'Opposing Counsel';
+        const oppProfile = curr.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
+        const judgeProfile = curr.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+        const raiserName =
+          params.raisedBy === 'PLAYER'
+            ? `${curr.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`
+            : oppProfile?.fullName || 'Opposing Counsel';
 
         curr.courtEvents.push(
           createCourtEvent(
             curr.currentStage,
             nextSeq(curr.courtEvents),
             'OBJECTION_RAISED',
-            raiserName,
+            params.raisedBy === 'PLAYER' ? 'Player Counsel' : 'Opposing Counsel',
             `Objection (${params.ground}): ${params.argument}`
           )
         );
 
         if (params.ruling === 'SUSTAINED' && params.targetUtteranceId) {
-          const target = curr.courtTranscript.find(
+          const targetIdx = curr.courtTranscript.findIndex(
             (u) => u.utteranceId === params.targetUtteranceId
           );
-          if (target) {
+          if (targetIdx >= 0) {
+            const target = curr.courtTranscript[targetIdx]!;
             target.struckFromRecord = true;
             target.strikeReason = `${params.ground}: ${params.rulingExplanation}`;
+
+            // If target was a Counsel question and the active witness already answered right after it,
+            // strike that witness answer as well so neither reaches the Judge!
+            if (
+              target.speakerRole === 'PLAYER_COUNSEL' ||
+              target.speakerRole === 'OPPOSING_COUNSEL'
+            ) {
+              const nextUtt = curr.courtTranscript[targetIdx + 1];
+              if (
+                nextUtt &&
+                !nextUtt.isAdvocacyOnly &&
+                nextUtt.speakerRole !== 'PLAYER_COUNSEL' &&
+                nextUtt.speakerRole !== 'OPPOSING_COUNSEL'
+              ) {
+                nextUtt.struckFromRecord = true;
+                nextUtt.strikeReason = `Answer struck following sustained ${params.ground} objection.`;
+              }
+            }
           }
         }
+
+        curr.courtTranscript.push({
+          utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+          sequenceNumber: nextSeq(curr.courtTranscript),
+          timestamp: new Date().toISOString(),
+          stage: curr.currentStage,
+          speakerId: params.raisedBy === 'PLAYER' ? 'player_counsel' : oppProfile?.characterId || 'char_opponent',
+          speakerName: raiserName,
+          speakerRole: params.raisedBy === 'PLAYER' ? 'PLAYER_COUNSEL' : 'OPPOSING_COUNSEL',
+          text: `[OBJECTION — ${params.ground}] ${params.argument}`,
+          referencedEvidenceIds: [],
+          struckFromRecord: false,
+          isAdvocacyOnly: true,
+        });
 
         curr.pendingObjection = null;
         curr.courtEvents.push(
@@ -794,6 +1412,19 @@ export function createCourtEngine(baseDir?: string) {
             { rulingOutcome: params.ruling }
           )
         );
+        curr.courtTranscript.push({
+          utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+          sequenceNumber: nextSeq(curr.courtTranscript),
+          timestamp: new Date().toISOString(),
+          stage: curr.currentStage,
+          speakerId: judgeProfile?.characterId || 'char_judge',
+          speakerName: judgeProfile?.fullName || 'Presiding Judge',
+          speakerRole: 'PRESIDING_JUDGE',
+          text: `[RULING — OBJECTION ${params.ruling}] ${params.rulingExplanation}`,
+          referencedEvidenceIds: [],
+          struckFromRecord: false,
+          isAdvocacyOnly: true,
+        });
 
         curr.updatedAt = new Date().toISOString();
         return { next: curr, result: curr };

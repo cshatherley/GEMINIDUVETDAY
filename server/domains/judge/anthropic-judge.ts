@@ -264,9 +264,18 @@ export async function renderBlindJudicialVerdict(params: {
     rawDecision = await callAnthropic();
   } catch (err) {
     if (err instanceof JudgeServiceUnavailableError) throw err;
-    rawDecision = await callAnthropic(
-      'Ensure your response is strictly a single raw RFC-8259 JSON object with properly escaped double quotes inside string fields and verdict strictly "GUILTY" or "NOT_GUILTY".'
-    );
+    try {
+      rawDecision = await callAnthropic(
+        'Ensure your response is strictly a single raw RFC-8259 JSON object with properly escaped double quotes inside string fields and verdict strictly "GUILTY" or "NOT_GUILTY".'
+      );
+    } catch (retryErr) {
+      if (retryErr instanceof JudgeServiceUnavailableError) throw retryErr;
+      throw new JudgeServiceUnavailableError(
+        `Anthropic Judge returned malformed structured output (${
+          retryErr instanceof Error ? retryErr.message : 'schema error'
+        }). Judgment is paused safely; please retry.`
+      );
+    }
   }
   let citationCheck = validateJudgeCitations(rawDecision, judgeInput);
 

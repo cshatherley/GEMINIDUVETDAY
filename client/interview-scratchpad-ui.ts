@@ -17,6 +17,7 @@ import type {
   EvidenceItemPublic,
   LiveWitnessNoteEntry,
   WitnessPrepQuestion,
+  WitnessQuestionScope,
 } from '../src/shared/types.js';
 
 export type ScratchpadSubTab = 'QUESTIONS' | 'PINNED' | 'LIVE_NOTES';
@@ -29,21 +30,107 @@ function esc(s: string | number | undefined | null): string {
     .replace(/"/g, '&quot;');
 }
 
+export function describeExhibitCourtStatus(
+  doc: EvidenceItemPublic,
+  c: CasePublic,
+  shownExhibitInCall: string | null = null
+): {
+  label: string;
+  shortLabel: string;
+  badgeClass: string;
+  isShownToWitness: boolean;
+  isAdmitted: boolean;
+  isExcluded: boolean;
+} {
+  const shownSet = new Set<string>(c.trialState?.shownInCourtEvidenceIds || []);
+  for (const u of c.courtTranscript) {
+    if (!u.struckFromRecord) {
+      for (const eid of u.referencedEvidenceIds || []) shownSet.add(eid);
+    }
+  }
+  const isShownToWitness =
+    shownExhibitInCall === doc.evidenceId || shownSet.has(doc.evidenceId);
+
+  if (doc.exhibitStatus === 'ADMITTED') {
+    return {
+      label: '✓ ADMITTED COURT EVIDENCE',
+      shortLabel: '✓ ADMITTED',
+      badgeClass: 'badge-admitted',
+      isShownToWitness,
+      isAdmitted: true,
+      isExcluded: false,
+    };
+  }
+  if (doc.exhibitStatus === 'EXCLUDED') {
+    return {
+      label: '✕ REFUSED / EXCLUDED',
+      shortLabel: '✕ EXCLUDED',
+      badgeClass: 'badge-excluded',
+      isShownToWitness,
+      isAdmitted: false,
+      isExcluded: true,
+    };
+  }
+  if (doc.receivedStage === 'PRE_TRIAL_INTERVIEW' || doc.category === 'INTERVIEW_TRANSCRIPTS') {
+    if (isShownToWitness) {
+      return {
+        label: '👁 SHOWN IN COURT (NOT ADMITTED)',
+        shortLabel: '👁 SHOWN (UNADMITTED)',
+        badgeClass: 'badge-brass',
+        isShownToWitness: true,
+        isAdmitted: false,
+        isExcluded: false,
+      };
+    }
+    return {
+      label: '🔒 PRIVATE CHAMBERS RECORD',
+      shortLabel: '🔒 PRIVATE CHAMBERS',
+      badgeClass: '',
+      isShownToWitness: false,
+      isAdmitted: false,
+      isExcluded: false,
+    };
+  }
+  if (isShownToWitness) {
+    return {
+      label: '👁 SHOWN TO WITNESS (NOT ADMITTED)',
+      shortLabel: '👁 SHOWN (UNADMITTED)',
+      badgeClass: 'badge-brass',
+      isShownToWitness: true,
+      isAdmitted: false,
+      isExcluded: false,
+    };
+  }
+  return {
+    label: 'IN DOSSIER (NOT ADMITTED)',
+    shortLabel: 'NOT ADMITTED',
+    badgeClass: '',
+    isShownToWitness: false,
+    isAdmitted: false,
+    isExcluded: false,
+  };
+}
+
 function renderInlineExhibitWordingCard(
+  c: CasePublic,
   doc: EvidenceItemPublic,
   selectedPage: number,
-  liveCallOpen: boolean
+  liveCallOpen: boolean,
+  canShowNow: boolean,
+  canTenderNow: boolean,
+  shownExhibitInCall: string | null
 ): string {
   const totalPages = Math.max(1, doc.pages.length);
   const pageNum = Math.max(1, Math.min(totalPages, selectedPage));
   const pageObj = doc.pages[pageNum - 1] || doc.pages[0];
+  const st = describeExhibitCourtStatus(doc, c, shownExhibitInCall);
 
   return `
     <div id="inline-exhibit-peek-scroll" class="scratchpad-exhibit-peek" data-testid="scratchpad-exhibit-peek">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;">
         <div>
           <span style="font-family:var(--font-mono);font-size:0.74rem;font-weight:700;letter-spacing:0.04em;">
-            ${esc(doc.evidenceId)} · ${esc(doc.exhibitStatus)}
+            ${esc(doc.evidenceId)} · ${esc(st.label)}
           </span>
           <div style="font-family:var(--font-serif);font-size:1.05rem;font-weight:700;line-height:1.25;">
             ${esc(doc.title)}
@@ -115,14 +202,29 @@ function renderInlineExhibitWordingCard(
                </div>`
             : `<span style="font-family:var(--font-mono);font-size:0.72rem;color:var(--ink-vellum-muted);">Page 1/1</span>`
         }
-        <button
-          type="button"
-          class="btn btn-brass btn-compact"
-          style="min-height:30px;padding:0.18rem 0.6rem;font-size:0.75rem;"
-          data-show-witness="${esc(doc.evidenceId)}"
-        >
-          ${liveCallOpen ? `Put ${esc(doc.evidenceId)} on Live Lectern` : `Select ${esc(doc.evidenceId)} for Witness`}
-        </button>
+        <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">
+          <button
+            type="button"
+            class="btn btn-brass btn-compact"
+            style="min-height:30px;padding:0.18rem 0.6rem;font-size:0.74rem;"
+            data-show-witness="${esc(doc.evidenceId)}"
+            ${!canShowNow ? 'disabled' : ''}
+          >
+            👁 ${liveCallOpen ? `Show Witness (${esc(doc.evidenceId)})` : `Show Witness`}
+          </button>
+          ${
+            st.isAdmitted
+              ? `<span class="badge badge-admitted" style="font-size:0.72rem;">✓ Admitted</span>`
+              : canTenderNow
+                ? `<button
+                    type="button"
+                    class="btn btn-verdigris btn-compact"
+                    style="min-height:30px;padding:0.18rem 0.6rem;font-size:0.74rem;"
+                    data-tender-doc="${esc(doc.evidenceId)}"
+                  >⚖ Tender Exhibit</button>`
+                : ''
+          }
+        </div>
       </div>
     </div>
   `;
@@ -135,6 +237,8 @@ export function renderInterviewScratchpadPanel(params: {
   scratchpadCharacterId: string;
   expanded: boolean;
   activeSubTab: ScratchpadSubTab;
+  questionScope: WitnessQuestionScope;
+  hideFinishedQuestions: boolean;
   draftQuestionText: string;
   draftQuestionExhibitId: string;
   editingQuestionId: string | null;
@@ -148,6 +252,9 @@ export function renderInterviewScratchpadPanel(params: {
   liveNotesFilterMode: 'CURRENT_WITNESS' | 'ALL_WITNESSES';
   syncStatusLabel: 'IDLE' | 'SAVING' | 'SAVED';
   liveCallOpen: boolean;
+  canShowExhibitNow: boolean;
+  canTenderExhibitNow: boolean;
+  shownExhibitInCall: string | null;
 }): string {
   const {
     caseData: c,
@@ -156,6 +263,8 @@ export function renderInterviewScratchpadPanel(params: {
     scratchpadCharacterId,
     expanded,
     activeSubTab,
+    questionScope,
+    hideFinishedQuestions,
     draftQuestionText,
     draftQuestionExhibitId,
     editingQuestionId,
@@ -169,13 +278,25 @@ export function renderInterviewScratchpadPanel(params: {
     liveNotesFilterMode,
     syncStatusLabel,
     liveCallOpen,
+    canShowExhibitNow,
+    canTenderExhibitNow,
+    shownExhibitInCall,
   } = params;
 
+  const isPrepStage = c.currentStage === 'BRIEFING' || c.currentStage === 'PREPARATION';
   const targetChar =
     callableCast.find((m) => m.characterId === scratchpadCharacterId) || activeInterviewCharacter;
 
   const allQuestions: WitnessPrepQuestion[] = c.notebook.witnessQuestions || [];
-  const witnessQuestions = allQuestions.filter((q) => q.characterId === targetChar.characterId);
+  const witnessAllQuestions = allQuestions.filter((q) => q.characterId === targetChar.characterId);
+  const witnessCourtQuestions = witnessAllQuestions.filter(
+    (q) => (q.questionScope || 'INTERVIEW') === 'COURT'
+  );
+  const witnessInterviewQuestions = witnessAllQuestions.filter(
+    (q) => (q.questionScope || 'INTERVIEW') === 'INTERVIEW'
+  );
+  const witnessQuestions =
+    questionScope === 'COURT' ? witnessCourtQuestions : witnessInterviewQuestions;
   const askedCount = witnessQuestions.filter((q) => q.asked).length;
 
   const annotations = c.notebook.annotations || [];
@@ -198,16 +319,16 @@ export function renderInterviewScratchpadPanel(params: {
     <section
       id="interview-scratchpad-card"
       class="interview-scratchpad-shell"
-      aria-label="Private Counsel Interview Preparation Scratchpad"
+      aria-label="Private Counsel Preparation Scratchpad"
     >
       <div class="scratchpad-header-bar">
         <div style="display:flex;align-items:center;gap:0.38rem;flex-wrap:wrap;min-width:0;">
           <span style="font-family:var(--font-serif);font-weight:700;font-size:1rem;color:var(--accent-brass-strong);">
-            🗒 Counsel Interview Pad
+            🗒 ${isPrepStage ? 'Counsel Interview Pad' : 'Counsel Courtroom Pad'}
           </span>
           <span class="badge badge-brass" title="Never visible to witnesses, Opposing Counsel, or the Judge">PRIVATE</span>
           <span class="badge" data-testid="scratchpad-q-progress">
-            ✓ ${askedCount}/${witnessQuestions.length} Qs
+            ${questionScope === 'COURT' ? '⚖ Court' : '🗂 Intv'} ${askedCount}/${witnessQuestions.length}
           </span>
           <span class="badge">📌 ${annotations.length} Notes</span>
           ${
@@ -241,7 +362,7 @@ export function renderInterviewScratchpadPanel(params: {
             class="scratchpad-mode-btn ${activeSubTab === 'QUESTIONS' ? 'active' : ''}"
             data-scratchpad-tab="QUESTIONS"
           >
-            <span>Prepared Qs</span>
+            <span>${questionScope === 'COURT' ? 'Court Qs' : 'Interview Qs'}</span>
             <span style="font-size:0.67rem;opacity:0.86;">${askedCount}/${witnessQuestions.length} ticked</span>
           </button>
           <button
@@ -269,7 +390,15 @@ export function renderInterviewScratchpadPanel(params: {
         <div id="interview-scratchpad-scroll" class="scratchpad-body">
           ${
             peekingDoc
-              ? renderInlineExhibitWordingCard(peekingDoc, peekingPageNumber, liveCallOpen)
+              ? renderInlineExhibitWordingCard(
+                  c,
+                  peekingDoc,
+                  peekingPageNumber,
+                  liveCallOpen,
+                  canShowExhibitNow,
+                  canTenderExhibitNow,
+                  shownExhibitInCall
+                )
               : ''
           }
 
@@ -282,12 +411,17 @@ export function renderInterviewScratchpadPanel(params: {
                   targetChar,
                   allQuestions,
                   witnessQuestions,
+                  witnessCourtQuestions,
+                  witnessInterviewQuestions,
+                  questionScope,
+                  hideFinishedQuestions,
                   draftQuestionText,
                   draftQuestionExhibitId,
                   editingQuestionId,
                   editingQuestionText,
                   peekingEvidenceId,
                   liveCallOpen,
+                  canShowExhibitNow,
                 })
               : activeSubTab === 'PINNED'
                 ? renderPinnedEvidencePane({
@@ -326,12 +460,17 @@ function renderPreparedQuestionsPane(params: {
   targetChar: CharacterPublicProfile;
   allQuestions: WitnessPrepQuestion[];
   witnessQuestions: WitnessPrepQuestion[];
+  witnessCourtQuestions: WitnessPrepQuestion[];
+  witnessInterviewQuestions: WitnessPrepQuestion[];
+  questionScope: WitnessQuestionScope;
+  hideFinishedQuestions: boolean;
   draftQuestionText: string;
   draftQuestionExhibitId: string;
   editingQuestionId: string | null;
   editingQuestionText: string;
   peekingEvidenceId: string | null;
   liveCallOpen: boolean;
+  canShowExhibitNow: boolean;
 }): string {
   const {
     caseData: c,
@@ -340,33 +479,83 @@ function renderPreparedQuestionsPane(params: {
     targetChar,
     allQuestions,
     witnessQuestions,
+    witnessCourtQuestions,
+    witnessInterviewQuestions,
+    questionScope,
+    hideFinishedQuestions,
     draftQuestionText,
     draftQuestionExhibitId,
     editingQuestionId,
     editingQuestionText,
     peekingEvidenceId,
     liveCallOpen,
+    canShowExhibitNow,
   } = params;
+
+  const tickedOnActiveSheet = witnessQuestions.filter((q) => q.asked).length;
+  const visibleQuestions = hideFinishedQuestions
+    ? witnessQuestions.filter((q) => !q.asked)
+    : witnessQuestions;
+  const unaskedInterviewCount = witnessInterviewQuestions.filter((q) => !q.asked).length;
 
   return `
     <div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.35rem;">
-        <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--text-muted);">
-          QUESTION SHEET BY WITNESS ${liveCallOpen ? '(SWITCHING SHEET KEEPS MIC &amp; AVATAR LIVE)' : ''}
+      <!-- Stage 1D.1: Separate Court Question Sheet vs Pre-Trial Interview Sheet + Hide Ticked Toggle -->
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.45rem;">
+        <div style="display:inline-flex;gap:0.3rem;flex-wrap:wrap;" role="group" aria-label="Question Sheet Type">
+          <button
+            type="button"
+            data-testid="btn-q-scope-court"
+            class="filter-chip ${questionScope === 'COURT' ? 'active' : ''}"
+            data-scratchpad-q-scope="COURT"
+            style="min-height:32px;padding:0.2rem 0.6rem;font-size:0.76rem;"
+          >
+            ⚖ Court Sheet (${witnessCourtQuestions.filter((q) => q.asked).length}/${witnessCourtQuestions.length})
+          </button>
+          <button
+            type="button"
+            data-testid="btn-q-scope-interview"
+            class="filter-chip ${questionScope === 'INTERVIEW' ? 'active' : ''}"
+            data-scratchpad-q-scope="INTERVIEW"
+            style="min-height:32px;padding:0.2rem 0.6rem;font-size:0.76rem;"
+          >
+            🗂 Interview Sheet (${witnessInterviewQuestions.filter((q) => q.asked).length}/${witnessInterviewQuestions.length})
+          </button>
         </div>
-        <button
-          type="button"
-          class="btn-copy-chip"
-          data-copy-q-sheet="${esc(targetChar.characterId)}"
-          title="Copy ${esc(targetChar.fullName)} question sheet"
-        >
-          📋 Copy Q Sheet
-        </button>
+        <div style="display:inline-flex;gap:0.3rem;align-items:center;flex-wrap:wrap;">
+          <button
+            type="button"
+            id="btn-toggle-hide-ticked"
+            data-testid="btn-toggle-hide-ticked"
+            class="filter-chip ${hideFinishedQuestions ? 'active' : ''}"
+            style="min-height:28px;padding:0.15rem 0.5rem;font-size:0.72rem;"
+            title="Hide or show ticked finished questions"
+          >
+            ${hideFinishedQuestions ? `👁 Show All (${witnessQuestions.length})` : `Hide Ticked (${tickedOnActiveSheet})`}
+          </button>
+          <button
+            type="button"
+            class="btn-copy-chip"
+            data-copy-q-sheet="${esc(targetChar.characterId)}"
+            data-copy-q-scope="${esc(questionScope)}"
+            title="Copy ${esc(targetChar.fullName)} ${questionScope === 'COURT' ? 'Court' : 'Interview'} question sheet"
+          >
+            📋 Copy Sheet
+          </button>
+        </div>
+      </div>
+
+      <div style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted);margin-bottom:0.3rem;">
+        ${questionScope === 'COURT' ? 'COURT EXAMINATION SHEET BY WITNESS' : 'PRE-TRIAL INTERVIEW SHEET BY WITNESS'} ${liveCallOpen ? '(MIC &amp; AVATAR STAY LIVE)' : ''}
       </div>
       <div class="chip-scroll-row" style="margin-bottom:0.55rem;">
         ${callableCast
           .map((m) => {
-            const qs = allQuestions.filter((q) => q.characterId === m.characterId);
+            const qs = allQuestions.filter(
+              (q) =>
+                q.characterId === m.characterId &&
+                (q.questionScope || 'INTERVIEW') === questionScope
+            );
             const done = qs.filter((q) => q.asked).length;
             const isSheetActive = m.characterId === targetChar.characterId;
             const isOnMic = liveCallOpen && m.characterId === activeInterviewCharacter.characterId;
@@ -389,7 +578,7 @@ function renderPreparedQuestionsPane(params: {
           class="textarea-field"
           rows="2"
           style="min-height:60px;padding:0.5rem 0.65rem;font-size:0.88rem;"
-          placeholder="Prepare question for ${esc(targetChar.fullName)}… (Paste multiple lines to add a list at once)"
+          placeholder="Prepare ${questionScope === 'COURT' ? 'Court examination' : 'Pre-Trial interview'} question for ${esc(targetChar.fullName)}… (Paste multiple lines to add a list)"
         >${esc(draftQuestionText)}</textarea>
         <div style="display:flex;gap:0.4rem;flex-wrap:wrap;margin-top:0.38rem;">
           <select
@@ -414,110 +603,135 @@ function renderPreparedQuestionsPane(params: {
             class="btn btn-brass btn-compact"
             style="min-height:38px;padding:0.3rem 0.8rem;"
           >
-            + Save Question
+            + Save to ${questionScope === 'COURT' ? 'Court' : 'Interview'} Sheet
           </button>
         </div>
       </form>
+
+      ${
+        questionScope === 'COURT' && unaskedInterviewCount > 0
+          ? `<div style="margin-bottom:0.55rem;">
+              <button
+                type="button"
+                class="btn btn-compact"
+                style="min-height:30px;padding:0.15rem 0.6rem;font-size:0.74rem;width:100%;"
+                data-import-unasked-to-court="${esc(targetChar.characterId)}"
+              >
+                + Copy ${unaskedInterviewCount} Unasked Interview Question${unaskedInterviewCount === 1 ? '' : 's'} into Court Sheet (keeps Interview Sheet intact)
+              </button>
+             </div>`
+          : ''
+      }
 
       <div data-testid="scratchpad-question-list">
         ${
           witnessQuestions.length === 0
             ? `<div style="padding:0.6rem;border-radius:var(--radius-sm);background:rgba(255,255,255,0.03);font-size:0.84rem;color:var(--text-muted);">
-                No prepared questions saved for <strong>${esc(targetChar.fullName)}</strong> yet. Add questions above and tick them off as you interrogate.
+                No ${questionScope === 'COURT' ? 'Court examination' : 'Pre-Trial interview'} questions saved for <strong>${esc(targetChar.fullName)}</strong> yet.${
+                  questionScope === 'COURT' && witnessInterviewQuestions.length > 0
+                    ? ` Your Pre-Trial Interview Sheet (${witnessInterviewQuestions.length} Qs) remains saved under <strong>🗂 Interview Sheet</strong>.`
+                    : ' Add questions above and tick them off as you examine.'
+                }
                </div>`
-            : witnessQuestions
-                .map((q, idx) => {
-                  const linkedDoc = q.linkedEvidenceId
-                    ? c.dossier.find((d) => d.evidenceId === q.linkedEvidenceId)
-                    : undefined;
-                  const isEditing = editingQuestionId === q.questionId;
-                  const isPeeking = Boolean(linkedDoc && peekingEvidenceId === linkedDoc.evidenceId);
+            : visibleQuestions.length === 0
+              ? `<div style="padding:0.6rem;border-radius:var(--radius-sm);background:rgba(255,255,255,0.03);font-size:0.84rem;color:var(--text-muted);">
+                  All ${witnessQuestions.length} question${witnessQuestions.length === 1 ? '' : 's'} on this sheet are ticked ✓ (${tickedOnActiveSheet} hidden). Tap <strong>Show All</strong> above to review them.
+                 </div>`
+              : visibleQuestions
+                  .map((q) => {
+                    const idx = witnessQuestions.findIndex((item) => item.questionId === q.questionId);
+                    const linkedDoc = q.linkedEvidenceId
+                      ? c.dossier.find((d) => d.evidenceId === q.linkedEvidenceId)
+                      : undefined;
+                    const isEditing = editingQuestionId === q.questionId;
+                    const isPeeking = Boolean(linkedDoc && peekingEvidenceId === linkedDoc.evidenceId);
 
-                  return `
-                    <div class="scratchpad-q-row ${q.asked ? 'asked' : ''}" data-question-id="${esc(q.questionId)}">
-                      <button
-                        type="button"
-                        role="checkbox"
-                        aria-checked="${q.asked ? 'true' : 'false'}"
-                        aria-label="Mark question ${idx + 1} as ${q.asked ? 'unasked' : 'asked'}"
-                        class="scratchpad-tick-btn ${q.asked ? 'checked' : ''}"
-                        data-toggle-prep-q="${esc(q.questionId)}"
-                      >✓</button>
+                    return `
+                      <div class="scratchpad-q-row ${q.asked ? 'asked' : ''}" data-question-id="${esc(q.questionId)}">
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked="${q.asked ? 'true' : 'false'}"
+                          aria-label="Mark question ${idx + 1} as ${q.asked ? 'unasked' : 'asked'}"
+                          class="scratchpad-tick-btn ${q.asked ? 'checked' : ''}"
+                          data-toggle-prep-q="${esc(q.questionId)}"
+                        >✓</button>
 
-                      <div style="flex:1;min-width:0;">
-                        ${
-                          isEditing
-                            ? `
-                              <div style="display:flex;flex-direction:column;gap:0.35rem;">
-                                <textarea
-                                  id="input-scratchpad-edit-q"
-                                  class="textarea-field"
-                                  rows="2"
-                                  style="min-height:56px;padding:0.45rem;font-size:0.87rem;"
-                                >${esc(editingQuestionText)}</textarea>
-                                <div style="display:flex;gap:0.35rem;">
-                                  <button type="button" class="btn btn-brass btn-compact" style="min-height:30px;padding:0.15rem 0.6rem;font-size:0.75rem;" data-save-edit-q="${esc(q.questionId)}">Save</button>
-                                  <button type="button" class="btn btn-compact" style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.75rem;" data-cancel-edit-q="1">Cancel</button>
+                        <div style="flex:1;min-width:0;">
+                          ${
+                            isEditing
+                              ? `
+                                <div style="display:flex;flex-direction:column;gap:0.35rem;">
+                                  <textarea
+                                    id="input-scratchpad-edit-q"
+                                    class="textarea-field"
+                                    rows="2"
+                                    style="min-height:56px;padding:0.45rem;font-size:0.87rem;"
+                                  >${esc(editingQuestionText)}</textarea>
+                                  <div style="display:flex;gap:0.35rem;">
+                                    <button type="button" class="btn btn-brass btn-compact" style="min-height:30px;padding:0.15rem 0.6rem;font-size:0.75rem;" data-save-edit-q="${esc(q.questionId)}">Save</button>
+                                    <button type="button" class="btn btn-compact" style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.75rem;" data-cancel-edit-q="1">Cancel</button>
+                                  </div>
                                 </div>
-                              </div>
-                            `
-                            : `
-                              <div class="scratchpad-q-text">${esc(q.questionText)}</div>
-                              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.35rem;margin-top:0.32rem;">
-                                <div style="display:flex;align-items:center;gap:0.3rem;flex-wrap:wrap;">
-                                  ${
-                                    q.asked
-                                      ? `<span class="badge badge-admitted" style="font-size:0.66rem;padding:0.1rem 0.4rem;">Asked ✓</span>`
-                                      : `<span style="font-family:var(--font-mono);font-size:0.69rem;color:var(--text-muted);">Q${idx + 1}</span>`
-                                  }
-                                  ${
-                                    linkedDoc
-                                      ? `
-                                        <button
-                                          type="button"
-                                          class="badge badge-brass"
-                                          style="cursor:pointer;font-size:0.7rem;"
-                                          data-peek-exhibit="${esc(linkedDoc.evidenceId)}"
-                                          title="${esc(linkedDoc.title)}"
-                                        >
-                                          ${isPeeking ? '▾ Hide' : '👁 Wording:'} ${esc(linkedDoc.evidenceId)}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          class="badge"
-                                          style="cursor:pointer;font-size:0.69rem;"
-                                          data-show-witness="${esc(linkedDoc.evidenceId)}"
-                                        >
-                                          Lectern ↗
-                                        </button>
-                                      `
-                                      : ''
-                                  }
+                              `
+                              : `
+                                <div class="scratchpad-q-text">${esc(q.questionText)}</div>
+                                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.35rem;margin-top:0.32rem;">
+                                  <div style="display:flex;align-items:center;gap:0.3rem;flex-wrap:wrap;">
+                                    ${
+                                      q.asked
+                                        ? `<span class="badge badge-admitted" style="font-size:0.66rem;padding:0.1rem 0.4rem;">Asked ✓</span>`
+                                        : `<span style="font-family:var(--font-mono);font-size:0.69rem;color:var(--text-muted);">Q${idx + 1}</span>`
+                                    }
+                                    ${
+                                      linkedDoc
+                                        ? `
+                                          <button
+                                            type="button"
+                                            class="badge badge-brass"
+                                            style="cursor:pointer;font-size:0.7rem;"
+                                            data-peek-exhibit="${esc(linkedDoc.evidenceId)}"
+                                            title="${esc(linkedDoc.title)}"
+                                          >
+                                            ${isPeeking ? '▾ Hide' : '👁 Wording:'} ${esc(linkedDoc.evidenceId)}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="badge"
+                                            style="cursor:pointer;font-size:0.69rem;"
+                                            data-show-witness="${esc(linkedDoc.evidenceId)}"
+                                            ${!canShowExhibitNow ? 'disabled' : ''}
+                                          >
+                                            👁 Show Witness ↗
+                                          </button>
+                                        `
+                                        : ''
+                                    }
+                                  </div>
+                                  <div style="display:flex;gap:0.25rem;">
+                                    <button
+                                      type="button"
+                                      class="btn btn-compact"
+                                      style="min-height:26px;padding:0.08rem 0.42rem;font-size:0.72rem;"
+                                      data-start-edit-q="${esc(q.questionId)}"
+                                      aria-label="Edit question"
+                                    >✎</button>
+                                    <button
+                                      type="button"
+                                      class="btn btn-compact"
+                                      style="min-height:26px;padding:0.08rem 0.42rem;font-size:0.72rem;"
+                                      data-delete-prep-q="${esc(q.questionId)}"
+                                      aria-label="Delete question"
+                                    >✕</button>
+                                  </div>
                                 </div>
-                                <div style="display:flex;gap:0.25rem;">
-                                  <button
-                                    type="button"
-                                    class="btn btn-compact"
-                                    style="min-height:26px;padding:0.08rem 0.42rem;font-size:0.72rem;"
-                                    data-start-edit-q="${esc(q.questionId)}"
-                                    aria-label="Edit question"
-                                  >✎</button>
-                                  <button
-                                    type="button"
-                                    class="btn btn-compact"
-                                    style="min-height:26px;padding:0.08rem 0.42rem;font-size:0.72rem;"
-                                    data-delete-prep-q="${esc(q.questionId)}"
-                                    aria-label="Delete question"
-                                  >✕</button>
-                                </div>
-                              </div>
-                            `
-                        }
+                              `
+                          }
+                        </div>
                       </div>
-                    </div>
-                  `;
-                })
-                .join('')
+                    `;
+                  })
+                  .join('')
         }
       </div>
     </div>

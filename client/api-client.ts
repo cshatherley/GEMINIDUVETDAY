@@ -406,21 +406,24 @@ export const apiClient = {
     );
   },
 
-  advanceStage(caseId: string, targetStage: ProceduralStage) {
+  advanceStage(caseId: string, targetStage: ProceduralStage, opts?: { skipTts?: boolean }) {
     return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
       `/api/cases/${encodeURIComponent(caseId)}/stage`,
-      { method: 'POST', body: JSON.stringify({ targetStage }) }
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetStage, skipTts: Boolean(opts?.skipTts) }),
+      }
     );
   },
 
-  submitOpening(caseId: string, transcript: string) {
+  submitOpening(caseId: string, transcript: string, opts?: { skipTts?: boolean }) {
     return requestJson<{
       caseData: CasePublic;
       playerUtteranceId: string;
       guidedPrompt: GuidedPromptInfo | null;
     }>(`/api/cases/${encodeURIComponent(caseId)}/opening`, {
       method: 'POST',
-      body: JSON.stringify({ transcript }),
+      body: JSON.stringify({ transcript, skipTts: Boolean(opts?.skipTts) }),
     });
   },
 
@@ -431,11 +434,70 @@ export const apiClient = {
     );
   },
 
+  opponentTrialStep(
+    caseId: string,
+    opts?: { skipTts?: boolean; advancePastOpening?: boolean }
+  ) {
+    return requestJson<{
+      caseData: CasePublic;
+      stepType:
+        | 'CROWN_OPENING_PRESENTED'
+        | 'WITNESS_CALLED_AND_QUESTIONED'
+        | 'EXAMINATION_QUESTION_AND_ANSWER'
+        | 'EXAMINATION_PHASE_CONCLUDED'
+        | 'OPPONENT_CASE_RESTED';
+      audioClips: Array<{ speakerName: string; role: string; url: string }>;
+      opponentQuestionUtteranceId?: string;
+      witnessAnswerUtteranceId?: string;
+      tenderedEvidenceId?: string;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/opponent-trial-step`, {
+      method: 'POST',
+      body: JSON.stringify(opts || {}),
+    });
+  },
+
+  concludeExamPhase(caseId: string, confirmed: boolean) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}/conclude-exam-phase`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ confirmed }),
+      }
+    );
+  },
+
+  restCase(caseId: string, opts: { confirmed: boolean; skipTts?: boolean }) {
+    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
+      `/api/cases/${encodeURIComponent(caseId)}/rest-case`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts),
+      }
+    );
+  },
+
+  showExhibitInCourt(
+    caseId: string,
+    params: { characterId: string; evidenceId: string }
+  ) {
+    return requestJson<{
+      caseData: CasePublic;
+      shownEvidenceId: string;
+      shownExhibitTitle: string;
+      shownToWitnessName: string;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/show-exhibit-court`, {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
   triggerOpponentCross(caseId: string) {
     return requestJson<{
       caseData: CasePublic;
-      opponentQuestionUtteranceId: string;
-      witnessAnswerUtteranceId: string;
+      audioClips?: Array<{ speakerName: string; role: string; url: string }>;
+      opponentQuestionUtteranceId?: string;
+      witnessAnswerUtteranceId?: string;
       guidedPrompt: GuidedPromptInfo | null;
     }>(`/api/cases/${encodeURIComponent(caseId)}/opponent-cross`, {
       method: 'POST',
@@ -444,7 +506,12 @@ export const apiClient = {
 
   raiseObjection(
     caseId: string,
-    params: { ground: ObjectionGround; argument: string; targetUtteranceId?: string }
+    params: {
+      ground: ObjectionGround;
+      argument: string;
+      targetUtteranceId?: string;
+      targetEvidenceId?: string;
+    }
   ) {
     return requestJson<{
       ruling: { ruling: 'SUSTAINED' | 'OVERRULED'; explanation: string };

@@ -194,15 +194,17 @@ function parseReceiptFrontAndReverse(rawLines: string[]): {
   frontLines: string[];
   reverseHeading: string | null;
   reverseLines: string[];
+  reverseObserverNotes: string[];
 } {
   const preamble: string[] = [];
   const frontLines: string[] = [];
   let reverseHeading: string | null = null;
   const reverseLines: string[] = [];
+  const reverseObserverNotes: string[] = [];
 
   let mode: 'PRE' | 'FRONT' | 'REVERSE' = 'FRONT';
   const hasExplicitFrontMarker = rawLines.some((ln) =>
-    /^\s*(?:FRONT|OBVERSE)\b.*:/i.test(ln)
+    /^\s*(?:FRONT|OBVERSE)(?:\s*\([^)]*\))?\s*(?::|$)/i.test(ln.trim())
   );
   if (hasExplicitFrontMarker) {
     mode = 'PRE';
@@ -216,22 +218,29 @@ function parseReceiptFrontAndReverse(rawLines: string[]): {
       continue;
     }
 
-    if (/^\s*(?:TRANSCRIPTION OF|EXHIBIT PLATE)\b/i.test(trimmed)) {
+    if (/^\s*(?:TRANSCRIPTION OF|EXHIBIT PLATE|EXHIBIT PHOTOGRAPH)\b/i.test(trimmed)) {
       preamble.push(trimmed);
       continue;
     }
 
-    const frontMatch = trimmed.match(/^\s*(?:FRONT|OBVERSE)\s*(?:\(([^)]*)\))?\s*:\s*(.*)$/i);
-    if (frontMatch) {
+    const frontMatch = trimmed.match(
+      /^\s*(?:FRONT|OBVERSE)(?:\s*\(([^)]*)\))?(?:\s*:\s*(.*))?$/i
+    );
+    if (frontMatch && (frontMatch[1] !== undefined || trimmed.includes(':') || /^(?:FRONT|OBVERSE)$/i.test(trimmed))) {
       mode = 'FRONT';
       if (frontMatch[2]?.trim()) frontLines.push(frontMatch[2].trim());
       continue;
     }
 
     const revMatch = trimmed.match(
-      /^\s*(?:REVERSE|BACK|VERSO|ENDORSEMENT ON REVERSE)\s*(?:\(([^)]*)\))?\s*:\s*(.*)$/i
+      /^\s*(?:REVERSE|BACK|VERSO|ENDORSEMENT ON REVERSE)(?:\s*\(([^)]*)\))?(?:\s*:\s*(.*))?$/i
     );
-    if (revMatch) {
+    if (
+      revMatch &&
+      (revMatch[1] !== undefined ||
+        trimmed.includes(':') ||
+        /^(?:REVERSE|BACK|VERSO|ENDORSEMENT ON REVERSE)$/i.test(trimmed))
+    ) {
       mode = 'REVERSE';
       reverseHeading = revMatch[1]?.trim()
         ? `REVERSE (${revMatch[1].trim()})`
@@ -243,7 +252,15 @@ function parseReceiptFrontAndReverse(rawLines: string[]): {
     if (mode === 'PRE') {
       preamble.push(trimmed);
     } else if (mode === 'REVERSE') {
-      reverseLines.push(trimmed);
+      if (
+        /^(?:no currency sign|no other writing|nothing else appears|note:|forensic note:)/i.test(
+          trimmed
+        )
+      ) {
+        reverseObserverNotes.push(trimmed);
+      } else {
+        reverseLines.push(trimmed);
+      }
     } else {
       frontLines.push(trimmed);
     }
@@ -253,12 +270,19 @@ function parseReceiptFrontAndReverse(rawLines: string[]): {
     frontLines.push(...preamble.splice(0, preamble.length));
   }
 
-  return { preamble, frontLines, reverseHeading, reverseLines };
+  return {
+    preamble,
+    frontLines,
+    reverseHeading,
+    reverseLines: reverseLines.filter((l) => l.trim().length > 0),
+    reverseObserverNotes,
+  };
 }
 
 function renderReceiptSlipSvg(src: AuthoritativeDocumentarySource): string {
   const rawLines = combinePagesRawLines(src);
-  const { frontLines, reverseHeading, reverseLines } = parseReceiptFrontAndReverse(rawLines);
+  const { frontLines, reverseHeading, reverseLines, reverseObserverNotes } =
+    parseReceiptFrontAndReverse(rawLines);
   const hasReverse = reverseLines.some((l) => l.trim().length > 0);
 
   const expandedFront: Array<{ left: string; right?: string; isBold?: boolean; isRule?: boolean }> =
@@ -321,17 +345,25 @@ function renderReceiptSlipSvg(src: AuthoritativeDocumentarySource): string {
     ? (() => {
         const revX = 612;
         const revW = 400;
+        const revCardH = Math.min(slipHeight, 340);
         const wrappedRev = reverseLines.flatMap((l) => wrapLinePreserveWords(l, 28));
+        const wrappedNotes = reverseObserverNotes.flatMap((l) => wrapLinePreserveWords(l, 44));
         return `
   <!-- Companion Reverse / Endorsement View -->
-  <rect x="${revX + 6}" y="132" width="${revW}" height="${Math.min(slipHeight, 340)}" rx="3" fill="rgba(0,0,0,0.38)"/>
-  <rect x="${revX}" y="126" width="${revW}" height="${Math.min(slipHeight, 340)}" rx="2" fill="#f5efe2" stroke="#bfb29c" stroke-width="1.4"/>
+  <rect x="${revX + 6}" y="132" width="${revW}" height="${revCardH}" rx="3" fill="rgba(0,0,0,0.38)"/>
+  <rect x="${revX}" y="126" width="${revW}" height="${revCardH}" rx="2" fill="#f5efe2" stroke="#bfb29c" stroke-width="1.4"/>
   <text x="${revX + 24}" y="158" font-family="monospace" font-size="11.5" font-weight="bold" fill="#6e5d47" letter-spacing="1">${escXml((reverseHeading || 'REVERSE OF SLIP').toUpperCase())}</text>
   <line x1="${revX + 24}" y1="168" x2="${revX + revW - 24}" y2="168" stroke="#cfc3ae" stroke-width="1"/>
   ${wrappedRev
     .map(
       (ln, i) =>
-        `<text x="${revX + revW / 2}" y="${238 + i * 38}" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="${ln.length <= 8 ? 36 : 20}" fill="#1b3f8b" transform="rotate(-3 ${revX + revW / 2} ${238 + i * 38})">${escXml(ln)}</text>`
+        `<text x="${revX + revW / 2}" y="${252 + i * 40}" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="${ln.length <= 8 ? 42 : 20}" fill="#1b3f8b" transform="rotate(-3 ${revX + revW / 2} ${252 + i * 40})">${escXml(ln)}</text>`
+    )
+    .join('\n  ')}
+  ${wrappedNotes
+    .map(
+      (noteLn, i) =>
+        `<text x="${revX}" y="${126 + revCardH + 26 + i * 18}" font-family="monospace" font-size="11.5" fill="#c5b8a4">${escXml(noteLn)}</text>`
     )
     .join('\n  ')}`;
       })()

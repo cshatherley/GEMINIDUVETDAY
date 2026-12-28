@@ -145,6 +145,46 @@ export function buildCaseKeyterms(casePublic: CasePublic): string[] {
   return clean;
 }
 
+const SINGLE_WORD_AMBIENT_NOISE_TOKENS = new Set([
+  'the',
+  'a',
+  'an',
+  'uh',
+  'um',
+  'mm',
+  'hmm',
+  'hm',
+  'ah',
+  'oh',
+  'er',
+  'erm',
+  'so',
+  'and',
+  'but',
+  'it',
+  'is',
+  'of',
+  'to',
+  'in',
+]);
+
+function isLikelyEchoOrAmbientNoiseFragment(
+  rawText: string,
+  duringSpeakerBleedWindow: boolean
+): boolean {
+  const words = rawText.toLowerCase().match(/[a-z0-9']+/g) || [];
+  if (words.length === 0) return true;
+  if (duringSpeakerBleedWindow) {
+    // While the phone loudspeaker is actively playing (or within 700ms reverb tail after playback stops),
+    // ignore short 1–3 word acoustic bleed/rustles so speaker echo NEVER launches a phantom post-answer turn.
+    return words.length < 4;
+  }
+  if (words.length === 1 && SINGLE_WORD_AMBIENT_NOISE_TOKENS.has(words[0]!)) {
+    return true;
+  }
+  return false;
+}
+
 interface InFlightReplyHandle {
   replyId: string;
   eagerId?: string;
@@ -153,6 +193,8 @@ interface InFlightReplyHandle {
   confrontedEvidenceId?: string;
   abortController: AbortController;
   generatedCandidateText: string;
+  spokenChars: number;
+  persisted: boolean;
 }
 
 export async function runFishLive3DuplexSession(params: {
@@ -220,6 +262,75 @@ export async function runFishLive3DuplexSession(params: {
     activeSpeculativeEager: null,
   };
   const repliesById = new Map<string, InFlightReplyHandle>();
+  const activeSpeakingReplyIds = new Set<string>();
+  let postReplyDrainFrames = 0;
+  let awaitingFirstReplyAudioPacket = false;
+  let clientPlaybackActive = false;
+  let clientPlaybackEndedAtMs = 0;
+
+  // Coalesce 20ms (960B) Fish PCM packets into smooth 80ms (3840B) WebSocket frames for 20+ min mobile call stability
+  let coalescedChunks: Buffer[] = [];
+  let coalescedByteLen = 0;
+  let coalesceFlushTimer: NodeJS.Timeout | null = null;
+
+  function flushCoalescedAudioToClient(): void {
+    if (coalesceFlushTimer) {
+      clearTimeout(coalesceFlushTimer);
+      coalesceFlushTimer = null;
+    }
+    if (coalescedByteLen === 0 || closed) {
+      coalescedChunks = [];
+      coalescedByteLen = 0;
+      return;
+    }
+    const combined =
+      coalescedChunks.length === 1 ? coalescedChunks[0]! : Buffer.concat(coalescedChunks, coalescedByteLen);
+    coalescedChunks = [];
+    coalescedByteLen = 0;
+
+    const b64 = combined.toString('base64');
+    const av = params.getLiveAvatar();
+    const useAvatarAudio =
+      params.isWantAvatarVideo() &&
+      av !== null &&
+      !av.closed &&
+      params.isAvatarViewConnected();
+
+    if (useAvatarAudio) {
+      av!.pushAudio(b64);
+      awaitingFirstReplyAudioPacket = false;
+    } else {
+      const payload: Record<string, unknown> = {
+        type: 'audio_delta',
+        pcm24kBase64: b64,
+      };
+      // Measure true end-of-user-speech -> FIRST audible reply packet turnaround ONLY!
+      if (awaitingFirstReplyAudioPacket) {
+        awaitingFirstReplyAudioPacket = false;
+        payload.latencyFromInputMs = Math.max(0, Date.now() - params.getLastSpeechInputAtMs());
+      }
+      params.sendClient(payload);
+    }
+  }
+
+  function discardCoalescedAudio(): void {
+    if (coalesceFlushTimer) {
+      clearTimeout(coalesceFlushTimer);
+      coalesceFlushTimer = null;
+    }
+    coalescedChunks = [];
+    coalescedByteLen = 0;
+  }
+
+  // 20-second server WebSocket ping to prevent Cloud Run proxy / mobile carrier NAT idle drops on 20+ min calls
+  const wsPingInterval = setInterval(() => {
+    if (closed || params.clientWs.readyState !== WsSocket.OPEN) return;
+    try {
+      params.clientWs.ping();
+    } catch {
+      // ignore
+    }
+  }, 20_000);
 
   const fishClient = new FishAudioClient({ apiKey: fishKey });
   duplexStream = fishClient.duplex.converse(
@@ -240,9 +351,11 @@ export async function runFishLive3DuplexSession(params: {
         interim: true,
         backchannel: false,
       },
-      // CRITICAL (`own_speech: 'quiet'`): Prevents Fish Live 3 voice presets (such as Jonah)
-      // from injecting unscripted audible "Yeah..." pre-acknowledgements outside `replyText`,
-      // eliminating repetitive "Yeah, no" starters AND guaranteeing 100% verbatim transcript accuracy!
+      playback: {
+        delay_ms: 250,
+      },
+      // CRITICAL (`own_speech: 'quiet'`): Prevents Fish Live 3 voice presets from injecting
+      // unscripted audible pre-acknowledgements outside `replyText`.
       own_speech: 'quiet',
       session_ending: true,
     },
@@ -255,6 +368,15 @@ export async function runFishLive3DuplexSession(params: {
   );
 
   let latestConfrontedExhibitId: string | undefined;
+  let resumeListeningTimer: NodeJS.Timeout | null = null;
+
+  function isDuringSpeakerBleedWindow(): boolean {
+    return (
+      clientPlaybackActive ||
+      activeSpeakingReplyIds.size > 0 ||
+      Date.now() - clientPlaybackEndedAtMs < 700
+    );
+  }
 
   async function buildFreshLivePersonaContext(): Promise<{
     instructions: string;
@@ -281,7 +403,10 @@ export async function runFishLive3DuplexSession(params: {
         .filter((i) => i.characterId === params.characterId)
         .flatMap((i) => i.utterances),
       ...latestCase.courtTranscript.filter(
-        (u) => u.speakerId === params.characterId || u.speakerRole === 'PLAYER_COUNSEL'
+        (u) =>
+          u.speakerId === params.characterId ||
+          u.speakerRole === 'PLAYER_COUNSEL' ||
+          u.speakerRole === 'OPPOSING_COUNSEL'
       ),
     ];
 
@@ -291,6 +416,7 @@ export async function runFishLive3DuplexSession(params: {
       knowledge: latestKnowledge,
       contextMode: params.isPrep ? 'PRE_TRIAL_INTERVIEW' : 'COURT_EXAMINATION',
       examinationType: latestCase.activeExaminationMode,
+      questioningSide: latestCase.playerRole,
       shownExhibits,
       ownPriorRecordedUtterances: priorUtterances,
       outputModality: 'LIVE_VOICE',
@@ -323,6 +449,8 @@ export async function runFishLive3DuplexSession(params: {
       confrontedEvidenceId: opts.confrontedEvidenceId,
       abortController: new AbortController(),
       generatedCandidateText: '',
+      spokenChars: 0,
+      persisted: false,
     };
     repliesById.set(opts.replyId, handle);
     if (opts.isSpeculativeEager) {
@@ -475,6 +603,24 @@ export async function runFishLive3DuplexSession(params: {
     }
   >();
 
+  let persistChain: Promise<void> = Promise.resolve();
+
+  function enqueuePersistCompletedTurn(
+    userQuestion: string,
+    heardWitnessText: string,
+    replyId: string,
+    explicitExhibitId?: string
+  ): Promise<void> {
+    persistChain = persistChain
+      .then(() =>
+        persistCompletedTurn(userQuestion, heardWitnessText, replyId, explicitExhibitId)
+      )
+      .catch((err) => {
+        console.warn('[FishLive3Bridge] Queued turn persistence error:', err);
+      });
+    return persistChain;
+  }
+
   async function persistCompletedTurn(
     userQuestion: string,
     heardWitnessText: string,
@@ -585,8 +731,6 @@ export async function runFishLive3DuplexSession(params: {
         confrontedEvidenceId: turnExhibitId,
       });
       if (latestConfrontedExhibitId === turnExhibitId && !explicitExhibitId) {
-        // Keep latestConfrontedExhibitId active ONLY for the immediate next follow-up if shown silently;
-        // once a spoken turn with that exhibit completes, it remains permanently in `confrontedWithEvidenceIds`.
         latestConfrontedExhibitId = undefined;
       }
 
@@ -609,7 +753,6 @@ export async function runFishLive3DuplexSession(params: {
         switch (event.type) {
           case 'session.started': {
             sessionTextRules = event.text_rules;
-            // Seed 40ms of 24kHz PCM16 silence if browser mic hasn't pushed a chunk yet so `silenceFill` clock runs immediately
             if (!pcmQueue.pushedAnyAudio) {
               pcmQueue.push(Buffer.alloc(1920));
             }
@@ -627,6 +770,17 @@ export async function runFishLive3DuplexSession(params: {
           }
 
           case 'audio': {
+            // HARD AUDIO GATE (Stage 1C.1): NEVER forward stray audio frames outside an active tracked reply!
+            const allowAudioNow =
+              activeSpeakingReplyIds.size > 0 || postReplyDrainFrames > 0;
+            if (!allowAudioNow) {
+              audioHangoverFrames = 0;
+              break;
+            }
+            if (activeSpeakingReplyIds.size === 0 && postReplyDrainFrames > 0) {
+              postReplyDrainFrames -= 1;
+            }
+
             const hasEnergy = hasPcm16AudibleEnergy(event.data);
             if (hasEnergy) {
               audioHangoverFrames = 4;
@@ -635,27 +789,20 @@ export async function runFishLive3DuplexSession(params: {
             }
 
             if (hasEnergy || audioHangoverFrames > 0) {
-              const b64 = Buffer.from(
+              const copy = Buffer.from(
                 event.data.buffer,
                 event.data.byteOffset,
                 event.data.byteLength
-              ).toString('base64');
-
-              const av = params.getLiveAvatar();
-              const useAvatarAudio =
-                params.isWantAvatarVideo() &&
-                av !== null &&
-                !av.closed &&
-                params.isAvatarViewConnected();
-
-              if (useAvatarAudio) {
-                av!.pushAudio(b64);
-              } else {
-                params.sendClient({
-                  type: 'audio_delta',
-                  pcm24kBase64: b64,
-                  latencyFromInputMs: Math.max(0, Date.now() - params.getLastSpeechInputAtMs()),
-                });
+              );
+              coalescedChunks.push(copy);
+              coalescedByteLen += copy.byteLength;
+              // Flush every ~80ms (3840 bytes @ 24kHz PCM16) or within 25ms tail timer
+              if (coalescedByteLen >= 3840) {
+                flushCoalescedAudioToClient();
+              } else if (!coalesceFlushTimer) {
+                coalesceFlushTimer = setTimeout(() => {
+                  flushCoalescedAudioToClient();
+                }, 25);
               }
             }
             break;
@@ -663,8 +810,11 @@ export async function runFishLive3DuplexSession(params: {
 
           case 'turn.interim': {
             params.resetIdleTimer();
-            params.onSpeechInputTimestamp(Date.now());
-            if (event.text) {
+            // Do NOT update speechInputTimestamp during phone-speaker bleed unless not playing
+            if (!isDuringSpeakerBleedWindow()) {
+              params.onSpeechInputTimestamp(Date.now());
+            }
+            if (event.text && !isLikelyEchoOrAmbientNoiseFragment(event.text, isDuringSpeakerBleedWindow())) {
               params.sendClient({
                 type: 'transcript_delta',
                 speaker: 'PLAYER',
@@ -678,9 +828,15 @@ export async function runFishLive3DuplexSession(params: {
 
           case 'turn.eager': {
             params.resetIdleTimer();
-            params.onSpeechInputTimestamp(Date.now());
             const eagerText = (event.text || '').trim();
-            if (!eagerText) break;
+            // Ignore speculative eager drafts during loudspeaker playback/bleed or 1-word noise!
+            if (
+              !eagerText ||
+              isLikelyEchoOrAmbientNoiseFragment(eagerText, isDuringSpeakerBleedWindow())
+            ) {
+              break;
+            }
+            params.onSpeechInputTimestamp(Date.now());
 
             // Cancel any previous unapproved speculative draft
             if (stateBox.activeSpeculativeEager) {
@@ -690,7 +846,6 @@ export async function runFishLive3DuplexSession(params: {
               stateBox.activeSpeculativeEager = null;
             }
 
-            // Speculatively prepare speech with `for: eager_id`; Fish holds audio until `turn.committed`!
             const replyId = `re_${crypto.randomBytes(6).toString('hex')}`;
             void launchClaudeReplyToDuplex({
               replyId,
@@ -702,7 +857,6 @@ export async function runFishLive3DuplexSession(params: {
           }
 
           case 'turn.resumed': {
-            // Counsel paused to glance at an exhibit and kept speaking — discard speculative draft silently!
             if (stateBox.activeSpeculativeEager && stateBox.activeSpeculativeEager.eagerId === event.eager_id) {
               stateBox.activeSpeculativeEager.abortController.abort();
               void duplexStream!.cancelReply(stateBox.activeSpeculativeEager.replyId).catch(() => undefined);
@@ -714,10 +868,14 @@ export async function runFishLive3DuplexSession(params: {
 
           case 'turn.committed': {
             params.resetIdleTimer();
-            params.onSpeechInputTimestamp(Date.now());
             const finalText = (event.text || '').trim();
+            const bleedNow = isDuringSpeakerBleedWindow();
 
-            if (event.kind === 'aside' || !finalText) {
+            if (
+              event.kind === 'aside' ||
+              !finalText ||
+              isLikelyEchoOrAmbientNoiseFragment(finalText, bleedNow)
+            ) {
               if (stateBox.activeSpeculativeEager) {
                 stateBox.activeSpeculativeEager.abortController.abort();
                 void duplexStream!.cancelReply(stateBox.activeSpeculativeEager.replyId).catch(() => undefined);
@@ -726,6 +884,10 @@ export async function runFishLive3DuplexSession(params: {
               }
               break;
             }
+
+            // Record exact end-of-user-speech timestamp and arm ONE-SHOT turnaround measurement!
+            params.onSpeechInputTimestamp(Date.now());
+            awaitingFirstReplyAudioPacket = true;
 
             params.sendClient({
               type: 'transcript_delta',
@@ -760,11 +922,12 @@ export async function runFishLive3DuplexSession(params: {
                   cumulative: eagerMatch.generatedCandidateText,
                 });
               }
-              // Check open-court objection asynchronously; if sustained, cancel reply!
               void handleOpenCourtQuestionAndCheckSustainedObjection(finalText).then((res) => {
                 if (res.sustained) {
                   eagerMatch.abortController.abort();
+                  activeSpeakingReplyIds.delete(eagerMatch.replyId);
                   repliesById.delete(eagerMatch.replyId);
+                  discardCoalescedAudio();
                   void duplexStream?.cancelReply(eagerMatch.replyId).catch(() => undefined);
                   const av = params.getLiveAvatar();
                   if (av && !av.closed) void av.clear().catch(() => undefined);
@@ -794,22 +957,26 @@ export async function runFishLive3DuplexSession(params: {
 
           case 'reply.started': {
             params.resetIdleTimer();
+            activeSpeakingReplyIds.add(event.reply_id);
             break;
           }
 
           case 'reply.progress': {
             const handle = repliesById.get(event.reply_id);
-            if (handle && handle.generatedCandidateText && event.spoken_chars > 0) {
-              const spokenSlice = handle.generatedCandidateText.slice(0, event.spoken_chars);
-              if (spokenSlice) {
-                params.sendClient({
-                  type: 'transcript_delta',
-                  speaker: 'CHARACTER',
-                  characterId: params.characterId,
-                  speakerName: params.profile.fullName,
-                  delta: '',
-                  cumulative: spokenSlice,
-                });
+            if (handle && event.spoken_chars > 0) {
+              handle.spokenChars = Math.max(handle.spokenChars, event.spoken_chars);
+              if (handle.generatedCandidateText) {
+                const spokenSlice = handle.generatedCandidateText.slice(0, event.spoken_chars);
+                if (spokenSlice) {
+                  params.sendClient({
+                    type: 'transcript_delta',
+                    speaker: 'CHARACTER',
+                    characterId: params.characterId,
+                    speakerName: params.profile.fullName,
+                    delta: '',
+                    cumulative: spokenSlice,
+                  });
+                }
               }
             }
             break;
@@ -819,8 +986,14 @@ export async function runFishLive3DuplexSession(params: {
             const handle = repliesById.get(event.reply_id);
             if (handle) {
               handle.abortController.abort();
+              if (event.heard_text) {
+                handle.spokenChars = Math.max(handle.spokenChars, event.heard_text.length);
+              }
             }
+            activeSpeakingReplyIds.delete(event.reply_id);
+            postReplyDrainFrames = 0;
             audioHangoverFrames = 0;
+            discardCoalescedAudio();
             const av = params.getLiveAvatar();
             if (av && !av.closed) {
               void av.clear().catch(() => undefined);
@@ -840,25 +1013,52 @@ export async function runFishLive3DuplexSession(params: {
           }
 
           case 'reply.done': {
+            flushCoalescedAudioToClient();
+            activeSpeakingReplyIds.delete(event.reply_id);
+            if (event.status === 'completed') {
+              postReplyDrainFrames = 2;
+            }
             const handle = repliesById.get(event.reply_id);
             repliesById.delete(event.reply_id);
+
+            const rawHeard = (event.heard_text || '').trim();
+            const fullGenerated = (handle?.generatedCandidateText || '').trim();
+            const progressSlice =
+              handle && handle.spokenChars > 0
+                ? fullGenerated.slice(0, handle.spokenChars).trim()
+                : '';
+
+            // If a reply was rejected/replaced BEFORE speaking a single audible character, drop it silently.
+            // BUT if ANY audible words were actually spoken (`rawHeard` or `progressSlice`), ALWAYS persist them
+            // so nothing the player hears can EVER be missing from the transcript!
             if (
-              event.status === 'rejected' ||
-              event.status === 'replaced' ||
-              (event.status === 'failed' && !event.heard_text)
+              (event.status === 'rejected' ||
+                event.status === 'replaced' ||
+                event.status === 'failed') &&
+              !rawHeard &&
+              !progressSlice
             ) {
               overruledByReplyId.delete(event.reply_id);
               break;
             }
+
+            if (handle) {
+              handle.persisted = true;
+            }
+
             const userQ = handle?.recordUserTextOverride ?? handle?.userQuestion ?? '';
-            const rawHeard = (event.heard_text || '').trim();
-            const fullGenerated = (handle?.generatedCandidateText || '').trim();
-            // When status === 'completed', preserve trailing punctuation/words if Fish trimmed them;
-            // when interrupted/partial, strictly record ONLY `heard_text` that actually played!
-            const heardA =
+            let heardA =
               event.status === 'completed' && fullGenerated.length > rawHeard.length
                 ? fullGenerated
-                : rawHeard;
+                : rawHeard || progressSlice;
+
+            if (
+              (event.status === 'interrupted' || event.status === 'replaced') &&
+              heardA &&
+              !/[.?!—]["'”’)]?$/.test(heardA)
+            ) {
+              heardA = `${heardA} —`;
+            }
 
             if (heardA) {
               params.sendClient({
@@ -871,13 +1071,21 @@ export async function runFishLive3DuplexSession(params: {
               });
             }
             if (userQ || heardA) {
-              void persistCompletedTurn(
+              void enqueuePersistCompletedTurn(
                 userQ,
                 heardA,
                 event.reply_id,
                 handle?.confrontedEvidenceId
               );
             }
+            break;
+          }
+
+          case 'session.ending': {
+            params.sendClient({
+              type: 'status_notice',
+              message: `Voice stream approaching 30-minute carrier window (${event.in_s}s remaining). Reopen call anytime to continue seamlessly.`,
+            });
             break;
           }
 
@@ -917,12 +1125,21 @@ export async function runFishLive3DuplexSession(params: {
         evidenceId?: string;
         acknowledgeAloud?: boolean;
         enabled?: boolean;
+        playing?: boolean;
         textPrompt?: string;
       };
 
       if (msg.type === 'audio_chunk' && typeof msg.pcm24kBase64 === 'string') {
         const buf = Buffer.from(msg.pcm24kBase64, 'base64');
         pcmQueue.push(buf);
+      } else if (msg.type === 'playback_active') {
+        const wasPlaying = clientPlaybackActive;
+        clientPlaybackActive = Boolean(msg.playing);
+        if (wasPlaying && !clientPlaybackActive) {
+          clientPlaybackEndedAtMs = Date.now();
+        }
+      } else if (msg.type === 'client_ping') {
+        params.sendClient({ type: 'server_pong', ts: Date.now() });
       } else if (msg.type === 'avatar_view_connected') {
         params.setAvatarViewConnected(true);
       } else if (msg.type === 'set_avatar_video') {
@@ -934,6 +1151,11 @@ export async function runFishLive3DuplexSession(params: {
           void params.startAvatarIfConfigured();
         }
       } else if (msg.type === 'interrupt') {
+        clientPlaybackActive = false;
+        clientPlaybackEndedAtMs = 0;
+        activeSpeakingReplyIds.clear();
+        postReplyDrainFrames = 0;
+        discardCoalescedAudio();
         for (const h of repliesById.values()) {
           h.abortController.abort();
           void duplexStream.cancelReply(h.replyId).catch(() => undefined);
@@ -957,8 +1179,14 @@ export async function runFishLive3DuplexSession(params: {
           return;
         }
 
-        // Persist onto witness's dynamic knowledge WITHOUT changing `exhibit.exhibitStatus`
-        // (showing an exhibit privately never automatically admits it as courtroom evidence!).
+        // Cancel any unapproved speculative draft so tap noise cannot override the exhibit presentation!
+        if (stateBox.activeSpeculativeEager) {
+          stateBox.activeSpeculativeEager.abortController.abort();
+          void duplexStream.cancelReply(stateBox.activeSpeculativeEager.replyId).catch(() => undefined);
+          repliesById.delete(stateBox.activeSpeculativeEager.replyId);
+          stateBox.activeSpeculativeEager = null;
+        }
+
         latestConfrontedExhibitId = exhibit.evidenceId;
         await params.truthVault.updatePersonaDynamicState(
           params.caseId,
@@ -970,6 +1198,14 @@ export async function runFishLive3DuplexSession(params: {
             ),
           })
         );
+        if (params.isTrialExam) {
+          await params.courtEngine.recordExhibitShownToWitnessInCourt({
+            caseId: params.caseId,
+            actorSide: params.casePublic.playerRole,
+            witnessId: params.characterId,
+            evidenceId: exhibit.evidenceId,
+          });
+        }
 
         params.sendClient({
           type: 'exhibit_shown_to_witness',
@@ -979,11 +1215,20 @@ export async function runFishLive3DuplexSession(params: {
           documentDate: exhibit.documentDate,
         });
 
-        // Have the witness naturally acknowledge receiving & looking over the exhibit aloud via voice,
-        // and record the exhibit presentation against this interview/examination turn!
         if (msg.acknowledgeAloud !== false) {
+          // Briefly pause caller ASR for 1.1s while tapping screen so ambient tap noise never cancels rx_ acknowledgement!
+          if (resumeListeningTimer) clearTimeout(resumeListeningTimer);
+          await duplexStream.pauseListening().catch(() => undefined);
+          resumeListeningTimer = setTimeout(() => {
+            resumeListeningTimer = null;
+            if (!closed && duplexStream) {
+              void duplexStream.resumeListening().catch(() => undefined);
+            }
+          }, 1100);
+
           const presentationNote = `[Put Exhibit ${exhibit.evidenceId} — "${exhibit.title}" (${exhibit.documentDate}) before ${params.profile.fullName}]`;
           params.onSpeechInputTimestamp(Date.now());
+          awaitingFirstReplyAudioPacket = true;
           params.sendClient({
             type: 'transcript_delta',
             speaker: 'PLAYER',
@@ -1002,10 +1247,10 @@ export async function runFishLive3DuplexSession(params: {
           });
         }
       } else if (msg.type === 'speak_prompt' && typeof msg.textPrompt === 'string') {
-        // Hybrid spoken response trigger: Counsel sends text question, Claude + Fish Live 3 + Avatar speak the answer!
         const cleanQ = msg.textPrompt.trim().slice(0, 900);
         if (!cleanQ) return;
         params.onSpeechInputTimestamp(Date.now());
+        awaitingFirstReplyAudioPacket = true;
         params.sendClient({
           type: 'transcript_delta',
           speaker: 'PLAYER',
@@ -1038,11 +1283,37 @@ export async function runFishLive3DuplexSession(params: {
     closeFishTransport: async () => {
       if (closed) return;
       closed = true;
+      clearInterval(wsPingInterval);
+      if (resumeListeningTimer) {
+        clearTimeout(resumeListeningTimer);
+        resumeListeningTimer = null;
+      }
+      discardCoalescedAudio();
       pcmQueue.end();
+
+      // CRITICAL (Stage 1C.1): Before closing, persist any in-flight reply that already played audible words
+      // so ending a call mid-reply NEVER leaves heard speech missing from the transcript!
       for (const h of repliesById.values()) {
         h.abortController.abort();
+        if (!h.persisted && h.spokenChars > 0) {
+          h.persisted = true;
+          const userQ = h.recordUserTextOverride ?? h.userQuestion ?? '';
+          const rawSpoken = h.generatedCandidateText.slice(0, h.spokenChars).trim();
+          if (rawSpoken) {
+            const heardA = /[.?!—]["'”’)]?$/.test(rawSpoken) ? rawSpoken : `${rawSpoken} —`;
+            await enqueuePersistCompletedTurn(
+              userQ,
+              heardA,
+              h.replyId,
+              h.confrontedEvidenceId
+            );
+          }
+        }
       }
+      await persistChain.catch(() => undefined);
+
       repliesById.clear();
+      activeSpeakingReplyIds.clear();
       abortSession.abort();
       if (duplexStream) {
         try {

@@ -267,31 +267,49 @@ export function formatSingleUtteranceForCopy(params: {
 }
 
 /**
- * Formats a witness's prepared question checklist (plus optional rough pad & live observations).
+ * Formats a witness's prepared question checklist (Interview Sheet, Court Sheet, or both).
  */
 export function formatWitnessQuestionSheetForCopy(
   c: CasePublic,
-  targetChar: CharacterPublicProfile
+  targetChar: CharacterPublicProfile,
+  scope: 'INTERVIEW' | 'COURT' | 'BOTH' = 'BOTH'
 ): string {
-  const questions = (c.notebook.witnessQuestions || []).filter(
+  const allForChar = (c.notebook.witnessQuestions || []).filter(
     (q) => q.characterId === targetChar.characterId
   );
+  const questions =
+    scope === 'BOTH'
+      ? allForChar
+      : allForChar.filter((q) => (q.questionScope || 'INTERVIEW') === scope);
   const askedCount = questions.filter((q) => q.asked).length;
+  const scopeTitle =
+    scope === 'COURT'
+      ? 'COURT EXAMINATION QUESTION SHEET'
+      : scope === 'INTERVIEW'
+        ? 'PRE-TRIAL INTERVIEW QUESTION SHEET'
+        : 'PREPARED QUESTION SHEETS (INTERVIEW & COURT)';
   const lines: string[] = [
-    `=== PREPARED QUESTION SHEET: ${targetChar.fullName} ===`,
+    `=== ${scopeTitle}: ${targetChar.fullName} ===`,
     `Case: ${c.caseTitle}${c.caseReferenceCode ? ` (${c.caseReferenceCode})` : ''}`,
     `Role: ${targetChar.titleOrOccupation} (${targetChar.courtRole.replace(/_/g, ' ')})`,
     `Progress: ${askedCount}/${questions.length} asked`,
     '----------------------------------------',
   ];
 
+  const hasMultipleScopes =
+    new Set(allForChar.map((q) => q.questionScope || 'INTERVIEW')).size > 1;
+
   if (questions.length === 0) {
-    lines.push('(No prepared questions saved for this witness.)');
+    lines.push('(No prepared questions saved on this sheet.)');
   } else {
     questions.forEach((q, idx) => {
       const box = q.asked ? '[✓]' : '[ ]';
+      const tag =
+        scope === 'BOTH' && hasMultipleScopes
+          ? ` [${(q.questionScope || 'INTERVIEW') === 'COURT' ? 'COURT' : 'INTERVIEW'}]`
+          : '';
       const ex = q.linkedEvidenceId ? ` [Ref: ${q.linkedEvidenceId}]` : '';
-      lines.push(`${box} Q${idx + 1}${ex}: ${q.questionText.trim()}`);
+      lines.push(`${box} Q${idx + 1}${tag}${ex}: ${q.questionText.trim()}`);
     });
   }
 

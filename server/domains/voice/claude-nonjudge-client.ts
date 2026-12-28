@@ -167,7 +167,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
   ].join('\n\n');
 
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
-    ...params.history.slice(-20),
+    ...params.history.slice(-160),
     { role: 'user', content: params.currentUserQuestion },
   ];
 
@@ -312,7 +312,7 @@ export async function generateCompleteCharacterTextReply(params: {
   const client = new Anthropic({ apiKey, timeout: 60_000, maxRetries: 1 });
   const startMs = Date.now();
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
-    ...params.history.slice(-20),
+    ...params.history.slice(-160),
     { role: 'user', content: params.currentUserQuestion },
   ];
 

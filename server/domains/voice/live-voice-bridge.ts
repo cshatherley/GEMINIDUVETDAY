@@ -226,14 +226,22 @@ export function attachLiveVoiceWebSocketServer(params: {
         clientWs.close(1008, 'Interview denied');
         return;
       }
-    } else if (casePublic.activeWitnessId !== characterId) {
-      sendClient({
-        type: 'error',
-        code: 'NOT_ACTIVE_WITNESS',
-        message: `Call ${profile.fullName} to the Witness Box before questioning them in open court.`,
-      });
-      clientWs.close(1008, 'Not active witness');
-      return;
+    } else {
+      try {
+        const { assertPlayerTurnForWitnessExamination } = await import('../court-engine/state-machine.js');
+        assertPlayerTurnForWitnessExamination(casePublic, characterId);
+      } catch (err) {
+        sendClient({
+          type: 'error',
+          code: 'OUT_OF_TURN_QUESTION',
+          message:
+            err instanceof Error
+              ? err.message
+              : `Wait for your examination turn before questioning ${profile.fullName}.`,
+        });
+        clientWs.close(1008, 'Out of turn');
+        return;
+      }
     }
 
     const personaKnowledge = await truthVault.getSinglePersonaKnowledge(caseId, characterId);
@@ -768,6 +776,7 @@ export function attachLiveVoiceWebSocketServer(params: {
           });
           scheduleTurnCommit();
         } else if (ev.type === 'session.output_audio.delta') {
+          const isFirstReplyPacket = !modelCurrentlySpeaking;
           modelCurrentlySpeaking = true;
           const useAvatarAudio =
             wantAvatarVideo &&
@@ -778,11 +787,14 @@ export function attachLiveVoiceWebSocketServer(params: {
           if (useAvatarAudio) {
             liveAvatar!.pushAudio(ev.delta);
           } else {
-            sendClient({
+            const payload: Record<string, unknown> = {
               type: 'audio_delta',
               pcm24kBase64: ev.delta,
-              latencyFromInputMs: Math.max(0, Date.now() - lastSpeechInputAtMs),
-            });
+            };
+            if (isFirstReplyPacket) {
+              payload.latencyFromInputMs = Math.max(0, Date.now() - lastSpeechInputAtMs);
+            }
+            sendClient(payload);
           }
           scheduleTurnCommit();
         } else if (ev.type === 'session.output_transcript.delta') {
@@ -1039,8 +1051,9 @@ export async function askCharacterViaTextFallback(params: {
     const started = await courtEngine.startOrGetPreTrialInterview(caseId, characterId);
     interviewId = started.interviewId;
     casePublic = started.caseState;
-  } else if (casePublic.activeWitnessId !== characterId) {
-    throw new Error(`Call ${profile.fullName} to the Witness Box before questioning in court.`);
+  } else {
+    const { assertPlayerTurnForWitnessExamination } = await import('../court-engine/state-machine.js');
+    assertPlayerTurnForWitnessExamination(casePublic, characterId);
   }
 
   let knowledge = await truthVault.getSinglePersonaKnowledge(caseId, characterId);
@@ -1063,6 +1076,14 @@ export async function askCharacterViaTextFallback(params: {
         new Set([...st.confrontedWithEvidenceIds, ex.evidenceId])
       ),
     }));
+    if (isTrialExam) {
+      casePublic = await courtEngine.recordExhibitShownToWitnessInCourt({
+        caseId,
+        actorSide: casePublic.playerRole,
+        witnessId: characterId,
+        evidenceId: ex.evidenceId,
+      });
+    }
   }
 
   // Capture chronological multi-turn Q&A history BEFORE appending the new question so the current question isn't duplicated
@@ -1078,7 +1099,10 @@ export async function askCharacterViaTextFallback(params: {
       .filter((i) => i.characterId === characterId)
       .flatMap((i) => i.utterances),
     ...casePublic.courtTranscript.filter(
-      (u) => u.speakerId === characterId || u.speakerRole === 'PLAYER_COUNSEL'
+      (u) =>
+        u.speakerId === characterId ||
+        u.speakerRole === 'PLAYER_COUNSEL' ||
+        u.speakerRole === 'OPPOSING_COUNSEL'
     ),
   ];
 
@@ -1088,6 +1112,7 @@ export async function askCharacterViaTextFallback(params: {
     knowledge,
     contextMode: isPrep ? 'PRE_TRIAL_INTERVIEW' : 'COURT_EXAMINATION',
     examinationType: casePublic.activeExaminationMode,
+    questioningSide: casePublic.playerRole,
     shownExhibits,
     ownPriorRecordedUtterances: priorOwnUtterances,
     outputModality: 'TEXT_INTERVIEW',
@@ -1198,7 +1223,7 @@ export async function askCharacterViaTextFallback(params: {
         max_completion_tokens: 1250,
         messages: [
           { role: 'system', content: liveFrontendInstructions },
-          ...historyBeforeTurn.slice(-20),
+          ...historyBeforeTurn.slice(-160),
           { role: 'user', content: formattedUserPrompt },
         ],
       });
