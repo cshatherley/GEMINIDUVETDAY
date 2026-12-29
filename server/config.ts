@@ -53,7 +53,48 @@ export function getProviderKey(
   return runtimeVaultKeys[name] || process.env[`TRS_${name}`] || process.env[name] || undefined;
 }
 
-import type { CharacterPublicProfile, VoiceReasoningEngine } from '../src/shared/types.js';
+import type {
+  CharacterPublicProfile,
+  ThinkingProvider,
+  VoiceReasoningEngine,
+} from '../src/shared/types.js';
+
+let runtimeAdminThinkingProvider: ThinkingProvider =
+  process.env.DEFAULT_THINKING_PROVIDER === 'CLAUDE' ? 'CLAUDE' : 'GPT';
+
+let runtimeDailySpendLimitUsd = Number(process.env.DAILY_SPEND_LIMIT_USD || 10.0);
+
+export function getAdminThinkingProvider(): ThinkingProvider {
+  return runtimeAdminThinkingProvider;
+}
+
+export function setAdminThinkingProvider(provider: ThinkingProvider): void {
+  runtimeAdminThinkingProvider = provider === 'CLAUDE' ? 'CLAUDE' : 'GPT';
+}
+
+export function getDailySpendLimitUsd(): number {
+  return runtimeDailySpendLimitUsd;
+}
+
+export function setDailySpendLimitUsd(limitUsd: number): void {
+  if (Number.isFinite(limitUsd) && limitUsd >= 0.25) {
+    runtimeDailySpendLimitUsd = Number(limitUsd.toFixed(2));
+  }
+}
+
+/**
+ * Hard Per-Case Provider Lock:
+ * - A case or Umpire compilation job stays permanently on the `thinkingProvider` it started with.
+ * - Pre-existing cases created before `thinkingProvider` existed (e.g. finished R v. Marchbank)
+ *   default deterministically to `'CLAUDE'` so historical records never change provider mid-flight.
+ */
+export function resolveCaseThinkingProvider(record?: {
+  thinkingProvider?: ThinkingProvider | null;
+} | null): ThinkingProvider {
+  if (record?.thinkingProvider === 'GPT') return 'GPT';
+  if (record?.thinkingProvider === 'CLAUDE') return 'CLAUDE';
+  return 'CLAUDE';
+}
 
 export const SERVER_CONFIG = {
   port: Number(process.env.PORT || 8080),
@@ -65,38 +106,40 @@ export const SERVER_CONFIG = {
   // Optional personal passcode gate (protects paid API credits when set)
   accessPasscode: process.env.ACCESS_PASSCODE || '',
 
-  // Pinned Verified Models (Mandatory Provider Separation: Judge = Anthropic ONLY)
+  // Pinned Verified Models (Admin-selectable Claude or GPT thinking brain + Fish Audio voice layer)
   models: {
-    // OpenAI Live Voice (Section 8: Pinned strictly to gpt-live-1.1, low eagerness)
+    // OpenAI Live Voice (Legacy direct voice alternative)
     liveVoiceModel: 'gpt-live-1.1' as const,
     liveSpeechEagerness: 'low' as const,
 
-    // Fish Audio Live 3 Full-Duplex Voice & Transcription (`$1.00/hr` Duplex, `$0.06/hr` STT)
+    // Fish Audio Live 3 Full-Duplex Voice & Transcription (`$1.00/hr` Duplex, `$0.06/hr` STT) — unchanged across both Claude & GPT!
     fishLiveModel: 'live-3' as const,
     fishTranscribeModel: 'transcribe-2-pro' as const,
     fishTtsModel: 's3-pro' as const,
 
-    // Claude Non-Judge Character, Referee, Opposing Counsel & Umpire Models
-    // (Strictly isolated from Blind Judge session — zero shared history, state, or Truth Vault access)
+    // Claude Thinking Models (`CLAUDE` mode)
     claudeCharacterFastModel: process.env.CLAUDE_CHARACTER_MODEL || 'claude-haiku-5-5',
     claudeUmpireArchitectModel: process.env.CLAUDE_ARCHITECT_MODEL || 'claude-sonnet-5-6',
+    judgeAnthropicModel: process.env.JUDGE_ANTHROPIC_MODEL || 'claude-sonnet-5-6',
 
-    // OpenAI Umpire Case Construction & Validation (Selectable alternative)
-    umpireArchitectModel: process.env.UMPIRE_MODEL || 'gpt-5.4',
-    umpireFastModel: process.env.UMPIRE_FAST_MODEL || 'gpt-5.4-mini',
+    // Official December 2026 GPT-6 Thinking Models (`GPT` mode — https://platform.openai.com/docs/models)
+    // - Strong (`gpt-6.2-sol`): $2/$10 per MTok ($0.10/MTok cached read at 0.05x) — Judge, Referee/Mentor, Case Creation, Opposing Speeches
+    // - Fast (`gpt-6.1-terra`): $1/$5 per MTok ($0.05/MTok cached read at 0.05x, reasoning: 'none') — Live Witnesses & fast examination turns
+    gptStrongModel: process.env.GPT_STRONG_MODEL || 'gpt-6.2-sol',
+    gptFastWitnessModel: process.env.GPT_FAST_WITNESS_MODEL || 'gpt-6.1-terra',
+    judgeGptModel: process.env.JUDGE_GPT_MODEL || 'gpt-6.2-sol',
 
-    // OpenAI Referee & Independent Opposing Counsel (Selectable alternative)
-    refereeModel: process.env.REFEREE_MODEL || 'gpt-5.4-mini',
-    opposingCounselModel: process.env.OPPOSING_COUNSEL_MODEL || 'gpt-5.4',
+    // Legacy alias bindings mapped to official GPT-6 models
+    umpireArchitectModel: process.env.UMPIRE_MODEL || 'gpt-6.2-sol',
+    umpireFastModel: process.env.UMPIRE_FAST_MODEL || 'gpt-6.1-terra',
+    refereeModel: process.env.REFEREE_MODEL || 'gpt-6.2-sol',
+    opposingCounselModel: process.env.OPPOSING_COUNSEL_MODEL || 'gpt-6.2-sol',
 
     // OpenAI Case-Specific Exhibit & Portrait Image Generation
     imageModel: process.env.IMAGE_MODEL || 'gpt-image-2.6-flare',
 
     // OpenAI Verbatim Audio Transcription Fallback
     transcribeModel: 'gpt-4o-transcribe' as const,
-
-    // Anthropic Blind Judge (Section 4.A: MANDATORY PROVIDER SEPARATION — NEVER OpenAI!)
-    judgeAnthropicModel: process.env.JUDGE_ANTHROPIC_MODEL || 'claude-sonnet-5-6',
 
     // Qwen Auxiliary Critic (Optional independent validation critic)
     qwenBaseUrl:
@@ -106,6 +149,7 @@ export const SERVER_CONFIG = {
 
   // Cost & Rate Guardrails
   limits: {
+    defaultDailySpendLimitUsd: Number(process.env.DAILY_SPEND_LIMIT_USD || 10.0),
     maxCompilationSpendUsd: Number(process.env.MAX_COMPILATION_SPEND_USD || 2.5),
     maxVoiceMinutesPerSession: Number(process.env.MAX_VOICE_MINUTES_PER_SESSION || 45),
     maxAvatarMinutesPerSession: Number(process.env.MAX_AVATAR_MINUTES_PER_SESSION || 15),
