@@ -10,6 +10,7 @@
 import crypto from 'node:crypto';
 import {
   getJudicialFormsOfAddress,
+  sanitizePlayerSubmittedText,
   stripAllStageDirections,
 } from '../../../src/shared/completion-utils.js';
 import type {
@@ -443,6 +444,7 @@ export function createCourtEngine(baseDir?: string) {
           curr.dossier.some((d) => d.evidenceId === eid)
         );
 
+        const isPlayer = params.speakerRole === 'PLAYER_COUNSEL';
         const utterance: TranscriptUtterance = {
           utteranceId: `utt_${crypto.randomBytes(6).toString('hex')}`,
           sequenceNumber: nextSeq(interview.utterances),
@@ -451,7 +453,10 @@ export function createCourtEngine(baseDir?: string) {
           speakerId: params.speakerId,
           speakerName: params.speakerName,
           speakerRole: params.speakerRole,
-          text: stripAllStageDirections(params.text),
+          text: isPlayer
+            ? sanitizePlayerSubmittedText(params.text)
+            : stripAllStageDirections(params.text),
+          ...(isPlayer ? { rawSubmittedText: params.text.trim() } : {}),
           referencedEvidenceIds: validRefs,
           struckFromRecord: false,
           isAdvocacyOnly: false,
@@ -1072,6 +1077,7 @@ export function createCourtEngine(baseDir?: string) {
       speakerName: string;
       speakerRole: TranscriptUtterance['speakerRole'];
       text: string;
+      originalSttText?: string;
       spokenAudioUrl?: string;
       referencedEvidenceIds?: string[];
       isAdvocacyOnly: boolean;
@@ -1086,13 +1092,18 @@ export function createCourtEngine(baseDir?: string) {
         const validRefs = (params.referencedEvidenceIds || []).filter((eid) =>
           curr.dossier.some((d) => d.evidenceId === eid)
         );
-        const cleanedText = stripAllStageDirections(params.text);
+        const isPlayer = params.speakerRole === 'PLAYER_COUNSEL';
+        const rawTrimmed = params.text.trim();
+        const cleanedText = isPlayer
+          ? sanitizePlayerSubmittedText(params.text)
+          : stripAllStageDirections(params.text);
 
-        // Item #2 & #42: Upsert in-place if Player Counsel is updating their Opening or Closing speech before Verdict!
+        // Item #2, #42 & Review Point 7: Upsert in-place if Player Counsel is updating their Opening or Closing speech before Verdict.
+        // Once Opposing Counsel has ALREADY delivered a subsequent reply in this stage, allow mishearing corrections ONLY!
         if (
           params.isAdvocacyOnly &&
           !params.isProceduralWrapUp &&
-          params.speakerRole === 'PLAYER_COUNSEL' &&
+          isPlayer &&
           (curr.currentStage === 'TRIAL_OPENING' || curr.currentStage === 'TRIAL_CLOSING')
         ) {
           const existingSpeech = [...curr.courtTranscript]
@@ -1105,19 +1116,45 @@ export function createCourtEngine(baseDir?: string) {
                 !u.struckFromRecord
             );
           if (existingSpeech) {
-            if (!existingSpeech.originalSttText && existingSpeech.text !== cleanedText) {
-              existingSpeech.originalSttText = existingSpeech.text;
+            const opponentHasRepliedAfter = curr.courtTranscript.some(
+              (u) =>
+                u.stage === curr.currentStage &&
+                u.speakerRole === 'OPPOSING_COUNSEL' &&
+                u.isAdvocacyOnly &&
+                !u.struckFromRecord &&
+                u.sequenceNumber > existingSpeech.sequenceNumber
+            );
+            if (opponentHasRepliedAfter) {
+              const baseline = existingSpeech.originalSttText || existingSpeech.text;
+              const check = isPermissibleSttCorrection(baseline, cleanedText);
+              if (!check.allowed) {
+                throw new LegalRuleError(
+                  'CLOSING_LOCKED_AFTER_OPPONENT_REPLY',
+                  'Opposing counsel has already delivered their reply speech. Only speech-recognition mishearing corrections are permitted now.',
+                  409
+                );
+              }
+            }
+
+            if (!existingSpeech.originalSttText) {
+              if (params.originalSttText?.trim()) {
+                existingSpeech.originalSttText = params.originalSttText.trim();
+              } else if (existingSpeech.text !== cleanedText) {
+                existingSpeech.originalSttText = existingSpeech.text;
+              }
             }
             if (existingSpeech.text !== cleanedText) {
               existingSpeech.sttCorrected = true;
             }
             existingSpeech.text = cleanedText;
+            existingSpeech.rawSubmittedText = rawTrimmed;
             if (params.spokenAudioUrl) {
               existingSpeech.spokenAudioUrl = params.spokenAudioUrl;
             }
             if (curr.currentStage === 'TRIAL_CLOSING') {
               curr.closingDeliveredByPlayer = true;
               curr.playerClosingTranscript = cleanedText;
+              curr.rawPlayerClosingSubmitted = rawTrimmed;
             } else {
               curr.openingDeliveredByPlayer = true;
             }
@@ -1135,6 +1172,10 @@ export function createCourtEngine(baseDir?: string) {
           speakerName: params.speakerName,
           speakerRole: params.speakerRole,
           text: cleanedText,
+          ...(isPlayer ? { rawSubmittedText: rawTrimmed } : {}),
+          ...(params.originalSttText?.trim()
+            ? { originalSttText: params.originalSttText.trim() }
+            : {}),
           ...(params.spokenAudioUrl ? { spokenAudioUrl: params.spokenAudioUrl } : {}),
           referencedEvidenceIds: validRefs,
           struckFromRecord: false,
@@ -1212,6 +1253,7 @@ export function createCourtEngine(baseDir?: string) {
           if (params.speakerRole === 'PLAYER_COUNSEL') {
             curr.closingDeliveredByPlayer = true;
             curr.playerClosingTranscript = utterance.text;
+            curr.rawPlayerClosingSubmitted = rawTrimmed;
           }
           if (params.speakerRole === 'OPPOSING_COUNSEL') {
             curr.closingDeliveredByOpponent = true;
@@ -1255,9 +1297,8 @@ export function createCourtEngine(baseDir?: string) {
 
     /**
      * Correct material STT mishearings without altering substantive witness-examination content.
-     * Item #2: For Player Opening / Closing advocacy speeches before verdict lock, full corrected
-     * transcripts (including restoring dropped STT sentences) are always accepted so the Judge
-     * receives Counsel's exact corrected speech.
+     * Review Point 7: Once Opposing Counsel has replied to an Opening or Closing speech,
+     * enforce strict mishearing bounds (no wholesale replacement after hearing the reply!).
      */
     async correctTranscriptSttError(params: {
       caseId: string;
@@ -1284,8 +1325,9 @@ export function createCourtEngine(baseDir?: string) {
           );
         }
 
-        const nextTrimmed = params.correctedText.trim();
-        if (!nextTrimmed) {
+        const rawTrimmed = params.correctedText.trim();
+        const nextCleaned = sanitizePlayerSubmittedText(params.correctedText);
+        if (!nextCleaned) {
           throw new LegalRuleError('EMPTY_CORRECTION', 'Corrected speech text cannot be empty.');
         }
 
@@ -1293,23 +1335,41 @@ export function createCourtEngine(baseDir?: string) {
           utt.isAdvocacyOnly &&
           (utt.stage === 'TRIAL_OPENING' || utt.stage === 'TRIAL_CLOSING');
 
+        const opponentHasRepliedAfter =
+          isAdvocacyMonologue &&
+          curr.courtTranscript.some(
+            (u) =>
+              u.stage === utt.stage &&
+              u.speakerRole === 'OPPOSING_COUNSEL' &&
+              u.isAdvocacyOnly &&
+              !u.struckFromRecord &&
+              u.sequenceNumber > utt.sequenceNumber
+          );
+
         const baseline = utt.originalSttText || utt.text;
-        if (!isAdvocacyMonologue) {
-          const check = isPermissibleSttCorrection(baseline, nextTrimmed);
+        if (!isAdvocacyMonologue || opponentHasRepliedAfter) {
+          const check = isPermissibleSttCorrection(baseline, nextCleaned);
           if (!check.allowed) {
-            throw new LegalRuleError('STT_EDIT_EXCEEDS_BOUNDS', check.reason || 'Correction rejected.');
+            throw new LegalRuleError(
+              opponentHasRepliedAfter
+                ? 'CLOSING_LOCKED_AFTER_OPPONENT_REPLY'
+                : 'STT_EDIT_EXCEEDS_BOUNDS',
+              opponentHasRepliedAfter
+                ? 'Opposing counsel has already delivered their reply speech. Only speech-recognition mishearing corrections are permitted now.'
+                : check.reason || 'Correction rejected.',
+              opponentHasRepliedAfter ? 409 : 400
+            );
           }
         } else {
-          // For Opening/Closing speeches, allow restoring dropped STT sentences and fixing multiple misheard
-          // proper names/numbers while still rejecting a completely unrelated wholesale rewrite (M1.5).
-          const strictCheck = isPermissibleSttCorrection(baseline, nextTrimmed);
+          // Before opponent reply, allow restoring dropped STT sentences while rejecting unrelated rewrites (M1.5).
+          const strictCheck = isPermissibleSttCorrection(baseline, nextCleaned);
           if (!strictCheck.allowed) {
             const baseWords = new Set(
               (baseline.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(
                 (w) => !['the', 'and', 'for', 'that', 'with', 'this', 'from'].includes(w)
               )
             );
-            const nextWords = (nextTrimmed.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(
+            const nextWords = (nextCleaned.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(
               (w) => !['the', 'and', 'for', 'that', 'with', 'this', 'from'].includes(w)
             );
             let shared = 0;
@@ -1329,11 +1389,13 @@ export function createCourtEngine(baseDir?: string) {
         if (!utt.originalSttText) {
           utt.originalSttText = utt.text;
         }
-        utt.text = nextTrimmed;
+        utt.text = nextCleaned;
+        utt.rawSubmittedText = rawTrimmed;
         utt.sttCorrected = true;
 
         if (utt.stage === 'TRIAL_CLOSING' && utt.isAdvocacyOnly) {
           curr.playerClosingTranscript = utt.text;
+          curr.rawPlayerClosingSubmitted = rawTrimmed;
         }
         curr.updatedAt = new Date().toISOString();
         return { next: curr, result: curr };
@@ -1823,7 +1885,11 @@ export function createCourtEngine(baseDir?: string) {
       const existingLocked = await lockedVerdictRepo.get(caseId);
       if (existingLocked) {
         const currCase = await requireOwnedCase(caseId);
-        return { caseState: currCase, lockedVerdict: existingLocked };
+        // Preserve any spokenAudioUrl already synthesized onto currCase.verdict
+        const effectiveVerdict: VerdictLockedPublic = currCase.verdict?.spokenAudioUrl
+          ? { ...existingLocked, spokenAudioUrl: currCase.verdict.spokenAudioUrl }
+          : existingLocked;
+        return { caseState: currCase, lockedVerdict: effectiveVerdict };
       }
 
       await lockedVerdictRepo.put(caseId, verdict);
@@ -1849,6 +1915,33 @@ export function createCourtEngine(baseDir?: string) {
       });
 
       return { caseState: updatedCase, lockedVerdict: verdict };
+    },
+
+    /**
+     * Review Point 3: Attaches synthesized narration audio URL onto an already-locked Verdict
+     * WITHOUT touching `verdicts_locked` or altering a single character of the written judgment,
+     * outcome, reasons, or record hash.
+     */
+    async attachVerdictSpokenAudio(
+      caseId: string,
+      spokenAudioUrl: string
+    ): Promise<{ caseState: CasePublic; lockedVerdict: VerdictLockedPublic }> {
+      const updatedCase = await casesRepo.transact(caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${caseId} not found.`);
+        if (!curr.verdict || !curr.verdict.immutableLock) {
+          throw new LegalRuleError('VERDICT_NOT_LOCKED', 'Cannot attach verdict audio before verdict is locked.');
+        }
+        curr.verdict = {
+          ...curr.verdict,
+          spokenAudioUrl,
+        };
+        curr.updatedAt = new Date().toISOString();
+        return { next: curr, result: curr };
+      });
+      return {
+        caseState: updatedCase,
+        lockedVerdict: updatedCase.verdict!,
+      };
     },
   };
 }

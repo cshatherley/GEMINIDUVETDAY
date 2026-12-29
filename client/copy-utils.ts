@@ -15,7 +15,10 @@
  *    roleplay `*stage directions*` from spoken testimony without altering underlying text.
  */
 
-import { stripAllStageDirections } from '../src/shared/completion-utils.js';
+import {
+  sanitizePlayerSubmittedText,
+  stripAllStageDirections,
+} from '../src/shared/completion-utils.js';
 import { STAGE_LABELS, type AdvocateRole } from '../src/shared/rules.js';
 import type {
   CasePublic,
@@ -42,10 +45,13 @@ function escHtml(s: string | number | undefined | null): string {
  * - Neutral experts read "Expert witness — called by the Crown" (or Defence).
  */
 export function formatCastRoleDisplay(
-  member: { courtRole: CharacterCourtRole | string; calledBy?: AdvocateRole | 'COURT' },
+  member: {
+    courtRole: CharacterCourtRole | string;
+    calledBy?: AdvocateRole | 'COURT' | 'NONE';
+  },
   caseData?: Pick<CasePublic, 'opposingRole' | 'playerRole'> | null
 ): string {
-  const sideLabel = (s?: AdvocateRole | 'COURT') =>
+  const sideLabel = (s?: AdvocateRole | 'COURT' | 'NONE') =>
     s === 'DEFENCE' ? 'Defence' : s === 'COURT' ? 'Court' : 'Crown';
 
   switch (member.courtRole) {
@@ -71,10 +77,15 @@ export function formatCastRoleDisplay(
 }
 
 /**
- * Item #12: Renders an utterance safely as HTML with physical `*stage directions*` removed.
+ * Item #12 & Review Point 1: Renders an utterance safely as HTML.
+ * - Never deletes words from player-submitted utterances (`sanitizePlayerSubmittedText` strips `*` only).
+ * - Removes physical `*stage directions*` from AI utterances while preserving `**bold**` and `*emphasis*`.
  */
-export function renderFormattedUtteranceHtml(rawText: string): string {
-  const cleaned = stripAllStageDirections(String(rawText ?? ''));
+export function renderFormattedUtteranceHtml(rawText: string, speakerRole?: string): string {
+  const cleaned =
+    speakerRole === 'PLAYER_COUNSEL'
+      ? sanitizePlayerSubmittedText(String(rawText ?? ''))
+      : stripAllStageDirections(String(rawText ?? ''));
   if (!cleaned) return '';
   return escHtml(cleaned).replace(/\n/g, '<br/>');
 }

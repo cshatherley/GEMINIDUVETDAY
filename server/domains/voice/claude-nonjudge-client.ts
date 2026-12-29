@@ -12,6 +12,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { DuplexTextRules } from 'fish-audio';
 import {
+  isGenuineStageDirectionSpan,
   isStructurallyCompleteProse,
   mergeContinuationWithoutDuplication,
   stripAllStageDirections,
@@ -44,21 +45,22 @@ function extractJsonObject<T>(rawText: string): T {
 
 /**
  * Removes physical stage directions enclosed in asterisks (`*...*`) from spoken and written output
- * while collapsing leftover double whitespace cleanly, so gestures/actions are NEVER rendered or spoken.
+ * while unwrapping `**bold**` and `*emphasis*` so words/figures are NEVER deleted.
  */
 export function stripStageDirectionsForSpeech(text: string): string {
   return stripAllStageDirections(text).replace(/\n+/g, ' ').trim();
 }
 
 /**
- * Stateful streaming filter that strips `*stage directions*` across arbitrary LLM token delta
- * boundaries so partial asterisk spans can NEVER leak into live Fish Live 3 `replyText` chunks.
+ * Stateful streaming filter that strips genuine `*stage directions*` across arbitrary LLM token
+ * delta boundaries while unwrapping `**bold**` and `*emphasis*` so words/timestamps are NEVER lost.
  */
 export function createStreamingStageDirectionStripper(): {
   pushDelta: (delta: string) => string;
   flushRemainder: () => string;
 } {
-  let insideAsterisk = false;
+  let mode: 'NORMAL' | 'PENDING_OPEN_STAR' | 'SINGLE_SPAN' | 'BOLD_SPAN' | 'PENDING_CLOSE_BOLD' =
+    'NORMAL';
   let bufferedInside = '';
 
   return {
@@ -66,41 +68,71 @@ export function createStreamingStageDirectionStripper(): {
       let out = '';
       for (let i = 0; i < delta.length; i += 1) {
         const ch = delta[i]!;
-        if (ch === '*') {
-          if (insideAsterisk) {
-            // Closing asterisk — drop the buffered stage direction and emit a clean space if needed
-            insideAsterisk = false;
-            bufferedInside = '';
-            if (out.length > 0 && !/\s$/.test(out)) {
-              out += ' ';
-            }
+        if (mode === 'NORMAL') {
+          if (ch === '*') {
+            mode = 'PENDING_OPEN_STAR';
           } else {
-            insideAsterisk = true;
-            bufferedInside = '';
+            out += ch;
           }
-        } else if (insideAsterisk) {
-          bufferedInside += ch;
-          // Safety escape: if an unclosed literal '*' exceeds 280 chars or hits a newline without closing,
-          // drop a single-line stage cue at newline or flush if clearly non-stage text
-          if (ch === '\n' && bufferedInside.length > 3) {
-            insideAsterisk = false;
-            bufferedInside = '';
-          } else if (bufferedInside.length > 300) {
-            out += bufferedInside;
-            insideAsterisk = false;
-            bufferedInside = '';
+        } else if (mode === 'PENDING_OPEN_STAR') {
+          if (ch === '*') {
+            // '**' opens bold — emit words directly without dropping anything!
+            mode = 'BOLD_SPAN';
+          } else {
+            mode = 'SINGLE_SPAN';
+            bufferedInside = ch;
           }
-        } else {
-          out += ch;
+        } else if (mode === 'BOLD_SPAN') {
+          if (ch === '*') {
+            mode = 'PENDING_CLOSE_BOLD';
+          } else {
+            out += ch;
+          }
+        } else if (mode === 'PENDING_CLOSE_BOLD') {
+          if (ch === '*') {
+            mode = 'NORMAL';
+          } else {
+            // Single '*' inside bold or end of triple-star: emit non-star char and resume
+            out += ch;
+            mode = 'NORMAL';
+          }
+        } else if (mode === 'SINGLE_SPAN') {
+          if (ch === '*') {
+            if (isGenuineStageDirectionSpan(bufferedInside)) {
+              if (out.length > 0 && !/\s$/.test(out)) {
+                out += ' ';
+              }
+            } else {
+              out += bufferedInside;
+            }
+            bufferedInside = '';
+            mode = 'NORMAL';
+          } else {
+            bufferedInside += ch;
+            if (ch === '\n') {
+              if (!isGenuineStageDirectionSpan(bufferedInside)) {
+                out += bufferedInside;
+              }
+              bufferedInside = '';
+              mode = 'NORMAL';
+            } else if (bufferedInside.length > 300) {
+              out += bufferedInside;
+              bufferedInside = '';
+              mode = 'NORMAL';
+            }
+          }
         }
       }
       return out.replace(/[ \t]{2,}/g, ' ');
     },
     flushRemainder(): string {
-      // If stream ended while inside an unclosed `*stage direction`, discard the trailing action cue
-      insideAsterisk = false;
+      let tail = '';
+      if (mode === 'SINGLE_SPAN' && bufferedInside && !isGenuineStageDirectionSpan(bufferedInside)) {
+        tail = bufferedInside;
+      }
+      mode = 'NORMAL';
       bufferedInside = '';
-      return '';
+      return tail;
     },
   };
 }
@@ -204,7 +236,11 @@ export async function streamClaudeDuplexWitnessReply(params: {
     }
   }
 
-  stageStripper.flushRemainder();
+  const flushedTail = stageStripper.flushRemainder();
+  if (flushedTail) {
+    fullSpokenText += flushedTail;
+    pendingClause += flushedTail;
+  }
 
   let totalInTok = 0;
   let totalOutTok = 0;
@@ -221,13 +257,12 @@ export async function streamClaudeDuplexWitnessReply(params: {
     }
   }
 
-  // Item #1 & #40: If a reply hit max_tokens or stopped mid-sentence/mid-word, seamlessly recover
-  // the missing tail without duplicating already-streamed words!
+  // Review Point 2: Continue ONLY on max_tokens or clearly unfinished text (never alter finished answers!)
   for (
     let attempt = 0;
     attempt < 2 &&
     !params.abortSignal.aborted &&
-    fullSpokenText.trim().length > 12 &&
+    fullSpokenText.trim().length > 0 &&
     (hitMaxTokens || !isStructurallyCompleteProse(fullSpokenText));
     attempt += 1
   ) {
@@ -245,7 +280,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
             {
               role: 'user',
               content:
-                '[SYSTEM CONTINUATION: Your previous spoken reply cut off before completion. Output ONLY the exact remaining characters/words from the cut point so the answer finishes naturally in character, with ZERO repetition of prior words and NO stage directions.]',
+                '[SYSTEM CONTINUATION: Your previous spoken reply cut off mid-sentence before completion. Output ONLY the exact remaining characters/words from the cut point so the current unfinished sentence concludes naturally, with ZERO extra sentences, ZERO repetition, and NO stage directions.]',
             },
           ],
         },
@@ -269,6 +304,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
         pendingClause += newlyAddedSuffix;
       }
     } catch {
+      // Never lose the witness turn if continuation recovery fails
       break;
     }
   }
@@ -296,8 +332,9 @@ export async function streamClaudeDuplexWitnessReply(params: {
 
 /**
  * Multi-turn Character Text Interview / Examination Completion (`claude-haiku-5-5`).
- * Strips `*stage directions*` (`#12`) and guarantees complete answers across multi-part questions
- * with bounded non-duplicating continuation recovery (`#1` & `#40`).
+ * Strips genuine `*stage directions*` (`#12`) while preserving bold/emphasis (`Review Point 1`),
+ * never appends extra text to finished sentences (`Review Point 2`), and never loses the witness
+ * turn if continuation recovery fails (`Review Point 2`).
  */
 export async function generateCompleteCharacterTextReply(params: {
   caseId: string;
@@ -337,34 +374,39 @@ export async function generateCompleteCharacterTextReply(params: {
   for (
     let attempt = 0;
     attempt < 2 &&
-    outText.length > 8 &&
+    outText.length > 0 &&
     (hitMax || !isStructurallyCompleteProse(outText));
     attempt += 1
   ) {
-    const cont = await client.messages.create({
-      model: SERVER_CONFIG.models.claudeCharacterFastModel,
-      max_tokens: 600,
-      thinking: { type: 'disabled' },
-      system: params.systemPrompt,
-      messages: [
-        ...messages,
-        { role: 'assistant', content: outText },
-        {
-          role: 'user',
-          content:
-            '[SYSTEM CONTINUATION: Your previous answer cut off before completion. Output ONLY the remaining words from the exact cut point so every sentence finishes naturally in character, with ZERO repetition and NO stage directions.]',
-        },
-      ],
-    });
-    inTok += cont.usage?.input_tokens ?? 0;
-    outTok += cont.usage?.output_tokens ?? 0;
-    hitMax = cont.stop_reason === 'max_tokens';
-    const contBlock = cont.content.find((b) => b.type === 'text');
-    const tail = stripAllStageDirections(
-      contBlock && contBlock.type === 'text' ? contBlock.text : ''
-    );
-    if (!tail) break;
-    outText = mergeContinuationWithoutDuplication(outText, tail);
+    try {
+      const cont = await client.messages.create({
+        model: SERVER_CONFIG.models.claudeCharacterFastModel,
+        max_tokens: 600,
+        thinking: { type: 'disabled' },
+        system: params.systemPrompt,
+        messages: [
+          ...messages,
+          { role: 'assistant', content: outText },
+          {
+            role: 'user',
+            content:
+              '[SYSTEM CONTINUATION: Your previous answer cut off mid-sentence before completion. Output ONLY the exact remaining words from the cut point so the unfinished sentence finishes naturally in character, with ZERO extra sentences, ZERO repetition, and NO stage directions.]',
+          },
+        ],
+      });
+      inTok += cont.usage?.input_tokens ?? 0;
+      outTok += cont.usage?.output_tokens ?? 0;
+      hitMax = cont.stop_reason === 'max_tokens';
+      const contBlock = cont.content.find((b) => b.type === 'text');
+      const tail = stripAllStageDirections(
+        contBlock && contBlock.type === 'text' ? contBlock.text : ''
+      );
+      if (!tail) break;
+      outText = mergeContinuationWithoutDuplication(outText, tail);
+    } catch {
+      // Review Point 2: If recovery fails, don't lose the witness turn!
+      break;
+    }
   }
 
   await recordProviderUsage({
@@ -378,10 +420,8 @@ export async function generateCompleteCharacterTextReply(params: {
     latencyMs: Date.now() - startMs,
   });
 
-  if (!isStructurallyCompleteProse(outText)) {
-    throw new LlmOutputTruncatedError(
-      'Character response remained incomplete after continuation recovery.'
-    );
+  if (!outText.trim()) {
+    throw new LlmOutputTruncatedError('Character response was empty.');
   }
 
   return outText;
@@ -389,9 +429,6 @@ export async function generateCompleteCharacterTextReply(params: {
 
 /**
  * Stateless Non-Judge Claude Text Completion (`claude-haiku-5-5` fast advocacy / referee turns).
- * Enforces Completion Integrity (`#1` & `#40`): detects `stop_reason === 'max_tokens'` and mid-word /
- * mid-sentence cut-offs, recovers the exact missing continuation without duplication, strips stage
- * directions (`#12`), and refuses to silently return a truncated speech.
  */
 export async function callClaudeNonJudgeText(params: {
   caseId?: string;
@@ -423,39 +460,45 @@ export async function callClaudeNonJudgeText(params: {
   let inTok = resp.usage?.input_tokens ?? 0;
   let outTok = resp.usage?.output_tokens ?? 0;
   let hitMax = resp.stop_reason === 'max_tokens';
+  let recoveryErrored = false;
 
   for (
     let attempt = 0;
     attempt < 2 &&
     !params.allowIncompleteFragment &&
-    outText.length > 8 &&
+    outText.length > 0 &&
     (hitMax || !isStructurallyCompleteProse(outText));
     attempt += 1
   ) {
-    const cont = await client.messages.create({
-      model: SERVER_CONFIG.models.claudeCharacterFastModel,
-      max_tokens: 1000,
-      thinking: { type: 'disabled' },
-      system: params.systemPrompt,
-      messages: [
-        { role: 'user', content: params.userPrompt },
-        { role: 'assistant', content: outText },
-        {
-          role: 'user',
-          content:
-            '[SYSTEM CONTINUATION: Your speech or response cut off mid-word or mid-sentence. Output ONLY the remaining characters/words starting from the exact cut point to conclude naturally, with ZERO repetition of prior paragraphs and NO stage directions.]',
-        },
-      ],
-    });
-    inTok += cont.usage?.input_tokens ?? 0;
-    outTok += cont.usage?.output_tokens ?? 0;
-    hitMax = cont.stop_reason === 'max_tokens';
-    const contBlock = cont.content.find((b) => b.type === 'text');
-    const tail = stripAllStageDirections(
-      contBlock && contBlock.type === 'text' ? contBlock.text : ''
-    );
-    if (!tail) break;
-    outText = mergeContinuationWithoutDuplication(outText, tail);
+    try {
+      const cont = await client.messages.create({
+        model: SERVER_CONFIG.models.claudeCharacterFastModel,
+        max_tokens: 1000,
+        thinking: { type: 'disabled' },
+        system: params.systemPrompt,
+        messages: [
+          { role: 'user', content: params.userPrompt },
+          { role: 'assistant', content: outText },
+          {
+            role: 'user',
+            content:
+              '[SYSTEM CONTINUATION: Your speech or response cut off mid-word or mid-sentence. Output ONLY the remaining characters/words starting from the exact cut point to conclude naturally, with ZERO repetition of prior paragraphs and NO stage directions.]',
+          },
+        ],
+      });
+      inTok += cont.usage?.input_tokens ?? 0;
+      outTok += cont.usage?.output_tokens ?? 0;
+      hitMax = cont.stop_reason === 'max_tokens';
+      const contBlock = cont.content.find((b) => b.type === 'text');
+      const tail = stripAllStageDirections(
+        contBlock && contBlock.type === 'text' ? contBlock.text : ''
+      );
+      if (!tail) break;
+      outText = mergeContinuationWithoutDuplication(outText, tail);
+    } catch {
+      recoveryErrored = true;
+      break;
+    }
   }
 
   await recordProviderUsage({
@@ -469,7 +512,11 @@ export async function callClaudeNonJudgeText(params: {
     latencyMs: Date.now() - startMs,
   });
 
-  if (!params.allowIncompleteFragment && !isStructurallyCompleteProse(outText)) {
+  if (
+    !params.allowIncompleteFragment &&
+    !recoveryErrored &&
+    !isStructurallyCompleteProse(outText)
+  ) {
     throw new LlmOutputTruncatedError(
       `Incomplete text generation for ${params.operation} after continuation recovery.`
     );

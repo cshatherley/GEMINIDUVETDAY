@@ -38,6 +38,7 @@ import {
 } from '../server/domains/opposition/opposing-counsel.js';
 import {
   buildCaseSttKeyterms,
+  detectPotentialSpeechMishearings,
   encodeMonoPcm16ToWav,
   normalizeBritishCourtroomTranscript,
   splitWavBufferAtSilenceValleys,
@@ -48,6 +49,7 @@ import {
 } from '../client/copy-utils.js';
 import { describeExhibitCourtStatus } from '../client/interview-scratchpad-ui.js';
 import { buildQaOnlyTestCaseBundle } from '../server/domains/umpire/qa-fixtures.js';
+import { buildInventedMunicipalTenderCase } from './fixtures/invented-trial-fixtures.js';
 
 async function createIsolatedTestEnv(prefix: string) {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `trs-${prefix}-`));
@@ -258,15 +260,12 @@ test('M15.2 (#2 & #42) — Corrected Closing Upsert & Closed Record Verification
   }
 });
 
-test('M15.3 (#3) — Case-Aware British English STT Keyterms, US->UK Legal Spelling Normalization, and 5-Minute WAV Silence-Valley Chunking', async () => {
-  // Load read-only isolated Marchbank copy to verify real Marchbank vocabulary extraction
-  const marchbankCopyPath =
-    '/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/2859a2db-7ae7-4c3c-b332-b47ea2ea51de/scratch/marchbank-finished-isolated-copy/cases_public/case_c7907639532f9b47.json';
-  const rawJson = await fs.readFile(marchbankCopyPath, 'utf8');
-  const marchbankPublic = JSON.parse(rawJson);
+test('M15.3 (#3 & Review Point 4) — Case-Aware British English STT Keyterms, Meaning-Safe UK Spelling, Non-Automatic Mishearing Suggestions, and 5-Minute WAV Silence-Valley Chunking', async () => {
+  // Portable in-repo fixture (zero machine-local paths)
+  const municipalCase = buildInventedMunicipalTenderCase();
 
-  const keyterms = buildCaseSttKeyterms(marchbankPublic);
-  assert.ok(keyterms.length > 25 && keyterms.length <= 128);
+  const keyterms = buildCaseSttKeyterms(municipalCase);
+  assert.ok(keyterms.length > 20 && keyterms.length <= 128);
   for (const kt of keyterms) {
     assert.ok(!kt.includes(','), `Keyterm "${kt}" must not contain ASCII comma`);
     assert.ok([...kt].length <= 50, `Keyterm "${kt}" must be <= 50 chars`);
@@ -287,19 +286,24 @@ test('M15.3 (#3) — Case-Aware British English STT Keyterms, US->UK Legal Spell
     `Expected extension 211 in keyterms`
   );
 
-  // British spelling + courtroom homophone & surname repair
-  const normalized = normalizeBritishCourtroomTranscript(
-    'Your Honor, the defense submits on the omitted evidence that Mrs. Marchbrook never authorized Mr. Colbrook or Dr. Rahman to commit this offense.',
-    marchbankPublic
-  );
+  // British spelling is normalised WITHOUT altering "omitted evidence" or silently swapping surnames!
+  const rawStt =
+    'Your Honor, the defense submits on the omitted evidence that Mrs. Marchbrook never authorized Mr. Colbrook or Dr. Rahman to commit this offense.';
+  const normalized = normalizeBritishCourtroomTranscript(rawStt, municipalCase);
   assert.match(normalized, /Your Honour/);
   assert.match(normalized, /\bdefence\b/);
-  assert.match(normalized, /on the admitted evidence/);
-  assert.match(normalized, /Mrs Marchbank/);
+  assert.match(normalized, /on the omitted evidence/, 'Must NEVER auto-swap omitted -> admitted');
+  assert.match(normalized, /Mrs Marchbrook/, 'Must NEVER auto-swap surname in transcript');
   assert.match(normalized, /never authorised/);
-  assert.match(normalized, /Mr Colebrook/);
-  assert.match(normalized, /Dr Raman/);
+  assert.match(normalized, /Mr Colbrook/, 'Must NEVER auto-swap surname in transcript');
+  assert.match(normalized, /Dr Rahman/, 'Must NEVER auto-swap surname in transcript');
   assert.match(normalized, /\boffence\b/);
+
+  // Likely mishearings are surfaced as optional user-confirmable suggestions for speeches
+  const suggestions = detectPotentialSpeechMishearings(normalized, municipalCase);
+  assert.ok(suggestions.some((s) => s.suggestedText.includes('Marchbank')));
+  assert.ok(suggestions.some((s) => s.suggestedText.includes('Colebrook')));
+  assert.ok(suggestions.some((s) => s.suggestedText.includes('Raman')));
 
   // 5-Minute (310s @ 16kHz) WAV splitter: splits cleanly at quiet breath valleys with ZERO dropped samples!
   const sampleRate = 16000;
@@ -308,7 +312,6 @@ test('M15.3 (#3) — Case-Aware British English STT Keyterms, US->UK Legal Spell
   const pcm = new Int16Array(totalSamples);
   for (let i = 0; i < totalSamples; i++) {
     const sec = i / sampleRate;
-    // Insert a 400ms quiet breath pause every 15 seconds; tone speech energy elsewhere
     const inPause = sec % 15 >= 14.6;
     pcm[i] = inPause ? 0 : Math.round(Math.sin(i * 0.15) * 9000);
   }
@@ -513,13 +516,11 @@ test('M15.4 (#5, #7, #8, #9, #10, #11, #12, #13, #14, #41) — Sustained Objecti
     });
     assert.equal(restedZeroOk.currentStage, 'TRIAL_CLOSING');
 
-    // #14: Validate Opposing Closing against finished Marchbank copy (detects unadmitted Lantern Club / voicemail / false "nobody named" claim!)
-    const marchbankCopyPath =
-      '/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/2859a2db-7ae7-4c3c-b332-b47ea2ea51de/scratch/marchbank-finished-isolated-copy/cases_public/case_c7907639532f9b47.json';
-    const marchbankPublic = JSON.parse(await fs.readFile(marchbankCopyPath, 'utf8'));
+    // #14: Validate Opposing Closing against portable Municipal Tender fixture (detects unadmitted Lantern Club / voicemail / false "nobody named" claim!)
+    const municipalCase = buildInventedMunicipalTenderCase();
     const badClosing =
       'My Lord, the Lantern Club booking, the voicemail, and DOC-109 prove guilt, and the defence has named no other person who operated the tablet.';
-    const badValidation = validateOpposingClosingAgainstRecord(badClosing, marchbankPublic);
+    const badValidation = validateOpposingClosingAgainstRecord(badClosing, municipalCase);
     assert.equal(badValidation.valid, false);
     assert.ok(badValidation.violations.some((v) => v.includes('DOC-109')));
     assert.ok(badValidation.violations.some((v) => v.toLowerCase().includes('voicemail')));
@@ -527,7 +528,7 @@ test('M15.4 (#5, #7, #8, #9, #10, #11, #12, #13, #14, #41) — Sustained Objecti
 
     const cleanClosing =
       'My Lord, upon the admitted portal audit export DOC-105, Dr Raman’s examination report DOC-104, and the lodge telephone account DOC-106, the Crown invites Your Lordship to weigh Mr Colebrook’s late admissions with great care and consider whether the Director remained complicit. On the admitted record, the Crown invites a verdict of Guilty.';
-    const cleanValidation = validateOpposingClosingAgainstRecord(cleanClosing, marchbankPublic);
+    const cleanValidation = validateOpposingClosingAgainstRecord(cleanClosing, municipalCase);
     assert.equal(cleanValidation.valid, true, cleanValidation.violations.join('; '));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });

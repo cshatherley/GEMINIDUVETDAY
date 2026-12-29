@@ -17,6 +17,7 @@ import { z } from 'zod';
 import {
   isStructurallyCompleteProse,
   mergeContinuationWithoutDuplication,
+  stripAllStageDirections,
 } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
@@ -270,31 +271,42 @@ export async function renderBlindJudicialVerdict(params: {
     const parsedJson = extractJsonObject(rawJsonText);
     const parsedDecision = JudgeRawDecisionSchema.parse(parsedJson);
 
+    // If the Judge ended with a formal heading like "**VERDICT: NOT GUILTY**" without a period, unwrap and add terminal period cleanly
+    parsedDecision.fullWrittenJudgment = stripAllStageDirections(parsedDecision.fullWrittenJudgment);
+    if (/\bVERDICT\s*[:—-]?\s*(?:NOT\s+GUILTY|GUILTY)$/i.test(parsedDecision.fullWrittenJudgment.trim())) {
+      parsedDecision.fullWrittenJudgment = `${parsedDecision.fullWrittenJudgment.trim()}.`;
+    }
+
     // Item #40: Ensure `fullWrittenJudgment` and `headlineSummary` never terminate mid-sentence or mid-word
     if (!isStructurallyCompleteProse(parsedDecision.fullWrittenJudgment)) {
-      const tailResp = await client.messages.create({
-        model,
-        max_tokens: 900,
-        system: systemPrompt,
-        messages: [
-          { role: 'user', content: userTurnContent },
-          {
-            role: 'user',
-            content: `[JUDGMENT COMPLETION RECOVERY]: Your "fullWrittenJudgment" ended mid-sentence at: "${parsedDecision.fullWrittenJudgment.slice(-220)}". Output ONLY the exact remaining plain-text sentences needed to conclude the written judgment and explicit final Verdict line ("Verdict: ${parsedDecision.verdict === 'GUILTY' ? 'Guilty' : 'Not Guilty'}."), with ZERO repetition of earlier paragraphs.`,
-          },
-        ],
-      });
-      inTok += tailResp.usage?.input_tokens ?? 0;
-      outTok += tailResp.usage?.output_tokens ?? 0;
-      const tailBlock = tailResp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
-      if (tailBlock?.text?.trim()) {
-        parsedDecision.fullWrittenJudgment = mergeContinuationWithoutDuplication(
-          parsedDecision.fullWrittenJudgment,
-          tailBlock.text.trim()
-        );
+      try {
+        const tailResp = await client.messages.create({
+          model,
+          max_tokens: 900,
+          system: systemPrompt,
+          messages: [
+            { role: 'user', content: userTurnContent },
+            {
+              role: 'user',
+              content: `[JUDGMENT COMPLETION RECOVERY]: Your "fullWrittenJudgment" ended mid-sentence at: "${parsedDecision.fullWrittenJudgment.slice(-220)}". Output ONLY the exact remaining plain-text sentences needed to conclude the written judgment and explicit final Verdict line ("Verdict: ${parsedDecision.verdict === 'GUILTY' ? 'Guilty' : 'Not Guilty'}."), with ZERO repetition of earlier paragraphs.`,
+            },
+          ],
+        });
+        inTok += tailResp.usage?.input_tokens ?? 0;
+        outTok += tailResp.usage?.output_tokens ?? 0;
+        const tailBlock = tailResp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
+        if (tailBlock?.text?.trim()) {
+          parsedDecision.fullWrittenJudgment = mergeContinuationWithoutDuplication(
+            parsedDecision.fullWrittenJudgment,
+            stripAllStageDirections(tailBlock.text.trim())
+          );
+        }
+      } catch {
+        // Keep primary parsed judgment if optional tail recovery fails
       }
     }
 
+    parsedDecision.headlineSummary = stripAllStageDirections(parsedDecision.headlineSummary);
     if (!isStructurallyCompleteProse(parsedDecision.headlineSummary)) {
       parsedDecision.headlineSummary = `${parsedDecision.headlineSummary.replace(/[,;:\s]+$/, '')}.`;
     }

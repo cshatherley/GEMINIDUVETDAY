@@ -16,6 +16,8 @@ import type {
   CasePublic,
   PlayerAccountSummaryPublic,
   PostVerdictRevealPublic,
+  SpeechChunkGapWarning,
+  SpeechMishearingSuggestion,
   UmpireJobStatusPublic,
   VerdictLockedPublic,
   VoiceReasoningEngine,
@@ -407,23 +409,33 @@ export const apiClient = {
   },
 
   advanceStage(caseId: string, targetStage: ProceduralStage, opts?: { skipTts?: boolean }) {
-    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
-      `/api/cases/${encodeURIComponent(caseId)}/stage`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ targetStage, skipTts: Boolean(opts?.skipTts) }),
-      }
-    );
+    return requestJson<{
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+      audioSynthesisWarning?: string;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/stage`, {
+      method: 'POST',
+      body: JSON.stringify({ targetStage, skipTts: Boolean(opts?.skipTts) }),
+    });
   },
 
-  submitOpening(caseId: string, transcript: string, opts?: { skipTts?: boolean }) {
+  submitOpening(
+    caseId: string,
+    transcript: string,
+    opts?: { skipTts?: boolean; originalSttText?: string }
+  ) {
     return requestJson<{
       caseData: CasePublic;
       playerUtteranceId: string;
       guidedPrompt: GuidedPromptInfo | null;
+      audioSynthesisWarning?: string;
     }>(`/api/cases/${encodeURIComponent(caseId)}/opening`, {
       method: 'POST',
-      body: JSON.stringify({ transcript, skipTts: Boolean(opts?.skipTts) }),
+      body: JSON.stringify({
+        transcript,
+        skipTts: Boolean(opts?.skipTts),
+        ...(opts?.originalSttText ? { originalSttText: opts.originalSttText } : {}),
+      }),
     });
   },
 
@@ -573,6 +585,9 @@ export const apiClient = {
   ) {
     return requestJson<{
       text: string;
+      rawOriginalText?: string;
+      suggestions?: SpeechMishearingSuggestion[];
+      chunkWarnings?: SpeechChunkGapWarning[];
       chunkCount?: number;
       totalDurationSec?: number;
       keytermsUsedCount?: number;
@@ -582,14 +597,23 @@ export const apiClient = {
     });
   },
 
-  submitClosing(caseId: string, transcript: string) {
+  submitClosing(
+    caseId: string,
+    transcript: string,
+    opts?: { skipTts?: boolean; originalSttText?: string }
+  ) {
     return requestJson<{
       playerClosingUtteranceId: string;
       caseData: CasePublic;
       guidedPrompt: GuidedPromptInfo | null;
+      audioSynthesisWarning?: string;
     }>(`/api/cases/${encodeURIComponent(caseId)}/closing`, {
       method: 'POST',
-      body: JSON.stringify({ transcript }),
+      body: JSON.stringify({
+        transcript,
+        ...(opts?.skipTts !== undefined ? { skipTts: Boolean(opts.skipTts) } : {}),
+        ...(opts?.originalSttText ? { originalSttText: opts.originalSttText } : {}),
+      }),
     });
   },
 
@@ -605,8 +629,24 @@ export const apiClient = {
       verdict: VerdictLockedPublic;
       caseData: CasePublic;
       guidedPrompt: GuidedPromptInfo | null;
+      audioSynthesisWarning?: string;
     }>(`/api/cases/${encodeURIComponent(caseId)}/verdict`, {
       method: 'POST',
+    });
+  },
+
+  retrySpeechAudio(
+    caseId: string,
+    target: 'VERDICT' | 'OPPONENT_CLOSING' | 'OPPONENT_OPENING'
+  ) {
+    return requestJson<{
+      ok: boolean;
+      target: 'VERDICT' | 'OPPONENT_CLOSING' | 'OPPONENT_OPENING';
+      audioUrl: string;
+      caseData: CasePublic;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/retry-speech-audio`, {
+      method: 'POST',
+      body: JSON.stringify({ target }),
     });
   },
 

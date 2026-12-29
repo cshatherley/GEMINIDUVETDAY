@@ -37,10 +37,7 @@ import {
   streamClaudeDuplexWitnessReply,
   type ConversationTurnMessage,
 } from './claude-nonjudge-client.js';
-import {
-  buildCaseSttKeyterms,
-  normalizeBritishCourtroomTranscript,
-} from './stt-transcriber.js';
+import { buildCaseSttKeyterms } from './stt-transcriber.js';
 
 /**
  * Pushable AsyncIterable<Buffer> that resolves immediately when `end()` is called
@@ -809,10 +806,7 @@ export async function runFishLive3DuplexSession(params: {
 
           case 'turn.eager': {
             params.resetIdleTimer();
-            const eagerText = normalizeBritishCourtroomTranscript(
-              (event.text || '').trim(),
-              params.casePublic
-            );
+            const eagerText = (event.text || '').trim();
             // Ignore speculative eager drafts during loudspeaker playback/bleed or 1-word noise!
             if (
               !eagerText ||
@@ -852,10 +846,7 @@ export async function runFishLive3DuplexSession(params: {
 
           case 'turn.committed': {
             params.resetIdleTimer();
-            const finalText = normalizeBritishCourtroomTranscript(
-              (event.text || '').trim(),
-              params.casePublic
-            );
+            const finalText = (event.text || '').trim();
             const bleedNow = isDuringSpeakerBleedWindow();
 
             if (

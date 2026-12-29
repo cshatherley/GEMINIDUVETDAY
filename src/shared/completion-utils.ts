@@ -82,14 +82,12 @@ export function sanitizeBenchFormsOfAddress(
 }
 
 /**
- * Item #12: Removes physical stage directions enclosed in asterisks (`*pauses, glancing down*`)
- * across both text and spoken modalities while preserving clean paragraph breaks.
+ * Review Point 1: Never delete words from anything the player typed, pasted, or dictated.
+ * Removes only literal asterisk characters while preserving every word, figure, and paragraph break.
  */
-export function stripAllStageDirections(rawText: string): string {
+export function sanitizePlayerSubmittedText(rawText: string): string {
   if (!rawText) return '';
   return rawText
-    .replace(/^\s*\*[^*\n]{1,320}\*\s*$/gm, '')
-    .replace(/\*[^*\n]{1,280}\*/g, ' ')
     .replace(/\*/g, '')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/[ \t]+\n/g, '\n')
@@ -97,42 +95,110 @@ export function stripAllStageDirections(rawText: string): string {
     .trim();
 }
 
-const TRAILING_ABBREV_RE =
-  /\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|Sir|Dame|Rev|Hon|St|No|Nos|Sec|s|ss|v|vs|etc|e\.g|i\.e|approx|Ltd|plc|Inc|Co)\.$/i;
+const SINGLE_WORD_STAGE_CUE_RE =
+  /^(?:pauses?|pausing|sighs?|sighing|nods?|nodding|hesitates?|frowns?|blinks?|coughs?|swallows?|inhales?|exhales?|grimaces?|winces?|smiles?|chuckles?|shrugs?|whispers?|mutters?|stammers?|quietly|softly|beat|silence)$/i;
 
-const DANGLING_WORD_RE =
-  /\b(?:and|or|but|nor|so|yet|for|that|which|who|whom|whose|because|although|though|while|whilst|whereas|whether|if|unless|until|since|as|than|of|in|to|for|with|on|at|from|by|about|into|through|during|before|after|above|below|between|under|without|within|against|contrary|pursuant|regarding|concerning|the|a|an|this|these|those|my|your|his|her|its|our|their)$/i;
+const MULTI_WORD_STAGE_CUE_RE =
+  /^(?:(?:he|she|they|the\s+witness|counsel)\s+)?(?:pauses?|pausing|sighs?|sighing|glances?|glancing|looks?|looking|clears?\s+(?:his|her|their)?\s*throat|shifts?|shifting|leans?|leaning|nods?|nodding|shakes?\s+(?:his|her|their)?\s*head|hesitates?|hesitating|fumbles?|fumbling|adjusts?|adjusting|taps?|tapping|stares?|staring|frowns?|frowning|blinks?|blinking|swallows?|swallowing|inhales?|exhales?|takes?\s+a\s+(?:deep\s+|slow\s+|steadying\s+|brief\s+)?(?:breath|sip|moment)|rubs?|rubbing|clasps?|clasping|folds?|folding|turns?\s+(?:the\s+|a\s+)?page|reads?\s+(?:quietly|silently|from)|points?\s+(?:at|to)|gestures?|gesturing|coughs?|coughing|mutters?|muttering|whispers?|whispering|smiles?|smiling|grimaces?|grimacing|winces?|wincing|straightens?|straightening|lowers?\s+(?:his|her|their)?\s*(?:voice|eyes|gaze)|raises?\s+(?:his|her|their)?\s*(?:voice|eyebrow|eyebrows|hand)|voice\s+(?:drops|dropping|lowers|lowering|tightens|trembles|softens|cracks)|after\s+a\s+(?:long\s+|brief\s+|short\s+)?(?:pause|moment|silence|beat)|speaking\s+(?:quietly|softly|slowly|carefully)|in\s+a\s+(?:low|quiet|soft|measured|steady|tight)\s+(?:voice|tone)|quietly|softly|slowly)\b/i;
 
 /**
- * Item #1 & #40: Detects whether generated prose terminated cleanly at a genuine sentence boundary
- * (catching mid-word truncations like "made without law", dangling conjunctions/prepositions,
- * trailing commas/colons/hyphens, or trailing honorific abbreviations like "Mr.").
+ * Determines whether a single-asterisk `*...*` span in AI output is a genuine physical/vocal
+ * stage direction (e.g. `*pauses, glancing down at the page*`) rather than emphasis (`*not*`),
+ * a figure/time (`*22:27*`), a legal citation (`*R v. Marchbank*`), or a heading (`*VERDICT: NOT GUILTY*`).
+ */
+export function isGenuineStageDirectionSpan(rawInner: string): boolean {
+  const inner = rawInner.trim();
+  if (!inner || inner.length > 320) return false;
+  // Never strip spans containing colons (timestamps like *22:27*, headings like *VERDICT: NOT GUILTY*) or case citations (*R v. ...*)
+  if (inner.includes(':')) return false;
+  if (/\b(?:v\.?|vs\.?)\s+[A-Z]/.test(inner) || /^(?:In\s+re|Ex\s+parte)\b/i.test(inner)) {
+    return false;
+  }
+
+  const words = inner.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 45) return false;
+  if (words.length === 1) {
+    return SINGLE_WORD_STAGE_CUE_RE.test(words[0]!.replace(/[.,;!?]+$/g, ''));
+  }
+  // Multi-word spans must start with an explicit physical/vocal stage-cue verb (allows e.g. "*adjusts spectacles and glances down at DOC-103*", while rejecting "*extension 211*" or "*142.6 million*")
+  return MULTI_WORD_STAGE_CUE_RE.test(inner);
+}
+
+/**
+ * Item #12 & Review Point 1: For AI-generated text, unwraps `**bold**` / `***bold-italic***` first
+ * while keeping all words, removes only genuine physical `*stage directions*` (preserving emphasis
+ * like `*not*` or case names like `*R v. Marchbank*`), and removes stray asterisk characters.
+ */
+export function stripAllStageDirections(rawText: string): string {
+  if (!rawText) return '';
+
+  // 1. Unwrap **bold** and ***bold-italic*** while keeping 100% of the inner words
+  let out = rawText.replace(/\*{2,}([^*\n]+?)\*{2,}/g, '$1');
+
+  // 2. Remove standalone lines that are genuine single-asterisk stage directions
+  out = out.replace(/^[ \t]*\*([^*\n]{1,320})\*[ \t]*$/gm, (_full, inner: string) =>
+    isGenuineStageDirectionSpan(inner) ? '' : inner.trim()
+  );
+
+  // 3. Handle inline single-asterisk spans: drop genuine stage directions, unwrap emphasis/case names
+  out = out.replace(/\*([^*\n]{1,320})\*/g, (_full, inner: string) =>
+    isGenuineStageDirectionSpan(inner) ? ' ' : inner
+  );
+
+  // 4. Strip any remaining unmatched asterisk characters without deleting adjacent words
+  return out
+    .replace(/\*/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Review Point 1: Prepares the exact final judgment text sent to TTS synthesis and checks for
+ * the explicit spoken verdict line AFTER stripping markdown/stage directions.
+ */
+export function prepareFinalSpokenJudgmentText(
+  fullWrittenJudgment: string,
+  verdictOutcome: 'GUILTY' | 'NOT_GUILTY'
+): string {
+  const cleaned = stripAllStageDirections(fullWrittenJudgment);
+  const tail = cleaned.slice(-260);
+  const hasExplicitVerdictLine = /\bverdict\b[\s:—-]*(?:not\s+guilty|guilty)\b/i.test(tail);
+  if (hasExplicitVerdictLine) {
+    return cleaned;
+  }
+  return `${cleaned}\n\nVerdict: ${verdictOutcome === 'GUILTY' ? 'Guilty' : 'Not Guilty'}.`;
+}
+
+const TRAILING_PERSONAL_TITLE_ABBREV_RE =
+  /\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|Sir|Dame|Rev|Hon|St)\.$/i;
+
+/**
+ * Item #1, #40 & Review Point 2: Detects whether generated prose terminated at a valid sentence
+ * boundary (`.`, `!`, `?`, `...`, or `…`, optionally followed by closing quotes/brackets).
+ * Accepts short natural answers ("No."), trailing prepositions ("...what that was about."),
+ * and trailing ellipses ("I thought he had gone..."), while catching mid-word or unpunctuated
+ * cut-offs ("made without law") and bare trailing honorific titles ("to Mr.").
  */
 export function isStructurallyCompleteProse(rawText: string): boolean {
   const trimmed = rawText.trim();
-  if (trimmed.length < 4) return false;
+  if (!trimmed || !/[a-zA-Z0-9]/.test(trimmed)) return false;
 
-  // Must end with terminal sentence punctuation (optionally followed by closing quote/bracket)
-  if (!/[.!?](?:["'”’)\]]+)?$/.test(trimmed)) {
+  // Must end with terminal punctuation (., !, ?, ..., or …), optionally followed by closing quote/bracket
+  if (!/(?:[.!?]|…)(?:["'”’)\]]+)?$/.test(trimmed)) {
     return false;
   }
 
-  // Strip trailing closing quotes/brackets to inspect the final token
+  // Strip trailing closing quotes/brackets to inspect whether the final token is an unfinished title prefix ("Mr.")
   const core = trimmed.replace(/["'”’)\]]+$/, '').trim();
-  if (TRAILING_ABBREV_RE.test(core)) {
+  if (!/(?:\.\.\.|…)$/.test(core) && TRAILING_PERSONAL_TITLE_ABBREV_RE.test(core)) {
     return false;
   }
 
-  // Ellipsis truncation ("...")
-  if (/(?:\.\.\.|…)$/.test(core)) {
-    return false;
-  }
-
-  const withoutTerminalPunct = core.replace(/[.!?]+$/, '').trim();
+  const withoutTerminalPunct = core.replace(/(?:[.!?]|…)+$/, '').trim();
   if (!withoutTerminalPunct) return false;
-  if (DANGLING_WORD_RE.test(withoutTerminalPunct)) {
-    return false;
-  }
 
   return true;
 }

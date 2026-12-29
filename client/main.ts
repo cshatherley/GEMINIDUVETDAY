@@ -27,6 +27,8 @@ import {
   type LiveWitnessNoteEntry,
   type PlayerAccountSummaryPublic,
   type PostVerdictRevealPublic,
+  type SpeechChunkGapWarning,
+  type SpeechMishearingSuggestion,
   type UmpireJobStatusPublic,
   type VoiceReasoningEngine,
   type WitnessPrepQuestion,
@@ -180,8 +182,16 @@ interface AppState {
   teleprompterTab: 'OUTLINE' | 'THEORY' | 'EXHIBITS';
   monologueRecording: boolean;
   monologueDraftText: string;
+  monologueOriginalSttText: string | null;
+  monologueSttSuggestions: SpeechMishearingSuggestion[];
+  monologueChunkWarnings: SpeechChunkGapWarning[];
   activeMonologueStopper:
-    | (() => Promise<{ base64: string; mimeType: string; interimText: string }>)
+    | (() => Promise<{
+        base64: string;
+        mimeType: string;
+        interimText: string;
+        audioChunks?: Array<{ audioBase64: string; mimeType: string }>;
+      }>)
     | null;
 
   // Modals
@@ -360,6 +370,9 @@ const state: AppState = {
   teleprompterTab: 'OUTLINE',
   monologueRecording: false,
   monologueDraftText: '',
+  monologueOriginalSttText: null,
+  monologueSttSuggestions: [],
+  monologueChunkWarnings: [],
   activeMonologueStopper: null,
 
   activeModal: null,
@@ -1546,7 +1559,14 @@ function renderSpeakTab(c: CasePublic): string {
                           : '🔊 Play Spoken Speech'
                       }
                     </button>`
-                  : ''
+                  : `<button
+                      type="button"
+                      class="btn btn-compact btn-brass"
+                      data-retry-speech-audio="OPPONENT_CLOSING"
+                      style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.75rem;"
+                    >
+                      🔊 Try the audio again
+                    </button>`
               }
               <button type="button" class="btn-copy-chip" data-copy-opponent-closing="1">📋 Copy</button>
             </div>
@@ -1561,7 +1581,9 @@ function renderSpeakTab(c: CasePublic): string {
                   src="${esc(c.opponentClosingAudioUrl)}"
                   style="width:100%;min-height:48px;display:block;margin-bottom:0.55rem;"
                 ></audio>`
-              : ''
+              : `<div style="font-size:0.78rem;color:var(--accent-brass);margin-bottom:0.4rem;">
+                  Spoken audio was unavailable — the full written speech is preserved below.
+                </div>`
           }
           <p style="white-space:pre-wrap;font-size:0.93rem;line-height:1.5;margin:0;">${esc(c.opponentClosingTranscript)}</p>
         </div>
@@ -1570,6 +1592,12 @@ function renderSpeakTab(c: CasePublic): string {
 
     const crownClosedFirstBeforeDefence =
       isClosing && c.opposingRole === 'PROSECUTION' && Boolean(c.opponentClosingTranscript);
+    const postReplyMishearingOnlyLock =
+      isClosing &&
+      c.playerRole === 'PROSECUTION' &&
+      c.closingDeliveredByPlayer &&
+      c.closingDeliveredByOpponent &&
+      !c.verdict;
 
     return `
       <div>
@@ -1596,7 +1624,14 @@ function renderSpeakTab(c: CasePublic): string {
                                 : '🔊 Hear Opening'
                             }
                           </button>`
-                        : ''
+                        : `<button
+                            type="button"
+                            class="btn btn-brass btn-compact"
+                            data-retry-speech-audio="OPPONENT_OPENING"
+                            style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.75rem;"
+                          >
+                            🔊 Try the audio again
+                          </button>`
                     }
                     <button type="button" class="btn-copy-chip" data-copy-utterance="${esc(opponentOpeningUtt.utteranceId)}">📋 Copy</button>
                   </div>
@@ -1641,8 +1676,48 @@ function renderSpeakTab(c: CasePublic): string {
             }
           </div>
 
+          ${
+            state.monologueChunkWarnings.length > 0
+              ? `<div style="margin-bottom:0.65rem;padding:0.55rem 0.7rem;border-radius:var(--radius-sm);border:1px solid var(--accent-brass);background:rgba(196,154,69,0.14);font-size:0.83rem;">
+                  <strong style="display:block;margin-bottom:0.2rem;">⚠ Audio Transcription Gap Detected</strong>
+                  <ul style="margin:0;padding-left:1.1rem;">
+                    ${state.monologueChunkWarnings.map((w) => `<li>${esc(w.message)}</li>`).join('')}
+                  </ul>
+                </div>`
+              : ''
+          }
+
+          ${
+            state.monologueSttSuggestions.length > 0
+              ? `<div style="margin-bottom:0.65rem;padding:0.55rem 0.7rem;border-radius:var(--radius-sm);border:1px solid rgba(196,154,69,0.5);background:rgba(255,255,255,0.04);font-size:0.83rem;">
+                  <div style="font-weight:600;margin-bottom:0.35rem;">Possible mishearings (your words were left unchanged — accept or ignore):</div>
+                  <div style="display:flex;flex-direction:column;gap:0.35rem;">
+                    ${state.monologueSttSuggestions
+                      .map(
+                        (s, idx) => `
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.45rem;flex-wrap:wrap;padding:0.3rem 0.45rem;border-radius:4px;background:rgba(0,0,0,0.22);">
+                            <span>Heard <strong>“${esc(s.heardText)}”</strong> → replace with <strong>“${esc(s.suggestedText)}”</strong> <span style="color:var(--text-muted);font-size:0.77rem;">(${esc(s.reason)})</span></span>
+                            <span style="display:flex;gap:0.3rem;">
+                              <button type="button" class="btn btn-compact btn-brass" style="min-height:26px;padding:0.1rem 0.45rem;font-size:0.74rem;" data-accept-stt-sugg="${idx}">Accept</button>
+                              <button type="button" class="btn btn-compact" style="min-height:26px;padding:0.1rem 0.45rem;font-size:0.74rem;" data-ignore-stt-sugg="${idx}">Ignore</button>
+                            </span>
+                          </div>
+                        `
+                      )
+                      .join('')}
+                  </div>
+                </div>`
+              : ''
+          }
+
           <label style="display:block;font-size:0.82rem;color:var(--text-muted);margin-bottom:0.25rem;" for="textarea-monologue">
-            Spoken Transcript / Accessible Speech Draft (${alreadyDelivered && !c.verdict ? 'Edit or paste corrections below — only this final version goes to the Judge' : 'Review before submitting to the Record'}):
+            Spoken Transcript / Accessible Speech Draft (${
+              postReplyMishearingOnlyLock
+                ? 'Defence Counsel has replied — only speech-recognition mishearing corrections are permitted'
+                : alreadyDelivered && !c.verdict
+                  ? 'Edit or paste corrections below — only this final version goes to the Judge'
+                  : 'Review before submitting to the Record'
+            }):
           </label>
           <textarea id="textarea-monologue" class="textarea-field" rows="6" placeholder="Your transcribed speech appears here as you speak (or type directly in silent/accessibility mode)…">${esc(
             state.monologueDraftText !== ''
@@ -1661,7 +1736,11 @@ function renderSpeakTab(c: CasePublic): string {
                 : !c.verdict
                   ? `
                     <button id="btn-save-corrected-monologue" class="btn btn-brass" style="flex:1;" type="button">
-                      ✓ Save Corrected ${isOpening ? 'Opening' : 'Closing'} Speech to Court Record
+                      ✓ ${
+                        postReplyMishearingOnlyLock
+                          ? 'Save Mishearing Correction to Closing Speech'
+                          : `Save Corrected ${isOpening ? 'Opening' : 'Closing'} Speech to Court Record`
+                      }
                     </button>
                     ${
                       playerUtterance
@@ -1952,7 +2031,7 @@ function renderSpeakTab(c: CasePublic): string {
                                     : ''
                                 }
                               </div>
-                              <div>${renderFormattedUtteranceHtml(u.text)}</div>
+                              <div>${renderFormattedUtteranceHtml(u.text, u.speakerRole)}</div>
                             </div>
                           `
                         )
@@ -2514,7 +2593,7 @@ function renderSpeakTab(c: CasePublic): string {
                       }
                     </span>
                   </div>
-                  <div style="font-size:0.94rem;line-height:1.45;">${renderFormattedUtteranceHtml(u.text)}</div>
+                  <div style="font-size:0.94rem;line-height:1.45;">${renderFormattedUtteranceHtml(u.text, u.speakerRole)}</div>
                   ${
                     u.referencedEvidenceIds.length
                       ? `<div style="margin-top:0.3rem;display:flex;gap:0.3rem;flex-wrap:wrap;">
@@ -2763,7 +2842,18 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                     style="width:100%;min-height:54px;display:block;"
                   ></audio>
                  </div>`
-              : ''
+              : `<div style="margin-bottom:0.85rem;padding:0.6rem;background:var(--bg-vellum-alt);border-radius:var(--radius-sm);display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                  <div style="font-size:0.82rem;color:var(--ink-vellum-muted);">
+                    Spoken judgment audio was unavailable when the written verdict locked.
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-compact btn-brass"
+                    data-retry-speech-audio="VERDICT"
+                  >
+                    🔊 Try the audio again
+                  </button>
+                 </div>`
           }
 
           <div style="font-size:0.92rem;margin-bottom:0.75rem;">
@@ -5862,8 +5952,14 @@ function bindDomEvents(): void {
             captured.audioChunks
           );
           if (tr.text) state.monologueDraftText = tr.text;
+          state.monologueOriginalSttText = tr.rawOriginalText || tr.text || null;
+          state.monologueSttSuggestions = tr.suggestions || [];
+          state.monologueChunkWarnings = tr.chunkWarnings || [];
         } catch {
-          if (captured.interimText) state.monologueDraftText = captured.interimText;
+          if (captured.interimText) {
+            state.monologueDraftText = captured.interimText;
+            state.monologueOriginalSttText = captured.interimText;
+          }
         }
       } finally {
         state.loadingMessage = null;
@@ -5871,6 +5967,56 @@ function bindDomEvents(): void {
       }
     };
   }
+
+  document.querySelectorAll<HTMLElement>('[data-accept-stt-sugg]').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.acceptSttSugg);
+      const sugg = state.monologueSttSuggestions[idx];
+      if (!sugg) return;
+      const ta = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
+      const current = ta ? ta.value : state.monologueDraftText;
+      const escapedHeard = sugg.heardText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const next = current.replace(new RegExp(`\\b${escapedHeard}\\b`, 'i'), sugg.suggestedText);
+      state.monologueDraftText = next !== current ? next : current.replace(sugg.heardText, sugg.suggestedText);
+      state.monologueSttSuggestions = state.monologueSttSuggestions.filter((_, i) => i !== idx);
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-ignore-stt-sugg]').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.ignoreSttSugg);
+      state.monologueSttSuggestions = state.monologueSttSuggestions.filter((_, i) => i !== idx);
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-retry-speech-audio]').forEach((btn) => {
+    btn.onclick = async () => {
+      const target = btn.dataset.retrySpeechAudio as
+        | 'VERDICT'
+        | 'OPPONENT_CLOSING'
+        | 'OPPONENT_OPENING';
+      if (!target) return;
+      state.loadingMessage = 'Synthesizing spoken audio from locked record…';
+      render();
+      try {
+        const out = await apiClient.retrySpeechAudio(c.caseId, target);
+        state.currentCase = out.caseData;
+        showToast('Spoken audio ready.', 'SUCCESS');
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'Voice synthesis is still unavailable — the written text remains safely locked.',
+          'WARN'
+        );
+      } finally {
+        state.loadingMessage = null;
+        render();
+      }
+    };
+  });
 
   const saveOrDeliverMonologueSpeech = async (isCorrectionSave = false) => {
     const ta = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
@@ -5886,25 +6032,38 @@ function bindDomEvents(): void {
         : 'Recording Final Argument & hearing Opposing Counsel Reply…';
     render();
     try {
+      let audioWarning: string | undefined;
+      const sttOpts = state.monologueOriginalSttText
+        ? { originalSttText: state.monologueOriginalSttText }
+        : undefined;
       if (c.currentStage === 'TRIAL_OPENING') {
-        const out = await apiClient.submitOpening(c.caseId, text);
+        const out = await apiClient.submitOpening(c.caseId, text, sttOpts);
         state.currentCase = out.caseData;
         state.guidedPrompt = out.guidedPrompt;
+        audioWarning = out.audioSynthesisWarning;
       } else {
-        const out = await apiClient.submitClosing(c.caseId, text);
+        const out = await apiClient.submitClosing(c.caseId, text, sttOpts);
         state.currentCase = out.caseData;
         state.guidedPrompt = out.guidedPrompt;
+        audioWarning = out.audioSynthesisWarning;
       }
       state.monologueDraftText = '';
+      state.monologueOriginalSttText = null;
+      state.monologueSttSuggestions = [];
+      state.monologueChunkWarnings = [];
       state.liveRollingSpeaker = '';
       state.liveRollingText = '';
       void refreshDeveloperInspection(true);
-      showToast(
-        isCorrectionSave
-          ? 'Corrected speech saved — only this final version will reach the Judge.'
-          : 'Speech entered into the Record (tagged as Advocacy).',
-        'SUCCESS'
-      );
+      if (audioWarning) {
+        showToast(audioWarning, 'WARN');
+      } else {
+        showToast(
+          isCorrectionSave
+            ? 'Corrected speech saved — only this final version will reach the Judge.'
+            : 'Speech entered into the Record (tagged as Advocacy).',
+          'SUCCESS'
+        );
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not record speech', 'WARN');
     } finally {
@@ -6095,7 +6254,14 @@ function bindDomEvents(): void {
       state.activeTab = 'DOCKET';
       audioCtrl.playUiChime('SEAL');
       void refreshDeveloperInspection(true);
-      showToast(`Judgment delivered & locked: ${out.verdict.verdict}`, 'SUCCESS');
+      if (out.audioSynthesisWarning) {
+        showToast(
+          `Written judgment locked (${out.verdict.verdict}). ${out.audioSynthesisWarning}`,
+          'WARN'
+        );
+      } else {
+        showToast(`Judgment delivered & locked: ${out.verdict.verdict}`, 'SUCCESS');
+      }
     } catch (err) {
       showToast(
         err instanceof Error

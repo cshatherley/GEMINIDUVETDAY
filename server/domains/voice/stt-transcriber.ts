@@ -16,7 +16,12 @@
 
 import { FishAudioClient } from 'fish-audio';
 import OpenAI, { toFile } from 'openai';
-import type { CasePublic, VoiceReasoningEngine } from '../../../src/shared/types.js';
+import type {
+  CasePublic,
+  SpeechChunkGapWarning,
+  SpeechMishearingSuggestion,
+  VoiceReasoningEngine,
+} from '../../../src/shared/types.js';
 import { getJudicialFormsOfAddress } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
@@ -46,6 +51,9 @@ export interface TranscribeCourtroomAudioInput {
 
 export interface TranscribeCourtroomAudioResult {
   text: string;
+  rawOriginalText: string;
+  suggestions: SpeechMishearingSuggestion[];
+  chunkWarnings: SpeechChunkGapWarning[];
   chunkCount: number;
   totalDurationSec: number;
   keytermsUsedCount: number;
@@ -650,93 +658,226 @@ function levenshteinDistance(a: string, b: string): number {
 }
 
 /**
- * Normalizes ASR transcripts to British English legal spelling and repairs unambiguous
- * courtroom homophones ("omitted evidence" -> "admitted evidence") and close phonetic
- * typos against the active case's cast surnames & named organisations.
+ * Review Point 4: Normalizes ASR transcripts strictly to British English (`en-GB`) orthography
+ * (`offense -> offence`, `defense -> defence`, `authorized -> authorised`, `Your Honor -> Your Honour`).
+ * NEVER swaps `omitted`/`admitted` and NEVER rewrites people's names automatically!
  */
 export function normalizeBritishCourtroomTranscript(
   rawText: string,
-  casePublic?: CasePublic | null
+  _casePublic?: CasePublic | null
 ): string {
   if (!rawText) return '';
-  let text = rawText.replace(/\s+/g, ' ').trim();
+  let text = rawText
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\b(Mr|Mrs|Ms|Dr)\.\s+/g, '$1 ')
+    .trim();
 
-  // 1. British English legal/general spelling normalization
   for (const [pattern, target] of US_TO_UK_SPELLING_RULES) {
     text = text.replace(pattern, (matched) => preserveInitialCase(matched, target));
   }
 
-  // 2. Unambiguous British courtroom homophone repair ("omitted evidence/record" -> "admitted evidence/record")
-  text = text.replace(
-    /\b(on|upon|from|in|within|beyond|outside)\s+the\s+omitted\s+(evidence|record|exhibits?)\b/gi,
-    (_m, prep: string, noun: string) => `${prep} the admitted ${noun}`
-  );
-  text = text.replace(
-    /\bomitted\s+into\s+(evidence|the\s+(?:court\s+)?record)\b/gi,
-    (_m, rest: string) => `admitted into ${rest}`
-  );
+  return text;
+}
 
-  // 3. Conservative case-grounded surname & titled-name repair
-  if (casePublic) {
-    const canonicalSurnames: string[] = [];
-    for (const member of casePublic.cast) {
-      const parts = member.fullName
-        .replace(/,/g, '')
-        .trim()
-        .split(/\s+/)
-        .filter((p) => p !== 'KC' && p !== 'QC');
-      const surname = parts[parts.length - 1];
-      if (surname && surname.length >= 4 && /^[A-Z][a-zA-Z'-]+$/.test(surname)) {
-        canonicalSurnames.push(surname);
+/**
+ * Review Point 4: Detects potential ASR mishearings in a recorded speech WITHOUT mutating
+ * the transcript, so the player can review each highlighted candidate and choose Accept or Ignore.
+ */
+export function detectPotentialSpeechMishearings(
+  transcript: string,
+  casePublic?: CasePublic | null
+): SpeechMishearingSuggestion[] {
+  if (!transcript.trim()) return [];
+  const suggestions: SpeechMishearingSuggestion[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushSuggestion = (
+    heardText: string,
+    suggestedText: string,
+    reason: string,
+    matchIndex: number
+  ) => {
+    if (heardText === suggestedText) return;
+    const key = `${matchIndex}::${heardText.toLowerCase()}::${suggestedText.toLowerCase()}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    suggestions.push({
+      suggestionId: `sug_${suggestions.length + 1}_${matchIndex}`,
+      heardText,
+      suggestedText,
+      reason,
+      matchIndex,
+    });
+  };
+
+  // 1. Optional homophone suggestion for "on/upon the omitted evidence/record" (never auto-replaced!)
+  const homophoneRe =
+    /\b(?:on|upon|from|in|within)\s+the\s+(omitted\s+(?:evidence|record|exhibits?))\b/gi;
+  let hm: RegExpExecArray | null;
+  while ((hm = homophoneRe.exec(transcript)) !== null) {
+    const phrase = hm[1]!;
+    const idx = hm.index + hm[0].indexOf(phrase);
+    const replacement = phrase.replace(/^omitted/i, (m) =>
+      preserveInitialCase(m, 'admitted')
+    );
+    pushSuggestion(
+      phrase,
+      replacement,
+      'Possible courtroom homophone — keep "omitted" if referring to undisclosed material, or replace with "admitted".',
+      idx
+    );
+  }
+
+  if (!casePublic) return suggestions;
+
+  // 2. Near-miss cast surnames & proper names (surfaced as optional player suggestions only)
+  const canonicalSurnames: string[] = [];
+  for (const member of casePublic.cast) {
+    const parts = member.fullName
+      .replace(/,/g, '')
+      .trim()
+      .split(/\s+/)
+      .filter((p) => p !== 'KC' && p !== 'QC');
+    const surname = parts[parts.length - 1];
+    if (surname && surname.length >= 4 && /^[A-Z][a-zA-Z'-]+$/.test(surname)) {
+      canonicalSurnames.push(surname);
+    }
+  }
+  const surnameLowerSet = new Set(canonicalSurnames.map((s) => s.toLowerCase()));
+
+  const titledRe = /\b(Mr|Mrs|Ms|Miss|Dr|Justice)\.?\s+([A-Z][a-z]{3,})\b/g;
+  let tm: RegExpExecArray | null;
+  while ((tm = titledRe.exec(transcript)) !== null) {
+    const title = tm[1]!;
+    const token = tm[2]!;
+    if (surnameLowerSet.has(token.toLowerCase())) continue;
+    const tl = token.toLowerCase();
+    let bestSurname: string | null = null;
+    let bestDist = 99;
+    for (const cand of canonicalSurnames) {
+      const cl = cand.toLowerCase();
+      if (cl[0] !== tl[0]) continue;
+      const dist = levenshteinDistance(tl, cl);
+      const maxAllowed = cand.length >= 8 ? 3 : cand.length >= 5 ? 2 : 1;
+      if (dist > 0 && dist <= maxAllowed && dist < bestDist) {
+        bestDist = dist;
+        bestSurname = cand;
       }
     }
-
-    const surnameLowerSet = new Set(canonicalSurnames.map((s) => s.toLowerCase()));
-
-    // Repair titled surnames (e.g. "Mrs Marchbrook" -> "Mrs Marchbank", "Mr Colbrook" -> "Mr Colebrook", "Dr. Rahman" -> "Dr Raman")
-    text = text.replace(
-      /\b(Mr|Mrs|Ms|Miss|Dr|Justice)\.\s+([A-Z][a-z]{3,})\b|\b(Mr|Mrs|Ms|Miss|Dr|Justice)\s+([A-Z][a-z]{3,})\b/g,
-      (full, t1?: string, n1?: string, t2?: string, n2?: string) => {
-        const title = (t1 || t2 || '').replace(/\.$/, '');
-        const token = n1 || n2 || '';
-        if (!token || surnameLowerSet.has(token.toLowerCase())) {
-          return `${title} ${token}`;
-        }
-        const tl = token.toLowerCase();
-        let bestSurname: string | null = null;
-        let bestDist = 99;
-        for (const cand of canonicalSurnames) {
-          const cl = cand.toLowerCase();
-          if (cl[0] !== tl[0]) continue;
-          const dist = levenshteinDistance(tl, cl);
-          const maxAllowed = cand.length >= 8 ? 3 : cand.length >= 5 ? 2 : 1;
-          if (dist <= maxAllowed && dist < bestDist) {
-            bestDist = dist;
-            bestSurname = cand;
-          }
-        }
-        return bestSurname ? `${title} ${bestSurname}` : full;
-      }
-    );
-
-    // Repair bare capitalized long surname near-misses (length >= 7, distance <= 2, same 3-letter prefix, e.g. "Marchbrook" -> "Marchbank", "Colbrook" -> "Colebrook")
-    for (const cand of canonicalSurnames) {
-      if (cand.length < 7) continue;
-      const cl = cand.toLowerCase();
-      text = text.replace(/\b([A-Z][a-z]{5,})('s)?\b/g, (full, word: string, poss?: string) => {
-        const wl = word.toLowerCase();
-        if (surnameLowerSet.has(wl)) return full;
-        if (wl.slice(0, 3) !== cl.slice(0, 3)) return full;
-        const dist = levenshteinDistance(wl, cl);
-        if (dist > 0 && dist <= 2) {
-          return `${cand}${poss || ''}`;
-        }
-        return full;
-      });
+    if (bestSurname) {
+      pushSuggestion(
+        tm[0],
+        `${title} ${bestSurname}`,
+        `Close match to case participant "${bestSurname}".`,
+        tm.index
+      );
     }
   }
 
-  return text;
+  // Bare long surname near-misses (e.g. "Marchbrook" -> "Marchbank", "Colbrook" -> "Colebrook")
+  const bareWordRe = /\b([A-Z][a-z]{5,})\b/g;
+  let bm: RegExpExecArray | null;
+  while ((bm = bareWordRe.exec(transcript)) !== null) {
+    const word = bm[1]!;
+    const wl = word.toLowerCase();
+    if (surnameLowerSet.has(wl)) continue;
+    for (const cand of canonicalSurnames) {
+      if (cand.length < 7) continue;
+      const cl = cand.toLowerCase();
+      if (wl.slice(0, 3) !== cl.slice(0, 3)) continue;
+      const dist = levenshteinDistance(wl, cl);
+      if (dist > 0 && dist <= 2) {
+        pushSuggestion(
+          word,
+          cand,
+          `Close match to case participant "${cand}".`,
+          bm.index
+        );
+        break;
+      }
+    }
+  }
+
+  return suggestions;
+}
+
+function doesAudioChunkContainAudibleSpeech(buf: Buffer, mimeType: string): boolean {
+  if (!buf || buf.length < 256) return false;
+  const isRiffWav =
+    mimeType.includes('wav') ||
+    (buf.length >= 44 &&
+      buf.toString('ascii', 0, 4) === 'RIFF' &&
+      buf.toString('ascii', 8, 12) === 'WAVE');
+  if (!isRiffWav) {
+    return buf.length >= 1500;
+  }
+
+  let bitsPerSample = 16;
+  let audioFormat = 1;
+  let sampleRate = 16000;
+  let numChannels = 1;
+  let dataOffset = 44;
+  let dataByteLen = Math.max(0, buf.length - 44);
+
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const cid = buf.toString('ascii', offset, offset + 4);
+    const csize = buf.readUInt32LE(offset + 4);
+    const body = offset + 8;
+    if (cid === 'fmt ' && csize >= 16 && body + 16 <= buf.length) {
+      audioFormat = buf.readUInt16LE(body);
+      numChannels = Math.max(1, buf.readUInt16LE(body + 2));
+      sampleRate = Math.max(8000, buf.readUInt32LE(body + 4));
+      bitsPerSample = buf.readUInt16LE(body + 14);
+    } else if (cid === 'data') {
+      dataOffset = body;
+      dataByteLen = Math.min(csize, buf.length - body);
+      break;
+    }
+    offset = body + csize + (csize % 2);
+  }
+
+  const bytesPerSample = Math.max(1, bitsPerSample / 8);
+  const frameStride = bytesPerSample * numChannels;
+  const totalFrames = Math.floor(dataByteLen / frameStride);
+  if (totalFrames < sampleRate * 0.4) return false;
+
+  let sumSq = 0;
+  let peak = 0;
+  let count = 0;
+  const step = Math.max(1, Math.floor(totalFrames / 4000));
+  for (let f = 0; f < totalFrames; f += step) {
+    const p = dataOffset + f * frameStride;
+    if (p + bytesPerSample > buf.length) break;
+    let s = 0;
+    if (audioFormat === 1 && bitsPerSample === 16) {
+      s = Math.abs(buf.readInt16LE(p));
+    } else if (audioFormat === 1 && bitsPerSample === 8) {
+      s = Math.abs(buf.readUInt8(p) - 128) * 256;
+    } else if (audioFormat === 3 && bitsPerSample === 32) {
+      s = Math.round(Math.min(1, Math.abs(buf.readFloatLE(p) || 0)) * 32767);
+    }
+    if (s > peak) peak = s;
+    sumSq += s * s;
+    count += 1;
+  }
+  const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+  return rms >= 180 || peak >= 900;
+}
+
+function formatClockMmSs(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+interface SingleChunkTranscriptionOutcome {
+  text: string;
+  durationSec: number;
+  hadAudibleSpeech: boolean;
+  failureReason?: 'EMPTY_AFTER_RETRY' | 'PROVIDER_ERROR';
+  errorDetail?: string;
 }
 
 async function transcribeSingleChunkWithFish(params: {
@@ -745,7 +886,7 @@ async function transcribeSingleChunkWithFish(params: {
   mimeType: string;
   chunkIndex: number;
   keyterms: string[];
-}): Promise<{ text: string; durationSec: number }> {
+}): Promise<SingleChunkTranscriptionOutcome> {
   const ext = params.mimeType.includes('mp4')
     ? 'm4a'
     : params.mimeType.includes('wav')
@@ -753,9 +894,11 @@ async function transcribeSingleChunkWithFish(params: {
       : params.mimeType.includes('mpeg') || params.mimeType.includes('mp3')
         ? 'mp3'
         : 'webm';
+  const hadAudibleSpeech = doesAudioChunkContainAudibleSpeech(params.buf, params.mimeType);
 
   let lastErr: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let lastDuration = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const res = await params.fishClient.speechToText.convert({
         audio: new File([new Uint8Array(params.buf)], `speech_chunk_${params.chunkIndex}.${ext}`, {
@@ -768,18 +911,34 @@ async function transcribeSingleChunkWithFish(params: {
         text_format: 'written',
         keyterms: params.keyterms.length > 0 ? params.keyterms : undefined,
       });
-      return {
-        text: (res.text || '').trim(),
-        durationSec: Number.isFinite(res.duration) ? res.duration : 0,
-      };
+      const text = (res.text || '').trim();
+      lastDuration = Number.isFinite(res.duration) ? res.duration : 0;
+      if (text || !hadAudibleSpeech) {
+        return {
+          text,
+          durationSec: lastDuration,
+          hadAudibleSpeech,
+        };
+      }
+      // Audible speech chunk returned empty string — retry before flagging gap!
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
     } catch (err) {
       lastErr = err;
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 400));
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 180));
       }
     }
   }
-  throw lastErr;
+
+  return {
+    text: '',
+    durationSec: lastDuration,
+    hadAudibleSpeech,
+    failureReason: lastErr ? 'PROVIDER_ERROR' : 'EMPTY_AFTER_RETRY',
+    errorDetail: lastErr instanceof Error ? lastErr.message : undefined,
+  };
 }
 
 async function transcribeSingleChunkWithOpenAi(params: {
@@ -788,7 +947,7 @@ async function transcribeSingleChunkWithOpenAi(params: {
   mimeType: string;
   chunkIndex: number;
   keyterms: string[];
-}): Promise<{ text: string; durationSec: number }> {
+}): Promise<SingleChunkTranscriptionOutcome> {
   const ext = params.mimeType.includes('mp4')
     ? 'm4a'
     : params.mimeType.includes('wav')
@@ -796,9 +955,10 @@ async function transcribeSingleChunkWithOpenAi(params: {
       : params.mimeType.includes('mpeg') || params.mimeType.includes('mp3')
         ? 'mp3'
         : 'webm';
+  const hadAudibleSpeech = doesAudioChunkContainAudibleSpeech(params.buf, params.mimeType);
 
   const promptHint = [
-    'Transcribe verbatim in British English legal spelling (offence, defence, authorised, admitted evidence).',
+    'Transcribe verbatim in British English legal spelling (offence, defence, authorised).',
     params.keyterms.length > 0
       ? `Expected proper names, exhibits, and figures: ${params.keyterms.slice(0, 64).join(', ')}.`
       : '',
@@ -806,25 +966,105 @@ async function transcribeSingleChunkWithOpenAi(params: {
     .filter(Boolean)
     .join(' ');
 
-  const file = await toFile(params.buf, `speech_chunk_${params.chunkIndex}.${ext}`, {
-    type: params.mimeType,
-  });
-  const tr = await params.openAiClient.audio.transcriptions.create({
-    model: SERVER_CONFIG.models.transcribeModel,
-    file,
-    language: 'en',
-    prompt: promptHint,
-  });
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const file = await toFile(params.buf, `speech_chunk_${params.chunkIndex}.${ext}`, {
+        type: params.mimeType,
+      });
+      const tr = await params.openAiClient.audio.transcriptions.create({
+        model: SERVER_CONFIG.models.transcribeModel,
+        file,
+        language: 'en',
+        prompt: promptHint,
+      });
+      const text = (tr.text || '').trim();
+      if (text || !hadAudibleSpeech) {
+        return {
+          text,
+          durationSec: 0,
+          hadAudibleSpeech,
+        };
+      }
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 180));
+      }
+    }
+  }
+
   return {
-    text: (tr.text || '').trim(),
+    text: '',
     durationSec: 0,
+    hadAudibleSpeech,
+    failureReason: lastErr ? 'PROVIDER_ERROR' : 'EMPTY_AFTER_RETRY',
+    errorDetail: lastErr instanceof Error ? lastErr.message : undefined,
+  };
+}
+
+function assembleMultiChunkTranscriptWithGapWarnings(
+  outcomes: Array<{
+    outcome: SingleChunkTranscriptionOutcome;
+    estDurationSec: number;
+  }>
+): {
+  rawJoinedText: string;
+  chunkWarnings: SpeechChunkGapWarning[];
+  totalDurationSec: number;
+} {
+  const totalChunks = outcomes.length;
+  const parts: string[] = [];
+  const chunkWarnings: SpeechChunkGapWarning[] = [];
+  let cursorSec = 0;
+
+  // If EVERY chunk failed with PROVIDER_ERROR, surface the provider outage cleanly
+  const allProviderFailed =
+    totalChunks > 0 && outcomes.every((o) => o.outcome.failureReason === 'PROVIDER_ERROR');
+  if (allProviderFailed) {
+    throw new Error(
+      outcomes[0]?.outcome.errorDetail || 'Speech transcription service failed across all audio segments.'
+    );
+  }
+
+  for (let i = 0; i < totalChunks; i++) {
+    const { outcome, estDurationSec } = outcomes[i]!;
+    const segDur = outcome.durationSec || estDurationSec || 15;
+    const startSec = cursorSec;
+    const endSec = cursorSec + segDur;
+    cursorSec = endSec;
+
+    if (outcome.text) {
+      parts.push(outcome.text);
+    } else if (outcome.hadAudibleSpeech || outcome.failureReason === 'PROVIDER_ERROR') {
+      const rangeStr = `${formatClockMmSs(startSec)}–${formatClockMmSs(endSec)}`;
+      const marker = `[INAUDIBLE / TRANSCRIPTION GAP ~${rangeStr}]`;
+      parts.push(marker);
+      chunkWarnings.push({
+        chunkIndex: i,
+        totalChunks,
+        approxStartSec: Math.round(startSec),
+        approxEndSec: Math.round(endSec),
+        reason: outcome.failureReason || 'EMPTY_AFTER_RETRY',
+        message: `Segment ${i + 1} of ${totalChunks} (~${rangeStr}) returned no words after retrying. Check ${marker} in your draft before submitting.`,
+      });
+    }
+  }
+
+  return {
+    rawJoinedText: parts.join(' ').trim(),
+    chunkWarnings,
+    totalDurationSec: cursorSec,
   };
 }
 
 /**
  * Transcribes spoken courtroom monologues (including 5+ minute speeches) with
- * case-specific vocabulary hints, automatic silence-valley WAV chunking, and
- * British English spelling normalization.
+ * case-specific vocabulary hints, automatic silence-valley WAV chunking, British English
+ * spelling normalization, non-destructive mishearing suggestions, and explicit gap warnings.
  */
 export async function transcribeCourtroomAudio(
   input: TranscribeCourtroomAudioInput
@@ -906,9 +1146,11 @@ export async function transcribeCourtroomAudio(
 
   if (useFish && fishKey) {
     const fishClient = new FishAudioClient({ apiKey: fishKey });
-    const chunkResults = new Array<{ text: string; durationSec: number }>(preparedChunks.length);
+    const chunkOutcomes = new Array<{
+      outcome: SingleChunkTranscriptionOutcome;
+      estDurationSec: number;
+    }>(preparedChunks.length);
 
-    // Bounded concurrency of 2 keeps multi-minute speeches fast (~3–5s for 5 mins) while preserving strict order
     let nextIdx = 0;
     const workerCount = Math.min(2, preparedChunks.length);
     await Promise.all(
@@ -923,43 +1165,48 @@ export async function transcribeCourtroomAudio(
             chunkIndex: idx,
             keyterms,
           });
-          chunkResults[idx] = {
-            text: out.text,
-            durationSec: out.durationSec || item.estDurationSec,
+          chunkOutcomes[idx] = {
+            outcome: out,
+            estDurationSec: item.estDurationSec,
           };
         }
       })
     );
 
-    const totalDurationSec = chunkResults.reduce((acc, r) => acc + (r?.durationSec || 0), 0);
-    const joinedRaw = chunkResults
-      .map((r) => (r?.text || '').trim())
-      .filter(Boolean)
-      .join(' ');
-    const normalized = normalizeBritishCourtroomTranscript(joinedRaw, input.casePublic);
+    const assembled = assembleMultiChunkTranscriptWithGapWarnings(chunkOutcomes);
+    const normalized = normalizeBritishCourtroomTranscript(
+      assembled.rawJoinedText,
+      input.casePublic
+    );
+    const suggestions = detectPotentialSpeechMishearings(normalized, input.casePublic);
 
     await usageRecorder({
       caseId: input.caseId,
       provider: 'fish',
       operation: 'closing_speech_transcribe',
       model: SERVER_CONFIG.models.fishTranscribeModel,
-      durationSec: Math.round(totalDurationSec),
-      estimatedCostUsd: Number((((totalDurationSec || 10) / 3600) * 0.06).toFixed(6)),
+      durationSec: Math.round(assembled.totalDurationSec),
+      estimatedCostUsd: Number((((assembled.totalDurationSec || 10) / 3600) * 0.06).toFixed(6)),
       latencyMs: Date.now() - startMs,
     });
 
     return {
       text: normalized,
+      rawOriginalText: assembled.rawJoinedText,
+      suggestions,
+      chunkWarnings: assembled.chunkWarnings,
       chunkCount: preparedChunks.length,
-      totalDurationSec,
+      totalDurationSec: assembled.totalDurationSec,
       keytermsUsedCount: keyterms.length,
       provider: 'fish',
     };
   }
 
   const openAiClient = new OpenAI({ apiKey: openAiKey!, timeout: 90_000 });
-  const chunkTexts: string[] = [];
-  let totalEstSec = 0;
+  const chunkOutcomes: Array<{
+    outcome: SingleChunkTranscriptionOutcome;
+    estDurationSec: number;
+  }> = [];
   for (let i = 0; i < preparedChunks.length; i++) {
     const item = preparedChunks[i]!;
     const out = await transcribeSingleChunkWithOpenAi({
@@ -969,25 +1216,33 @@ export async function transcribeCourtroomAudio(
       chunkIndex: i,
       keyterms,
     });
-    if (out.text) chunkTexts.push(out.text);
-    totalEstSec += item.estDurationSec || 30;
+    chunkOutcomes.push({
+      outcome: out,
+      estDurationSec: item.estDurationSec || 30,
+    });
   }
 
-  const normalized = normalizeBritishCourtroomTranscript(chunkTexts.join(' '), input.casePublic);
+  const assembled = assembleMultiChunkTranscriptWithGapWarnings(chunkOutcomes);
+  const normalized = normalizeBritishCourtroomTranscript(assembled.rawJoinedText, input.casePublic);
+  const suggestions = detectPotentialSpeechMishearings(normalized, input.casePublic);
+
   await usageRecorder({
     caseId: input.caseId,
     provider: 'openai',
     operation: 'closing_speech_transcribe',
     model: SERVER_CONFIG.models.transcribeModel,
-    durationSec: Math.round(totalEstSec),
-    estimatedCostUsd: Number(((Math.max(30, totalEstSec) / 60) * 0.006).toFixed(6)),
+    durationSec: Math.round(assembled.totalDurationSec),
+    estimatedCostUsd: Number(((Math.max(30, assembled.totalDurationSec) / 60) * 0.006).toFixed(6)),
     latencyMs: Date.now() - startMs,
   });
 
   return {
     text: normalized,
+    rawOriginalText: assembled.rawJoinedText,
+    suggestions,
+    chunkWarnings: assembled.chunkWarnings,
     chunkCount: preparedChunks.length,
-    totalDurationSec: totalEstSec,
+    totalDurationSec: assembled.totalDurationSec,
     keytermsUsedCount: keyterms.length,
     provider: 'openai',
   };

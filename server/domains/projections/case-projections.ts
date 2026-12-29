@@ -11,6 +11,7 @@
  */
 
 import crypto from 'node:crypto';
+import { sanitizePlayerSubmittedText } from '../../../src/shared/completion-utils.js';
 import { formatRulesForPrompt, type AdvocateRole, type ProceduralStage } from '../../../src/shared/rules.js';
 import type {
   CasePublic,
@@ -244,6 +245,7 @@ export function verifyClosedCourtRecordBeforeDeliberation(params: {
   casePublic: CasePublic;
   judgeInput: JudgeSessionInput;
   truthHashCommitment?: string;
+  rawSubmittedPlayerClosing?: string;
 }): {
   passed: boolean;
   failures: string[];
@@ -262,19 +264,44 @@ export function verifyClosedCourtRecordBeforeDeliberation(params: {
   const failures: string[] = [];
   const serialized = JSON.stringify(judgeInput);
 
-  // 1. Final corrected player closing speech check
+  // 1. Final corrected player closing speech check — compare Judge's copy directly against raw player submission (Review Point 1)
   let finalCorrectedPlayerClosingIncluded = true;
-  if (casePublic.closingDeliveredByPlayer && casePublic.playerClosingTranscript?.trim()) {
+  const latestPlayerClosingUtt = [...casePublic.courtTranscript]
+    .reverse()
+    .find(
+      (u) =>
+        u.stage === 'TRIAL_CLOSING' &&
+        u.speakerRole === 'PLAYER_COUNSEL' &&
+        u.isAdvocacyOnly &&
+        !u.struckFromRecord
+    );
+  const rawPlayerClosingSource =
+    params.rawSubmittedPlayerClosing ??
+    casePublic.rawPlayerClosingSubmitted ??
+    latestPlayerClosingUtt?.rawSubmittedText ??
+    casePublic.playerClosingTranscript;
+
+  if (casePublic.closingDeliveredByPlayer && rawPlayerClosingSource?.trim()) {
     const playerClosings = judgeInput.advocacyAddresses.filter(
       (a) => a.stage === 'TRIAL_CLOSING' && a.counselSide === casePublic.playerRole
     );
+    const expectedJudgeClosing = sanitizePlayerSubmittedText(rawPlayerClosingSource);
+    const actualJudgeClosing = playerClosings[0]?.speechTranscript.trim() || '';
+    const extractTokens = (s: string) => s.toLowerCase().match(/[a-z0-9£]+/g) || [];
+    const rawTokens = extractTokens(rawPlayerClosingSource);
+    const judgeTokens = extractTokens(actualJudgeClosing);
+    const allRawWordsPreserved =
+      rawTokens.length === judgeTokens.length &&
+      rawTokens.every((tok, idx) => tok === judgeTokens[idx]);
+
     if (
       playerClosings.length !== 1 ||
-      playerClosings[0]!.speechTranscript.trim() !== casePublic.playerClosingTranscript.trim()
+      actualJudgeClosing !== expectedJudgeClosing ||
+      !allRawWordsPreserved
     ) {
       finalCorrectedPlayerClosingIncluded = false;
       failures.push(
-        'Player closing speech in JudgeSessionInput does not match final corrected playerClosingTranscript.'
+        'Player closing speech in JudgeSessionInput lost words or diverged from the raw player submission.'
       );
     }
   }
@@ -482,10 +509,55 @@ export interface OpposingCounselProjection {
     textExcerpt: string;
   }>;
   recentCourtTranscript: TranscriptUtterance[];
+  earlierCourtRecordSummary?: string;
   lastSustainedObjectionAgainstOpponent?: {
     struckQuestionText: string;
     strikeReason: string;
   } | null;
+}
+
+function summarizeEarlierCourtTurns(earlierTurns: TranscriptUtterance[]): string {
+  if (earlierTurns.length === 0) return '';
+  const witnessLines: string[] = [];
+  const openingLines: string[] = [];
+  const exhibitsCited = new Set<string>();
+
+  for (const u of earlierTurns) {
+    for (const eid of u.referencedEvidenceIds || []) exhibitsCited.add(eid);
+    if (u.isAdvocacyOnly && u.stage === 'TRIAL_OPENING') {
+      openingLines.push(`[Turn #${u.sequenceNumber}] ${u.speakerName} (Opening): ${u.text.slice(0, 260)}`);
+      continue;
+    }
+    if (
+      !u.isAdvocacyOnly &&
+      u.speakerRole !== 'PLAYER_COUNSEL' &&
+      u.speakerRole !== 'OPPOSING_COUNSEL' &&
+      u.speakerRole !== 'PRESIDING_JUDGE' &&
+      u.speakerRole !== 'REFEREE_CLERK'
+    ) {
+      const exTag =
+        u.referencedEvidenceIds && u.referencedEvidenceIds.length > 0
+          ? ` [Exhibits: ${u.referencedEvidenceIds.join(', ')}]`
+          : '';
+      witnessLines.push(
+        `[Turn #${u.sequenceNumber}] ${u.speakerName}${exTag}: ${u.text.slice(0, 280)}`
+      );
+    }
+  }
+
+  const parts: string[] = [
+    `SUMMARY OF EARLIER NON-STRUCK COURT RECORD (${earlierTurns.length} earlier turns preceding the recent 300-turn window):`,
+  ];
+  if (exhibitsCited.size > 0) {
+    parts.push(`Exhibits referenced in earlier turns: ${[...exhibitsCited].join(', ')}.`);
+  }
+  if (openingLines.length > 0) {
+    parts.push(`Earlier Opening Submissions:\n${openingLines.join('\n')}`);
+  }
+  if (witnessLines.length > 0) {
+    parts.push(`Earlier Sworn Witness Answers:\n${witnessLines.join('\n')}`);
+  }
+  return parts.join('\n');
 }
 
 export function isDossierItemVisibleToOpposingCounsel(
@@ -550,6 +622,15 @@ export function buildOpposingCounselProjection(
         }
       : null;
 
+  const nonStruckAll = casePublic.courtTranscript.filter((u) => !u.struckFromRecord);
+  const recentWindowLimit = 300;
+  const earlierOverflow =
+    nonStruckAll.length > recentWindowLimit
+      ? nonStruckAll.slice(0, nonStruckAll.length - recentWindowLimit)
+      : [];
+  const earlierCourtRecordSummary =
+    earlierOverflow.length > 0 ? summarizeEarlierCourtTurns(earlierOverflow) : undefined;
+
   return {
     caseTitle: casePublic.caseTitle,
     jurisdictionName: casePublic.jurisdictionName,
@@ -587,9 +668,8 @@ export function buildOpposingCounselProjection(
         .join('\n\n')
         .slice(0, 32000),
     })),
-    recentCourtTranscript: casePublic.courtTranscript
-      .filter((u) => !u.struckFromRecord)
-      .slice(-300),
+    recentCourtTranscript: nonStruckAll.slice(-recentWindowLimit),
+    ...(earlierCourtRecordSummary ? { earlierCourtRecordSummary } : {}),
     lastSustainedObjectionAgainstOpponent,
   };
 }

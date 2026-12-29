@@ -153,6 +153,23 @@ export interface PlayerNotebook {
   witnessFreeformScratchpad?: Record<string, string>;
 }
 
+export interface SpeechMishearingSuggestion {
+  suggestionId: string;
+  heardText: string;
+  suggestedText: string;
+  reason: string;
+  matchIndex: number;
+}
+
+export interface SpeechChunkGapWarning {
+  chunkIndex: number;
+  totalChunks: number;
+  approxStartSec: number;
+  approxEndSec: number;
+  reason: 'EMPTY_AFTER_RETRY' | 'PROVIDER_ERROR';
+  message: string;
+}
+
 export interface TranscriptUtterance {
   utteranceId: string;
   sequenceNumber: number;
@@ -162,7 +179,8 @@ export interface TranscriptUtterance {
   speakerName: string;
   speakerRole: CharacterCourtRole | 'PLAYER_COUNSEL';
   text: string;
-  originalSttText?: string; // Preserved if player fixed a material STT typo
+  rawSubmittedText?: string; // Exact raw string submitted by player before asterisk unwrapping
+  originalSttText?: string; // Preserved original raw ASR transcript
   sttCorrected?: boolean;
   spokenAudioUrl?: string; // Durable saved clip URL for zero-cost replay (#19 & #43)
   referencedEvidenceIds: string[];
@@ -460,6 +478,7 @@ export interface CasePublic {
   closingDeliveredByPlayer: boolean;
   closingDeliveredByOpponent: boolean;
   playerClosingTranscript?: string;
+  rawPlayerClosingSubmitted?: string;
   opponentClosingTranscript?: string;
   opponentClosingAudioUrl?: string;
   trialState?: TrialProceedingsState;

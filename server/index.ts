@@ -88,7 +88,9 @@ import { transcribeCourtroomAudio } from './domains/voice/stt-transcriber.js';
 import { verifyClosedCourtRecordBeforeDeliberation } from './domains/projections/case-projections.js';
 import {
   getJudicialFormsOfAddress,
+  prepareFinalSpokenJudgmentText,
   sanitizeBenchFormsOfAddress,
+  sanitizePlayerSubmittedText,
   stripAllStageDirections,
 } from '../src/shared/completion-utils.js';
 import type { AdvocateRole, ObjectionGround, ProceduralStage } from '../src/shared/rules.js';
@@ -97,11 +99,12 @@ import {
   deriveEffectiveTrialState,
   getEligibleTrialWitnessesForSide,
   type CasePublic,
+  type VerdictLockedPublic,
 } from '../src/shared/types.js';
 
 const revealService = createPostVerdictRevealService(defaultTruthVault);
 
-export async function createAppServer() {
+export async function createAppServer(_overrides?: unknown) {
   await loadEncryptedRuntimeKeysOnBoot();
 
   const app = express();
@@ -816,6 +819,119 @@ export async function createAppServer() {
     return resolveFishLive3VoiceForCharacter(member, c.cast, c.caseId).referenceId;
   }
 
+  async function trySynthesizeMissingOpponentClosingAudio(
+    c: CasePublic
+  ): Promise<{ caseData: CasePublic; audioWarning?: string }> {
+    if (!c.closingDeliveredByOpponent || c.opponentClosingAudioUrl) {
+      return { caseData: c };
+    }
+    const oppTurn = [...c.courtTranscript]
+      .reverse()
+      .find(
+        (u) =>
+          u.stage === 'TRIAL_CLOSING' &&
+          u.speakerRole === 'OPPOSING_COUNSEL' &&
+          u.isAdvocacyOnly &&
+          !u.struckFromRecord
+      );
+    if (!oppTurn?.text?.trim()) {
+      return { caseData: c };
+    }
+    const hasAudioProvider = Boolean(
+      getProviderKey('FISH_API_KEY') || getProviderKey('OPENAI_API_KEY')
+    );
+    try {
+      const oppVoice = await synthesizeSpokenClip({
+        caseId: c.caseId,
+        text: oppTurn.text,
+        voiceRole: 'OPPOSING_COUNSEL',
+        fishVoiceReferenceId: getCastFishVoiceRef(c, oppTurn.speakerId, 'OPPOSING_COUNSEL'),
+        requireCompleteAudio: hasAudioProvider,
+      });
+      if (!oppVoice.publicUrl) {
+        return {
+          caseData: c,
+          audioWarning:
+            'Opposing counsel voice audio is temporarily unavailable; full written closing is saved and audio can be retried.',
+        };
+      }
+      const updated = await defaultCourtEngine.casesRepo.transact(c.caseId, (curr) => {
+        if (!curr) throw new Error('Case missing');
+        curr.opponentClosingAudioUrl = oppVoice.publicUrl;
+        const u = curr.courtTranscript.find((item) => item.utteranceId === oppTurn.utteranceId);
+        if (u) u.spokenAudioUrl = oppVoice.publicUrl;
+        return { next: curr, result: curr };
+      });
+      return { caseData: updated };
+    } catch (audioErr) {
+      console.warn(
+        `[AudioRetryable] Opponent closing TTS failed after written speech was saved (${c.caseId}):`,
+        audioErr instanceof Error ? audioErr.message : audioErr
+      );
+      return {
+        caseData: c,
+        audioWarning:
+          'Opposing counsel voice audio could not be generated right now; full written speech is saved and you can retry audio.',
+      };
+    }
+  }
+
+  async function trySynthesizeMissingVerdictAudio(
+    c: CasePublic,
+    v: VerdictLockedPublic
+  ): Promise<{
+    caseState: CasePublic;
+    lockedVerdict: VerdictLockedPublic;
+    audioWarning?: string;
+  }> {
+    if (v.spokenAudioUrl) {
+      return { caseState: c, lockedVerdict: v };
+    }
+    const hasAudioProvider = Boolean(
+      getProviderKey('FISH_API_KEY') || getProviderKey('OPENAI_API_KEY')
+    );
+    try {
+      const finalSpokenJudgmentText = prepareFinalSpokenJudgmentText(
+        v.fullWrittenJudgment,
+        v.verdict
+      );
+      const spoken = await synthesizeSpokenClip({
+        caseId: c.caseId,
+        text: finalSpokenJudgmentText,
+        voiceRole: 'PRESIDING_JUDGE',
+        fishVoiceReferenceId: getCastFishVoiceRef(c, undefined, 'PRESIDING_JUDGE'),
+        requireCompleteAudio: hasAudioProvider,
+      });
+      if (!spoken.publicUrl) {
+        return {
+          caseState: c,
+          lockedVerdict: v,
+          audioWarning:
+            'Spoken judgment narration is temporarily unavailable; the written verdict is locked and audio can be retried.',
+        };
+      }
+      const attached = await defaultCourtEngine.attachVerdictSpokenAudio(
+        c.caseId,
+        spoken.publicUrl
+      );
+      return {
+        caseState: attached.caseState,
+        lockedVerdict: attached.lockedVerdict,
+      };
+    } catch (audioErr) {
+      console.warn(
+        `[AudioRetryable] Verdict TTS failed AFTER written verdict was locked (${c.caseId}):`,
+        audioErr instanceof Error ? audioErr.message : audioErr
+      );
+      return {
+        caseState: c,
+        lockedVerdict: v,
+        audioWarning:
+          'Spoken judgment audio failed while the voice service was unavailable. Your written verdict is safely locked — tap "Try the audio again" to generate narration without re-running the Judge.',
+      };
+    }
+  }
+
   async function ensureOpponentCrownClosingIfEnteringAsDefence(
     c: CasePublic,
     reqEngine: string | null,
@@ -839,30 +955,17 @@ export async function createAppServer() {
           isAdvocacyOnly: true,
         });
         updated = oTurn.caseState;
-        if (!skipTts) {
-          const hasAudioProvider = Boolean(
-            getProviderKey('FISH_API_KEY') || getProviderKey('OPENAI_API_KEY')
-          );
-          const oppVoice = await synthesizeSpokenClip({
-            caseId: updated.caseId,
-            text: oppClosing,
-            voiceRole: 'OPPOSING_COUNSEL',
-            fishVoiceReferenceId: getCastFishVoiceRef(updated, oppBrief.characterId, 'OPPOSING_COUNSEL'),
-            requireCompleteAudio: hasAudioProvider,
-          });
-          if (oppVoice.publicUrl) {
-            updated = await defaultCourtEngine.casesRepo.transact(updated.caseId, (curr) => {
-              if (!curr) throw new Error('Case missing');
-              curr.opponentClosingAudioUrl = oppVoice.publicUrl;
-              const u = curr.courtTranscript.find(
-                (item) => item.utteranceId === oTurn.utterance.utteranceId
-              );
-              if (u) u.spokenAudioUrl = oppVoice.publicUrl;
-              return { next: curr, result: curr };
-            });
-          }
-        }
       }
+    }
+    if (
+      updated.currentStage === 'TRIAL_CLOSING' &&
+      updated.opposingRole === 'PROSECUTION' &&
+      updated.closingDeliveredByOpponent &&
+      !updated.opponentClosingAudioUrl &&
+      !skipTts
+    ) {
+      const audioRes = await trySynthesizeMissingOpponentClosingAudio(updated);
+      updated = audioRes.caseData;
     }
     return updated;
   }
@@ -1471,6 +1574,8 @@ export async function createAppServer() {
   app.post('/api/cases/:caseId/opening', async (req, res, next) => {
     try {
       const text = String(req.body?.transcript || '').trim();
+      const originalSttText =
+        typeof req.body?.originalSttText === 'string' ? req.body.originalSttText : undefined;
       const skipTts = Boolean(req.body?.skipTts);
       const reqEngine = req.header('X-Court-Engine') || null;
       if (!text) {
@@ -1485,6 +1590,7 @@ export async function createAppServer() {
         speakerName: `${c.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
         speakerRole: 'PLAYER_COUNSEL',
         text,
+        originalSttText,
         isAdvocacyOnly: true,
       });
       let updated = resTurn.caseState;
@@ -1504,23 +1610,30 @@ export async function createAppServer() {
           });
           updated = oppTurn.caseState;
           if (!skipTts) {
-            const clip = await synthesizeSpokenClip({
-              caseId: updated.caseId,
-              text: oppSpeech,
-              voiceRole: 'OPPOSING_COUNSEL',
-              fishVoiceReferenceId: getCastFishVoiceRef(updated, oppBrief.characterId, 'OPPOSING_COUNSEL'),
-              cacheKey: `opp-opening:${updated.caseId}:${oppTurn.utterance.utteranceId}`,
-            });
-            if (clip.publicUrl) {
-              updated = await defaultCourtEngine.casesRepo.transact(updated.caseId, (curr) => {
-                if (!curr) throw new Error('Case missing');
-                curr.opponentOpeningAudioUrl = clip.publicUrl;
-                const u = curr.courtTranscript.find(
-                  (item) => item.utteranceId === oppTurn.utterance.utteranceId
-                );
-                if (u) u.spokenAudioUrl = clip.publicUrl;
-                return { next: curr, result: curr };
+            try {
+              const clip = await synthesizeSpokenClip({
+                caseId: updated.caseId,
+                text: oppSpeech,
+                voiceRole: 'OPPOSING_COUNSEL',
+                fishVoiceReferenceId: getCastFishVoiceRef(updated, oppBrief.characterId, 'OPPOSING_COUNSEL'),
+                cacheKey: `opp-opening:${updated.caseId}:${oppTurn.utterance.utteranceId}`,
               });
+              if (clip.publicUrl) {
+                updated = await defaultCourtEngine.casesRepo.transact(updated.caseId, (curr) => {
+                  if (!curr) throw new Error('Case missing');
+                  curr.opponentOpeningAudioUrl = clip.publicUrl;
+                  const u = curr.courtTranscript.find(
+                    (item) => item.utteranceId === oppTurn.utterance.utteranceId
+                  );
+                  if (u) u.spokenAudioUrl = clip.publicUrl;
+                  return { next: curr, result: curr };
+                });
+              }
+            } catch (audioErr) {
+              console.warn(
+                `[AudioRetryable] Opponent opening TTS failed (${updated.caseId}):`,
+                audioErr instanceof Error ? audioErr.message : audioErr
+              );
             }
           }
           if (updated.opposingRole === 'PROSECUTION') {
@@ -1871,7 +1984,7 @@ export async function createAppServer() {
 
       const judgeProfile = c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
       const cleanedFoundation = sanitizeBenchFormsOfAddress(
-        stripAllStageDirections(body.foundationArgument),
+        sanitizePlayerSubmittedText(body.foundationArgument),
         judgeProfile?.fullName
       );
 
@@ -1996,6 +2109,9 @@ export async function createAppServer() {
         });
         res.json({
           text: result.text,
+          rawOriginalText: result.rawOriginalText,
+          suggestions: result.suggestions,
+          chunkWarnings: result.chunkWarnings,
           chunkCount: result.chunkCount,
           totalDurationSec: result.totalDurationSec,
           keytermsUsedCount: result.keytermsUsedCount,
@@ -2020,6 +2136,8 @@ export async function createAppServer() {
   app.post('/api/cases/:caseId/closing', async (req, res, next) => {
     try {
       const text = String(req.body?.transcript || '').trim();
+      const originalSttText =
+        typeof req.body?.originalSttText === 'string' ? req.body.originalSttText : undefined;
       const reqEngine = req.header('X-Court-Engine') || null;
       if (!text) {
         throw new LegalRuleError('EMPTY_CLOSING', 'Closing argument cannot be empty.');
@@ -2036,10 +2154,12 @@ export async function createAppServer() {
         speakerName: `${c.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
         speakerRole: 'PLAYER_COUNSEL',
         text,
+        originalSttText,
         isAdvocacyOnly: true,
       });
       c = pTurn.caseState;
 
+      // 1. Save written Opposing Closing FIRST so a TTS outage never drops or regenerates it
       if (!c.closingDeliveredByOpponent) {
         const oppBrief = await defaultTruthVault.getOpposingBrief(c.caseId);
         if (oppBrief) {
@@ -2053,36 +2173,21 @@ export async function createAppServer() {
             isAdvocacyOnly: true,
           });
           c = oTurn.caseState;
-
-          if (!req.body?.skipTts) {
-            const hasAudioProvider = Boolean(
-              getProviderKey('FISH_API_KEY') || getProviderKey('OPENAI_API_KEY')
-            );
-            const oppVoice = await synthesizeSpokenClip({
-              caseId: c.caseId,
-              text: oppClosing,
-              voiceRole: 'OPPOSING_COUNSEL',
-              fishVoiceReferenceId: getCastFishVoiceRef(c, oppBrief.characterId, 'OPPOSING_COUNSEL'),
-              requireCompleteAudio: hasAudioProvider,
-            });
-            if (oppVoice.publicUrl) {
-              c = await defaultCourtEngine.casesRepo.transact(c.caseId, (curr) => {
-                if (!curr) throw new Error('Case missing');
-                curr.opponentClosingAudioUrl = oppVoice.publicUrl;
-                const u = curr.courtTranscript.find(
-                  (item) => item.utteranceId === oTurn.utterance.utteranceId
-                );
-                if (u) u.spokenAudioUrl = oppVoice.publicUrl;
-                return { next: curr, result: curr };
-              });
-            }
-          }
         }
+      }
+
+      // 2. Independently synthesize missing Opposing Closing audio as a non-fatal retryable step
+      let audioSynthesisWarning: string | undefined;
+      if (c.closingDeliveredByOpponent && !c.opponentClosingAudioUrl && !req.body?.skipTts) {
+        const audioRes = await trySynthesizeMissingOpponentClosingAudio(c);
+        c = audioRes.caseData;
+        audioSynthesisWarning = audioRes.audioWarning;
       }
 
       res.json({
         playerClosingUtteranceId: pTurn.utterance.utteranceId,
         caseData: c,
+        ...(audioSynthesisWarning ? { audioSynthesisWarning } : {}),
         guidedPrompt: getGuidedApprenticeshipPromptForState(c),
       });
     } catch (err) {
@@ -2105,18 +2210,28 @@ export async function createAppServer() {
     }
   });
 
-  // Request Blind Judicial Verdict (STRICTLY ANTHROPIC ONLY -> Verifies Closed Record -> Saves Dev Audit -> Commits & Locks VerdictLockedPublic!)
+  // Request Blind Judicial Verdict (STRICTLY ANTHROPIC ONLY -> Verifies Closed Record -> Saves Dev Audit -> Locks Written Verdict FIRST -> Separate Retryable Narration Audio!)
   app.post('/api/cases/:caseId/verdict', async (req, res, next) => {
     try {
       let c = await defaultCourtEngine.getCase(req.params.caseId);
       if (!c) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
 
-      // Idempotent if already locked
+      // Idempotent if already locked: NEVER call the Judge again! If audio was missing, attempt only audio synthesis.
       if (c.verdict && c.verdict.immutableLock) {
+        let outCase = c;
+        let outVerdict = c.verdict;
+        let audioSynthesisWarning: string | undefined;
+        if (!outVerdict.spokenAudioUrl && !req.body?.skipTts) {
+          const audioAttempt = await trySynthesizeMissingVerdictAudio(outCase, outVerdict);
+          outCase = audioAttempt.caseState;
+          outVerdict = audioAttempt.lockedVerdict;
+          audioSynthesisWarning = audioAttempt.audioWarning;
+        }
         res.json({
-          verdict: c.verdict,
-          caseData: c,
-          guidedPrompt: getGuidedApprenticeshipPromptForState(c),
+          verdict: outVerdict,
+          caseData: outCase,
+          ...(audioSynthesisWarning ? { audioSynthesisWarning } : {}),
+          guidedPrompt: getGuidedApprenticeshipPromptForState(outCase),
         });
         return;
       }
@@ -2124,11 +2239,12 @@ export async function createAppServer() {
       c = await defaultCourtEngine.advanceStage(c.caseId, 'VERDICT_DELIBERATION');
       const judgeInput = buildJudgeSessionInput(c);
 
-      // Item #42: Verify closed record integrity BEFORE judicial deliberation and persist developer-only copy of exact Judge input!
+      // Item #42 & Review Point 1: Verify closed record integrity against raw player submission BEFORE judicial deliberation
       const recordVerification = verifyClosedCourtRecordBeforeDeliberation({
         casePublic: c,
         judgeInput,
         truthHashCommitment: c.truthHashCommitment,
+        rawSubmittedPlayerClosing: c.rawPlayerClosingSubmitted,
       });
       const promptMsgs = buildAnthropicJudgePromptMessages(judgeInput);
       await defaultTruthVault.saveDeveloperJudgeDeliberationInput({
@@ -2155,36 +2271,103 @@ export async function createAppServer() {
         judgeInput,
       });
 
-      // Item #1 & #40: Render complete spoken rendition of the ENTIRE judgment including final verdict line (zero length cap!)
-      if (!req.body?.skipTts) {
-        const hasAudioProvider = Boolean(
-          getProviderKey('FISH_API_KEY') || getProviderKey('OPENAI_API_KEY')
-        );
-        const endsWithExplicitVerdict = /\bverdict\b/i.test(
-          decision.fullWrittenJudgment.slice(-260)
-        );
-        const fullSpokenJudgmentText = endsWithExplicitVerdict
-          ? decision.fullWrittenJudgment
-          : `${decision.fullWrittenJudgment}\n\nVerdict: ${decision.verdict === 'GUILTY' ? 'Guilty' : 'Not Guilty'}.`;
+      // Review Point 3: LOCK THE WRITTEN VERDICT FIRST before attempting any voice/TTS call!
+      const locked = await defaultCourtEngine.commitAndLockVerdict(c.caseId, decision);
+      let finalCase = locked.caseState;
+      let finalVerdict = locked.lockedVerdict;
+      let audioSynthesisWarning: string | undefined;
 
-        const spoken = await synthesizeSpokenClip({
-          caseId: c.caseId,
-          text: fullSpokenJudgmentText,
-          voiceRole: 'PRESIDING_JUDGE',
-          fishVoiceReferenceId: getCastFishVoiceRef(c, undefined, 'PRESIDING_JUDGE'),
-          requireCompleteAudio: hasAudioProvider,
-        });
-        if (spoken.publicUrl) {
-          decision.spokenAudioUrl = spoken.publicUrl;
-        }
+      // Separate retryable step: synthesize full spoken judgment without ever endangering the locked verdict
+      if (!req.body?.skipTts) {
+        const audioRes = await trySynthesizeMissingVerdictAudio(finalCase, finalVerdict);
+        finalCase = audioRes.caseState;
+        finalVerdict = audioRes.lockedVerdict;
+        audioSynthesisWarning = audioRes.audioWarning;
       }
 
-      const locked = await defaultCourtEngine.commitAndLockVerdict(c.caseId, decision);
       res.json({
-        verdict: locked.lockedVerdict,
-        caseData: locked.caseState,
-        guidedPrompt: getGuidedApprenticeshipPromptForState(locked.caseState),
+        verdict: finalVerdict,
+        caseData: finalCase,
+        ...(audioSynthesisWarning ? { audioSynthesisWarning } : {}),
+        guidedPrompt: getGuidedApprenticeshipPromptForState(finalCase),
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Review Point 3: Dedicated Retry Endpoint for Missing Spoken Audio ("Try the audio again" button — zero LLM re-generation!)
+  app.post('/api/cases/:caseId/retry-speech-audio', async (req, res, next) => {
+    try {
+      const target = String(req.body?.target || 'VERDICT').toUpperCase();
+      let c = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!c) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
+
+      if (target === 'VERDICT') {
+        if (!c.verdict || !c.verdict.immutableLock) {
+          throw new LegalRuleError('VERDICT_NOT_LOCKED', 'Verdict has not been delivered yet.', 409);
+        }
+        const audioRes = await trySynthesizeMissingVerdictAudio(c, c.verdict);
+        res.json({
+          ok: Boolean(audioRes.lockedVerdict.spokenAudioUrl),
+          audioUrl: audioRes.lockedVerdict.spokenAudioUrl,
+          audioSynthesisWarning: audioRes.audioWarning,
+          verdict: audioRes.lockedVerdict,
+          caseData: audioRes.caseState,
+        });
+        return;
+      }
+
+      if (target === 'OPPONENT_CLOSING') {
+        const audioRes = await trySynthesizeMissingOpponentClosingAudio(c);
+        res.json({
+          ok: Boolean(audioRes.caseData.opponentClosingAudioUrl),
+          audioUrl: audioRes.caseData.opponentClosingAudioUrl,
+          audioSynthesisWarning: audioRes.audioWarning,
+          caseData: audioRes.caseData,
+        });
+        return;
+      }
+
+      if (target === 'OPPONENT_OPENING') {
+        const oppOpen = c.courtTranscript.find(
+          (u) => u.stage === 'TRIAL_OPENING' && u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly
+        );
+        let audioWarning: string | undefined;
+        if (oppOpen && !c.opponentOpeningAudioUrl) {
+          try {
+            const clip = await synthesizeSpokenClip({
+              caseId: c.caseId,
+              text: oppOpen.text,
+              voiceRole: 'OPPOSING_COUNSEL',
+              fishVoiceReferenceId: getCastFishVoiceRef(c, oppOpen.speakerId, 'OPPOSING_COUNSEL'),
+              cacheKey: `opp-opening:${c.caseId}:${oppOpen.utteranceId}`,
+            });
+            if (clip.publicUrl) {
+              c = await defaultCourtEngine.casesRepo.transact(c.caseId, (curr) => {
+                if (!curr) throw new Error('Case missing');
+                curr.opponentOpeningAudioUrl = clip.publicUrl;
+                const u = curr.courtTranscript.find((item) => item.utteranceId === oppOpen.utteranceId);
+                if (u) u.spokenAudioUrl = clip.publicUrl;
+                return { next: curr, result: curr };
+              });
+            } else {
+              audioWarning = 'Voice service did not return an audio file; please try again shortly.';
+            }
+          } catch {
+            audioWarning = 'Voice service is still unavailable; please try again shortly.';
+          }
+        }
+        res.json({
+          ok: Boolean(c.opponentOpeningAudioUrl),
+          audioUrl: c.opponentOpeningAudioUrl,
+          audioSynthesisWarning: audioWarning,
+          caseData: c,
+        });
+        return;
+      }
+
+      throw new LegalRuleError('INVALID_AUDIO_TARGET', 'Unsupported speech audio retry target.');
     } catch (err) {
       next(err);
     }
