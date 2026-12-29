@@ -1,0 +1,140 @@
+/**
+ * THE RECORD STANDS — Server-Hosted Stock Courtroom Portrait Library (Section C)
+ *
+ * Initial 10-portrait pilot set (awaiting Chris's style approval before expanding to ~100).
+ * Separate sets for Judges (English judicial bench wig & crimson/black robes),
+ * Barristers (English horsehair wig, black silk gown & white linen bands),
+ * and Civilian witnesses/defendants/experts in matching courtroom lighting.
+ */
+
+import type { CharacterCourtRole } from '../../../src/shared/types.js';
+
+export interface StockPortraitEntry {
+  portraitId: string;
+  url: string;
+  set: 'JUDGE' | 'BARRISTER' | 'CIVILIAN';
+  presentation: 'FEMININE' | 'MASCULINE';
+  ageBand: '30s' | '40s' | '50s' | '60s+';
+  description: string;
+}
+
+export const STOCK_COURTROOM_PORTRAITS: StockPortraitEntry[] = [
+  {
+    portraitId: 'judge_male_01',
+    url: '/portraits/judge_male_01.jpg',
+    set: 'JUDGE',
+    presentation: 'MASCULINE',
+    ageBand: '60s+',
+    description: 'High Court Judge (male, early 60s, judicial wig, crimson & black robes, linen bands)',
+  },
+  {
+    portraitId: 'judge_female_01',
+    url: '/portraits/judge_female_01.jpg',
+    set: 'JUDGE',
+    presentation: 'FEMININE',
+    ageBand: '50s',
+    description: 'High Court Judge (female, late 50s, judicial wig, crimson & black robes, linen bands)',
+  },
+  {
+    portraitId: 'barrister_female_01',
+    url: '/portraits/barrister_female_01.jpg',
+    set: 'BARRISTER',
+    presentation: 'FEMININE',
+    ageBand: '40s',
+    description: 'King’s Counsel (female, mid 40s, horsehair wig, black silk gown, white bands)',
+  },
+  {
+    portraitId: 'barrister_male_01',
+    url: '/portraits/barrister_male_01.jpg',
+    set: 'BARRISTER',
+    presentation: 'MASCULINE',
+    ageBand: '50s',
+    description: 'King’s Counsel (male, early 50s, horsehair wig, black silk gown, white bands)',
+  },
+  {
+    portraitId: 'civilian_female_01',
+    url: '/portraits/civilian_female_01.jpg',
+    set: 'CIVILIAN',
+    presentation: 'FEMININE',
+    ageBand: '40s',
+    description: 'Professional woman, late 40s, navy wool coat, composed courtroom gaze',
+  },
+  {
+    portraitId: 'civilian_male_01',
+    url: '/portraits/civilian_male_01.jpg',
+    set: 'CIVILIAN',
+    presentation: 'MASCULINE',
+    ageBand: '50s',
+    description: 'Working-class foreman/porter, late 50s, heavy navy jacket, guarded expression',
+  },
+  {
+    portraitId: 'civilian_female_02',
+    url: '/portraits/civilian_female_02.jpg',
+    set: 'CIVILIAN',
+    presentation: 'FEMININE',
+    ageBand: '30s',
+    description: 'Forensic scientist/academic, mid 30s, tortoiseshell glasses, charcoal blazer',
+  },
+  {
+    portraitId: 'civilian_male_02',
+    url: '/portraits/civilian_male_02.jpg',
+    set: 'CIVILIAN',
+    presentation: 'MASCULINE',
+    ageBand: '30s',
+    description: 'Junior clerk/civil servant, early 30s, charcoal suit and dark tie',
+  },
+  {
+    portraitId: 'civilian_female_03',
+    url: '/portraits/civilian_female_03.jpg',
+    set: 'CIVILIAN',
+    presentation: 'FEMININE',
+    ageBand: '60s+',
+    description: 'Retired nurse/housekeeper, late 60s, silver hair, forest-green tweed cardigan',
+  },
+  {
+    portraitId: 'civilian_male_03',
+    url: '/portraits/civilian_male_03.jpg',
+    set: 'CIVILIAN',
+    presentation: 'MASCULINE',
+    ageBand: '40s',
+    description: 'Businessman/collector, late 40s, navy pinstripe suit and burgundy tie',
+  },
+];
+
+export function pickStockPortraitForCharacter(params: {
+  courtRole: CharacterCourtRole;
+  presentation: 'FEMININE' | 'MASCULINE';
+  usedPortraitIds: Set<string>;
+  seedHashIndex: number;
+}): StockPortraitEntry {
+  const targetSet: StockPortraitEntry['set'] =
+    params.courtRole === 'PRESIDING_JUDGE'
+      ? 'JUDGE'
+      : params.courtRole === 'OPPOSING_COUNSEL'
+        ? 'BARRISTER'
+        : 'CIVILIAN';
+
+  const sameSetAndGender = STOCK_COURTROOM_PORTRAITS.filter(
+    (p) =>
+      p.set === targetSet &&
+      p.presentation === params.presentation &&
+      !params.usedPortraitIds.has(p.portraitId)
+  );
+  if (sameSetAndGender.length > 0) {
+    const pick = sameSetAndGender[params.seedHashIndex % sameSetAndGender.length]!;
+    params.usedPortraitIds.add(pick.portraitId);
+    return pick;
+  }
+
+  const sameSet = STOCK_COURTROOM_PORTRAITS.filter(
+    (p) => p.set === targetSet && !params.usedPortraitIds.has(p.portraitId)
+  );
+  if (sameSet.length > 0) {
+    const pick = sameSet[params.seedHashIndex % sameSet.length]!;
+    params.usedPortraitIds.add(pick.portraitId);
+    return pick;
+  }
+
+  const fallbackPool = STOCK_COURTROOM_PORTRAITS.filter((p) => p.set === targetSet);
+  return fallbackPool[params.seedHashIndex % fallbackPool.length] || STOCK_COURTROOM_PORTRAITS[0]!;
+}

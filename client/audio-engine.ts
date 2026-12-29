@@ -5,7 +5,7 @@
  *   and converts cleanly to 24 kHz 16-bit mono PCM chunks for `gpt-live-1.1`.
  * - Plays 24 kHz PCM16 voice chunks gaplessly when in Audio-Only / Portrait Fallback mode,
  *   with instant buffer flush on barge-in interruption.
- * - Integrates `@talkingavatar/sdk/live` (`LiveAvatarView`) inline `832x468` WebRTC video
+ * - Streams live two-way voice audio over WebSocket (static stock courtroom portraits)
  *   without forcing fullscreen or blocking the evidence drawer.
  * - Provides `MediaRecorder` + browser SpeechRecognition preview for spoken Opening/Closing
  *   monologues transcribed verbatim via `/api/transcribe` (`gpt-4o-transcribe`).

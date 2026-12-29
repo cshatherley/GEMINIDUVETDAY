@@ -60,6 +60,7 @@ import {
   type TruthProofTopology,
 } from './archetypes.js';
 import { verifyHiddenEvidenceCluesAndScorableFacts } from './hidden-evidence-verifier.js';
+import { pickStockPortraitForCharacter } from './stock-portraits.js';
 import { generateScopedVisualAsset, synthesizeSpokenClip } from './media-pipeline.js';
 import { extractInvestigativeLeadsFromCase } from '../referee/clerk-enquiries.js';
 import {
@@ -726,12 +727,22 @@ export function createUmpireCompilationService(options?: {
         return { avatar: chosen, voiceId: voice };
       }
 
-      const castProfiles: CharacterPublicProfile[] = job.blueprintDraft!.castDraft.map((cd) => {
+      const usedStockPortraits = new Set<string>();
+      const castProfiles: CharacterPublicProfile[] = job.blueprintDraft!.castDraft.map((cd, idx) => {
         const characterId = slotToCharId[cd.slot] || `char_${cd.slot.toLowerCase()}`;
+        const pres: 'FEMININE' | 'MASCULINE' =
+          cd.presentation === 'FEMININE' ? 'FEMININE' : 'MASCULINE';
         const { avatar, voiceId } = pickAvatarAndVoice(
-          cd.presentation === 'FEMININE' ? 'FEMININE' : 'MASCULINE',
+          pres,
           cd.style === 'CASUAL' ? 'CASUAL' : 'PROFESSIONAL'
         );
+        const stockPortrait = pickStockPortraitForCharacter({
+          courtRole: cd.courtRole,
+          presentation: pres,
+          usedPortraitIds: usedStockPortraits,
+          seedHashIndex:
+            crypto.createHash('sha256').update(`${caseId}:${characterId}`).digest()[0]! + idx,
+        });
 
         let canInterviewPreTrial = false;
         let preTrialAccessReason = '';
@@ -783,9 +794,9 @@ export function createUmpireCompilationService(options?: {
           avatarConfig: {
             avatarId: avatar.avatarId,
             displayName: cd.fullName,
-            lookDescription: avatar.lookDescription,
-            posterUrl: avatar.posterUrl,
-            fallbackPortraitUrl: avatar.posterUrl,
+            lookDescription: stockPortrait.description,
+            posterUrl: stockPortrait.url,
+            fallbackPortraitUrl: stockPortrait.url,
             voiceId,
             framingStyle,
           },
@@ -803,7 +814,7 @@ export function createUmpireCompilationService(options?: {
         job = await updateJobStage(jobId, {
           stage: 'CASTING_PERSONAS_AND_AVATARS',
           progressPercent: 76,
-          statusHeadline: 'Projecting isolated witness memories, motives & Talking Avatar voices…',
+          statusHeadline: 'Projecting isolated witness memories, motives & British courtroom voices…',
         });
 
         const witnessCast = castProfiles.filter((c) => c.canCallAtTrial);

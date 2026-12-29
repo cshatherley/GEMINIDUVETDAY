@@ -479,10 +479,6 @@ async function switchActiveCharacter(c: CasePublic, nextCharId: string): Promise
     await audioCtrl.stopLiveCharacterCall();
   }
   if (isDifferent) {
-    const existingMount = document.getElementById('talking-avatar-mount');
-    if (existingMount) {
-      existingMount.innerHTML = '';
-    }
     state.liveRollingSpeaker = '';
     state.liveRollingText = '';
     state.shownExhibitInCall = null;
@@ -3897,13 +3893,6 @@ function render(): void {
       ? activeEl
       : null;
 
-  // Preserve active TalkingAvatar video mount ELEMENT ITSELF across UI re-renders when displaying the exact same character!
-  const existingAvatarMount = document.getElementById('talking-avatar-mount');
-  const preservedAvatarCharId = existingAvatarMount?.dataset.avatarChar || '';
-  const hasMountedAvatarDom = Boolean(
-    existingAvatarMount && existingAvatarMount.childNodes.length > 0
-  );
-
   // Preserve mounted <audio data-preserve-audio="..."> elements across 2.5s poll ticks & toast re-renders
   // so native HTML5 audio playback is NEVER reset or interrupted!
   const preservedAudioMap = new Map<string, HTMLAudioElement>();
@@ -3979,15 +3968,6 @@ function render(): void {
     if (replacementSlot && replacementSlot !== preservedField && sameFreeformTarget) {
       replacementSlot.replaceWith(preservedField);
       preservedField.focus({ preventScroll: true });
-    }
-  }
-
-  if (hasMountedAvatarDom && existingAvatarMount) {
-    const newMount = document.getElementById('talking-avatar-mount');
-    if (newMount && newMount !== existingAvatarMount && newMount.dataset.avatarChar === preservedAvatarCharId) {
-      existingAvatarMount.style.display = newMount.style.display;
-      existingAvatarMount.className = newMount.className;
-      newMount.replaceWith(existingAvatarMount);
     }
   }
 
@@ -5815,16 +5795,15 @@ function bindDomEvents(): void {
   if (btnMicToggle) {
     btnMicToggle.onclick = async () => {
       const char = getDisplayCharacter(c);
-      const mountEl = document.getElementById('talking-avatar-mount');
       state.theaterCollapsed = false;
       render();
       try {
         await audioCtrl.startLiveCharacterCall({
           caseId: c.caseId,
           characterId: char.characterId,
-          enableVideo: audioCtrl.avatarVideoEnabled,
-          avatarContainerEl: document.getElementById('talking-avatar-mount') || mountEl,
-          getAvatarContainerEl: () => document.getElementById('talking-avatar-mount'),
+          enableVideo: false,
+          avatarContainerEl: null,
+          getAvatarContainerEl: () => null,
           onStatus: (st, detail) => {
             state.voiceCallStatus = st;
             if (detail) state.voiceCallDetail = detail;
