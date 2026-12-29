@@ -18,6 +18,7 @@
 import {
   sanitizePlayerSubmittedText,
   stripAllStageDirections,
+  unwrapJudgmentMarkdownPreservingAllWords,
 } from '../src/shared/completion-utils.js';
 import { STAGE_LABELS, type AdvocateRole } from '../src/shared/rules.js';
 import type {
@@ -85,7 +86,9 @@ export function renderFormattedUtteranceHtml(rawText: string, speakerRole?: stri
   const cleaned =
     speakerRole === 'PLAYER_COUNSEL'
       ? sanitizePlayerSubmittedText(String(rawText ?? ''))
-      : stripAllStageDirections(String(rawText ?? ''));
+      : speakerRole === 'PRESIDING_JUDGE'
+        ? unwrapJudgmentMarkdownPreservingAllWords(String(rawText ?? ''))
+        : stripAllStageDirections(String(rawText ?? ''));
   if (!cleaned) return '';
   return escHtml(cleaned).replace(/\n/g, '<br/>');
 }

@@ -287,9 +287,14 @@ export function verifyClosedCourtRecordBeforeDeliberation(params: {
     );
     const expectedJudgeClosing = sanitizePlayerSubmittedText(rawPlayerClosingSource);
     const actualJudgeClosing = playerClosings[0]?.speechTranscript.trim() || '';
-    const extractTokens = (s: string) => s.toLowerCase().match(/[a-z0-9£]+/g) || [];
-    const rawTokens = extractTokens(rawPlayerClosingSource);
-    const judgeTokens = extractTokens(actualJudgeClosing);
+    const extractTokensWithAsteriskRule = (s: string) =>
+      s
+        .replace(/(?<=[A-Za-z0-9£])\*+(?=[A-Za-z0-9£])/g, ' ')
+        .replace(/\*+/g, '')
+        .toLowerCase()
+        .match(/[a-z0-9£]+/g) || [];
+    const rawTokens = extractTokensWithAsteriskRule(rawPlayerClosingSource);
+    const judgeTokens = extractTokensWithAsteriskRule(actualJudgeClosing);
     const allRawWordsPreserved =
       rawTokens.length === judgeTokens.length &&
       rawTokens.every((tok, idx) => tok === judgeTokens[idx]);
@@ -583,10 +588,7 @@ export function isDossierItemVisibleToOpposingCounsel(
   return d.receivedStage === 'INITIAL_DISCLOSURE' || d.exhibitStatus === 'ADMITTED';
 }
 
-export function buildOpposingCounselProjection(
-  casePublic: CasePublic,
-  counselBrief: OpposingCounselPrivateBrief
-): OpposingCounselProjection {
+export function collectUsedInOpenCourtEvidenceIds(casePublic: CasePublic): Set<string> {
   const usedInOpenCourt = new Set<string>();
   for (const u of casePublic.courtTranscript) {
     if (u.struckFromRecord) continue;
@@ -597,6 +599,14 @@ export function buildOpposingCounselProjection(
   for (const eid of casePublic.trialState?.shownInCourtEvidenceIds || []) {
     usedInOpenCourt.add(eid.trim().toUpperCase());
   }
+  return usedInOpenCourt;
+}
+
+export function buildOpposingCounselProjection(
+  casePublic: CasePublic,
+  counselBrief: OpposingCounselPrivateBrief
+): OpposingCounselProjection {
+  const usedInOpenCourt = collectUsedInOpenCourtEvidenceIds(casePublic);
 
   const authorizedFiles = casePublic.dossier.filter((d) =>
     isDossierItemVisibleToOpposingCounsel(d, usedInOpenCourt)

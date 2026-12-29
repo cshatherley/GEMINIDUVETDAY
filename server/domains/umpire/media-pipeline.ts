@@ -21,6 +21,7 @@ import {
   isSpeechSegmentAudioComplete,
   splitTextIntoSpeechSegments,
   stripAllStageDirections,
+  unwrapJudgmentMarkdownPreservingAllWords,
 } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
@@ -229,7 +230,10 @@ export async function synthesizeSpokenClip(params: {
   segmentCount?: number;
   totalDurationSec?: number;
 }> {
-  const spokenText = stripAllStageDirections(params.text);
+  const isJudicialSpeech = params.voiceRole === 'PRESIDING_JUDGE';
+  const spokenText = isJudicialSpeech
+    ? unwrapJudgmentMarkdownPreservingAllWords(params.text)
+    : stripAllStageDirections(params.text);
   if (params.skipExternalForUnitTest || !spokenText) {
     return {};
   }
@@ -284,7 +288,9 @@ export async function synthesizeSpokenClip(params: {
     }
   }
 
-  const segments = splitTextIntoSpeechSegments(spokenText, 1450);
+  const segments = splitTextIntoSpeechSegments(spokenText, 1450, {
+    preserveAllWords: isJudicialSpeech,
+  });
   if (segments.length === 0) {
     return {};
   }

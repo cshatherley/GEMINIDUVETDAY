@@ -664,30 +664,64 @@ test('Review Point 5 — Closing validator is case-agnostic across 3 cases, catc
     );
   }
 
-  // 5d. Re-check after rewrite: if BOTH initial draft and rewrite violate the record (including citing DOC-207),
-  //     must fall back to a clean admitted-only closing (NEVER splicing the words "unadmitted material"!).
-  const oppBrief = buildQaOnlyTestCaseBundle({
-    caseId: 'qa_fixture_only_harbour_arson',
-    playerRole: 'DEFENCE',
-  }).opposingBrief;
-  const safeClosing = await withMockAnthropicServer(
-    () => ({
-      stop_reason: 'end_turn',
-      text: 'My Lady, as DOC-207 shows, Marcus Hoyle was threatened for £25,000 to burn the harbour manifest before dawn, so convict.',
-    }),
-    () => generateOpposingClosingSpeech(harbourCase, oppBrief, 'FISH_CLAUDE')
-  );
-  assert.ok(
-    !safeClosing.toLowerCase().includes('unadmitted material'),
-    `Never splice "unadmitted material" into speech! Got: "${safeClosing}"`
-  );
-  assert.ok(!safeClosing.includes('Marcus Hoyle'));
-  assert.ok(!safeClosing.includes('£25,000'));
-  assert.equal(
-    validateOpposingClosingAgainstRecord(safeClosing, harbourCase).valid,
-    true,
-    'Final returned closing after failed rewrites must pass validateOpposingClosingAgainstRecord!'
-  );
+  // 5d. Re-check after rewrite (even with FISH_API_KEY unset):
+  //     - bad, bad, bad -> stock closing in exactly 3 LLM calls
+  //     - bad, then good -> returns the good speech in exactly 2 LLM calls
+  const prevFish = process.env.FISH_API_KEY;
+  const prevTrsFish = process.env.TRS_FISH_API_KEY;
+  delete process.env.FISH_API_KEY;
+  delete process.env.TRS_FISH_API_KEY;
+  try {
+    const oppBrief = buildQaOnlyTestCaseBundle({
+      caseId: 'qa_fixture_only_harbour_arson',
+      playerRole: 'DEFENCE',
+    }).opposingBrief;
+    let badCalls = 0;
+    const safeClosing = await withMockAnthropicServer(
+      () => {
+        badCalls += 1;
+        return {
+          stop_reason: 'end_turn',
+          text: 'My Lady, as DOC-207 shows, Marcus Hoyle was threatened for £25,000 to burn the harbour manifest before dawn, so convict.',
+        };
+      },
+      () => generateOpposingClosingSpeech(harbourCase, oppBrief, 'FISH_CLAUDE')
+    );
+    assert.equal(badCalls, 3, `Expected 3 LLM calls for bad->bad->bad, got ${badCalls}`);
+    assert.ok(
+      !safeClosing.toLowerCase().includes('unadmitted material'),
+      `Never splice "unadmitted material" into speech! Got: "${safeClosing}"`
+    );
+    assert.ok(!safeClosing.includes('Marcus Hoyle'));
+    assert.ok(!safeClosing.includes('£25,000'));
+    assert.equal(
+      validateOpposingClosingAgainstRecord(safeClosing, harbourCase).valid,
+      true,
+      'Final returned closing after failed rewrites must pass validateOpposingClosingAgainstRecord!'
+    );
+
+    let recoverCalls = 0;
+    const validSecondDraft =
+      'My Lady, on admitted Exhibit DOC-201 and Mr Finch’s sworn evidence of smoke at Shed 4 before he called the fire brigade, the Crown invites a verdict of Guilty.';
+    const recoveredClosing = await withMockAnthropicServer(
+      () => {
+        recoverCalls += 1;
+        return {
+          stop_reason: 'end_turn',
+          text:
+            recoverCalls === 1
+              ? 'My Lady, DOC-207 and Marcus Hoyle prove a £25,000 demand, so convict.'
+              : validSecondDraft,
+        };
+      },
+      () => generateOpposingClosingSpeech(harbourCase, oppBrief, 'FISH_CLAUDE')
+    );
+    assert.equal(recoverCalls, 2, `Expected 2 LLM calls for bad->good rewrite, got ${recoverCalls}`);
+    assert.equal(recoveredClosing, validSecondDraft);
+  } finally {
+    if (prevFish !== undefined) process.env.FISH_API_KEY = prevFish;
+    if (prevTrsFish !== undefined) process.env.TRS_FISH_API_KEY = prevTrsFish;
+  }
 });
 
 // ============================================================================

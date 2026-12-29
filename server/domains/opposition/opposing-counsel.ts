@@ -23,15 +23,22 @@ import type {
 import {
   SERVER_CONFIG,
   getProviderKey,
-  resolveVoiceReasoningEngine,
 } from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
-import { buildOpposingCounselProjection } from '../projections/case-projections.js';
+import {
+  buildOpposingCounselProjection,
+  collectUsedInOpenCourtEvidenceIds,
+  isDossierItemVisibleToOpposingCounsel,
+} from '../projections/case-projections.js';
 import type { OpposingCounselPrivateBrief } from '../truth-vault/schema.js';
 import {
   callClaudeNonJudgeJson,
   callClaudeNonJudgeText,
 } from '../voice/claude-nonjudge-client.js';
+
+function shouldUseClaudeTextReasoning(engine?: VoiceReasoningEngine | string | null): boolean {
+  return engine !== 'OPENAI_LIVE' && Boolean(getProviderKey('ANTHROPIC_API_KEY'));
+}
 
 function cleanAdvocacySpeech(raw: string, presidingJudgeName: string): string {
   return sanitizeBenchFormsOfAddress(stripAllStageDirections(raw), presidingJudgeName);
@@ -170,10 +177,7 @@ export async function generateOpposingOpeningAddress(
     `Deliver a crisp, persuasive 5-7 sentence spoken Opening Address based ONLY on the exhibits you actually intend and are able to adduce in court and your case theory. Never invent unlisted documents or cite private interviews not in your bundle. Output ONLY your spoken words (no asterisks or stage directions) and end with a complete concluding sentence.`,
   ].join('\n');
 
-  if (
-    resolveVoiceReasoningEngine(engine) === 'FISH_CLAUDE' &&
-    getProviderKey('ANTHROPIC_API_KEY')
-  ) {
+  if (shouldUseClaudeTextReasoning(engine)) {
     const out = await callClaudeNonJudgeText({
       caseId: casePublic.caseId,
       operation: 'opposing_opening_address',
@@ -227,6 +231,7 @@ export async function generateOpposingExaminationAction(params: {
   concludePhase: boolean;
 }> {
   const proj = buildOpposingCounselProjection(params.casePublic, params.brief);
+  const usedInOpenCourt = collectUsedInOpenCourtEvidenceIds(params.casePublic);
   const addr = getJudicialFormsOfAddress(proj.presidingJudgeName);
   const honorific = addr.directVocative;
   const askedCount = params.questionIndexInPhase ?? 0;
@@ -303,8 +308,6 @@ export async function generateOpposingExaminationAction(params: {
     tenderFoundation?: string;
     concludePhase?: boolean;
   }) => {
-    // If the immediately preceding question was struck on a sustained objection and we are below the raw safety ceiling,
-    // prevent premature surrender unless we are in optional Re-Examination with 0 questions needed!
     const blockedFromGivingUpAfterStrike =
       Boolean(proj.lastSustainedObjectionAgainstOpponent) &&
       params.mode !== 'RE_EXAMINATION' &&
@@ -336,7 +339,6 @@ export async function generateOpposingExaminationAction(params: {
           ? suggestedTenderDoc.evidenceId
           : undefined;
 
-    // When tendering an exhibit during live witness examination, place it before the witness too (#11)
     const validPut =
       parsed.putExhibitIdToWitness &&
       proj.disclosedDossier.some((d) => d.evidenceId === parsed.putExhibitIdToWitness)
@@ -344,7 +346,11 @@ export async function generateOpposingExaminationAction(params: {
         : validTender;
 
     const fullDoc = validTender
-      ? params.casePublic.dossier.find((d) => d.evidenceId === validTender)
+      ? params.casePublic.dossier.find(
+          (d) =>
+            d.evidenceId === validTender &&
+            isDossierItemVisibleToOpposingCounsel(d, usedInOpenCourt)
+        )
       : undefined;
 
     const rawFoundation = parsed.tenderFoundation?.trim() || '';
@@ -389,10 +395,7 @@ export async function generateOpposingExaminationAction(params: {
     };
   };
 
-  if (
-    resolveVoiceReasoningEngine(params.engine) === 'FISH_CLAUDE' &&
-    getProviderKey('ANTHROPIC_API_KEY')
-  ) {
+  if (shouldUseClaudeTextReasoning(params.engine)) {
     try {
       const { parsed } = await callClaudeNonJudgeJson<{
         spokenQuestion?: string;
@@ -546,6 +549,9 @@ const GENERIC_DOC_TITLE_STOPWORDS = new Set([
   'extracts',
   'photograph',
   'photographs',
+  'photographic',
+  'macro',
+  'plate',
   'document',
   'documents',
   'exhibit',
@@ -568,6 +574,65 @@ const GENERIC_DOC_TITLE_STOPWORDS = new Set([
   'electronic',
   'audit',
   'export',
+  'supplemental',
+  'certified',
+  'agreed',
+  'forensic',
+  'signed',
+  'handwritten',
+  'attached',
+  'anonymous',
+  'printout',
+  'mobile',
+  'carrier',
+  'call',
+  'detail',
+  'details',
+  'porter',
+  'station',
+  'equipment',
+  'sign',
+  'cash',
+  'deposit',
+  'advice',
+  'clearing',
+  'bank',
+  'financial',
+  'intelligence',
+  'return',
+  'counter',
+  'credit',
+  'receipt',
+  'dining',
+  'supper',
+  'bill',
+  'table',
+  'front',
+  'reverse',
+  'letter',
+  'coat',
+  'locker',
+  'courier',
+  'message',
+  'screenshot',
+  'voicemail',
+  'left',
+  'note',
+  'tool',
+  'register',
+  'ledger',
+  'manual',
+  'crimping',
+  'pliers',
+  'transit',
+  'crate',
+  'lead',
+  'seal',
+  'scenes',
+  'crime',
+  'unit',
+  'property',
+  'bag',
   'january',
   'february',
   'march',
@@ -580,6 +645,34 @@ const GENERIC_DOC_TITLE_STOPWORDS = new Set([
   'october',
   'november',
   'december',
+]);
+
+const GENERIC_TITLE_CASE_LEADING_WORDS = new Set([
+  'unsigned',
+  'unverified',
+  'recovered',
+  'itemised',
+  'supplemental',
+  'certified',
+  'handwritten',
+  'attached',
+  'recorded',
+  'produced',
+  'photographed',
+  'agreed',
+  'forensic',
+  'private',
+  'personal',
+  'mobile',
+  'manual',
+  'counter',
+  'cash',
+  'macro',
+  'digital',
+  'electronic',
+  'official',
+  'anonymous',
+  'signed',
 ]);
 
 const COMMON_ENGLISH_STOPWORDS = new Set([
@@ -606,6 +699,7 @@ const COMMON_ENGLISH_STOPWORDS = new Set([
   'around',
   'assize',
   'authority',
+  'back',
   'because',
   'before',
   'being',
@@ -616,12 +710,14 @@ const COMMON_ENGLISH_STOPWORDS = new Set([
   'both',
   'burden',
   'called',
+  'came',
   'cannot',
   'case',
   'charge',
   'charged',
   'clear',
   'clearly',
+  'clock',
   'closed',
   'closing',
   'code',
@@ -632,15 +728,23 @@ const COMMON_ENGLISH_STOPWORDS = new Set([
   'contrary',
   'could',
   'counsel',
+  'count',
+  'counts',
   'court',
   'crown',
+  'date',
   'defence',
   'defense',
+  'detail',
+  'details',
   'direct',
   'disclosed',
   'disclosure',
   'dispute',
+  'does',
+  'done',
   'doubt',
+  'drift',
   'during',
   'each',
   'either',
@@ -649,46 +753,70 @@ const COMMON_ENGLISH_STOPWORDS = new Set([
   'entered',
   'entire',
   'established',
+  'even',
   'evening',
   'every',
   'evidence',
   'examination',
   'exhibit',
   'exhibits',
+  'explain',
   'explained',
+  'explains',
+  'fact',
   'facts',
   'failed',
+  'finding',
+  'findings',
   'first',
   'found',
   'fourth',
   'friend',
   'from',
   'further',
+  'gave',
   'given',
   'guilty',
+  'have',
   'having',
   'heard',
+  'held',
+  'high',
   'holder',
   'honour',
+  'hour',
+  'hours',
   'however',
   'identified',
   'indictment',
   'individual',
   'inference',
   'intent',
+  'into',
   'invite',
   'invites',
   'issue',
   'itself',
   'judge',
   'judgment',
+  'just',
   'justice',
+  'kept',
+  'knew',
+  'know',
   'known',
+  'lady',
   'ladyship',
   'lawful',
   'learned',
   'leave',
   'leaves',
+  'left',
+  'less',
+  'look',
+  'looked',
+  'looking',
+  'lord',
   'lordship',
   'made',
   'make',
@@ -698,7 +826,12 @@ const COMMON_ENGLISH_STOPWORDS = new Set([
   'matters',
   'means',
   'might',
+  'minute',
+  'minutes',
+  'more',
   'morning',
+  'most',
+  'much',
   'named',
   'never',
   'night',
@@ -744,7 +877,10 @@ const COMMON_ENGLISH_STOPWORDS = new Set([
   'respectfully',
   'return',
   'right',
+  'said',
+  'says',
   'second',
+  'seconds',
   'section',
   'seen',
   'shown',
@@ -765,40 +901,59 @@ const COMMON_ENGLISH_STOPWORDS = new Set([
   'submit',
   'submits',
   'submitted',
+  'such',
   'suggest',
   'suggested',
   'suggests',
+  'sure',
   'sworn',
   'taken',
   'testified',
   'testimony',
+  'than',
+  'that',
   'their',
+  'them',
+  'then',
   'there',
   'therefore',
   'these',
+  'they',
   'thing',
   'things',
   'third',
+  'this',
   'those',
   'though',
   'three',
   'through',
+  'time',
   'times',
   'today',
   'together',
+  'told',
+  'took',
   'total',
   'trial',
+  'true',
   'truth',
   'under',
   'until',
   'upon',
   'verdict',
+  'very',
+  'well',
+  'went',
+  'were',
+  'what',
+  'when',
   'whether',
   'which',
   'while',
   'whilst',
   'whole',
   'whose',
+  'with',
   'within',
   'without',
   'witness',
@@ -806,6 +961,296 @@ const COMMON_ENGLISH_STOPWORDS = new Set([
   'words',
   'would',
 ]);
+
+const MONTH_NAME_TO_NUM: Record<string, string> = {
+  jan: '01',
+  january: '01',
+  feb: '02',
+  february: '02',
+  mar: '03',
+  march: '03',
+  apr: '04',
+  april: '04',
+  may: '05',
+  jun: '06',
+  june: '06',
+  jul: '07',
+  july: '07',
+  aug: '08',
+  august: '08',
+  sep: '09',
+  sept: '09',
+  september: '09',
+  oct: '10',
+  october: '10',
+  nov: '11',
+  november: '11',
+  dec: '12',
+  december: '12',
+};
+
+const SPOKEN_ORDINAL_DAY_TO_NUM: Record<string, number> = {
+  first: 1,
+  second: 2,
+  third: 3,
+  fourth: 4,
+  fifth: 5,
+  sixth: 6,
+  seventh: 7,
+  eighth: 8,
+  ninth: 9,
+  tenth: 10,
+  eleventh: 11,
+  twelfth: 12,
+  thirteenth: 13,
+  fourteenth: 14,
+  fifteenth: 15,
+  sixteenth: 16,
+  seventeenth: 17,
+  eighteenth: 18,
+  nineteenth: 19,
+  twentieth: 20,
+  'twenty-first': 21,
+  'twenty-second': 22,
+  'twenty-third': 23,
+  'twenty-fourth': 24,
+  'twenty-fifth': 25,
+  'twenty-sixth': 26,
+  'twenty-seventh': 27,
+  'twenty-eighth': 28,
+  'twenty-ninth': 29,
+  thirtieth: 30,
+  'thirty-first': 31,
+};
+
+const MONTH_PATTERN_SRC =
+  'Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?';
+
+/**
+ * A2: Extracts calendar dates and date ranges by canonical `MM-DD` value so
+ * "17 Nov 2026", "17 November", "17th November", "17/11/2026", "2026-11-17",
+ * "seventeenth of November", and ranges like "14-15 November" / "14–15 November" compare equal.
+ */
+export function extractCanonicalDateMentions(
+  text: string
+): Array<{ raw: string; keys: string[] }> {
+  const results: Array<{ raw: string; keys: string[] }> = [];
+  const coveredSpans: Array<[number, number]> = [];
+  const overlaps = (start: number, end: number) =>
+    coveredSpans.some(([s, e]) => start < e && end > s);
+
+  const fmtKey = (monthNum: string, day: number) =>
+    day >= 1 && day <= 31 ? `${monthNum}-${String(day).padStart(2, '0')}` : null;
+
+  // 1. Day range + Month (e.g. "14-15 November", "14–15 Nov 2026", "14th and 15th November")
+  const rangeRe = new RegExp(
+    `\\b(\\d{1,2})(?:st|nd|rd|th)?\\s*(?:[-–—]|to|and)\\s*(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_PATTERN_SRC})(?:\\.?\\s+\\d{4})?\\b`,
+    'gi'
+  );
+  let m: RegExpExecArray | null;
+  while ((m = rangeRe.exec(text)) !== null) {
+    const d1 = Number(m[1]);
+    const d2 = Number(m[2]);
+    const monthKey = MONTH_NAME_TO_NUM[m[3]!.toLowerCase().replace(/\.$/, '')];
+    if (!monthKey || !Number.isFinite(d1) || !Number.isFinite(d2)) continue;
+    const keys: string[] = [];
+    if (d1 <= d2 && d2 - d1 <= 15) {
+      for (let d = d1; d <= d2; d++) {
+        const k = fmtKey(monthKey, d);
+        if (k) keys.push(k);
+      }
+    } else {
+      const k1 = fmtKey(monthKey, d1);
+      const k2 = fmtKey(monthKey, d2);
+      if (k1) keys.push(k1);
+      if (k2) keys.push(k2);
+    }
+    if (keys.length > 0) {
+      coveredSpans.push([m.index, m.index + m[0].length]);
+      results.push({ raw: m[0].trim(), keys });
+    }
+  }
+
+  // 2. Single Day + Month (e.g. "17 Nov 2026", "17 November", "17th of November")
+  const dayMonthRe = new RegExp(
+    `\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_PATTERN_SRC})(?:\\.?\\s+\\d{4})?\\b`,
+    'gi'
+  );
+  while ((m = dayMonthRe.exec(text)) !== null) {
+    if (overlaps(m.index, m.index + m[0].length)) continue;
+    const day = Number(m[1]);
+    const monthKey = MONTH_NAME_TO_NUM[m[2]!.toLowerCase().replace(/\.$/, '')];
+    const k = monthKey ? fmtKey(monthKey, day) : null;
+    if (k) {
+      coveredSpans.push([m.index, m.index + m[0].length]);
+      results.push({ raw: m[0].trim(), keys: [k] });
+    }
+  }
+
+  // 3. Spoken ordinal Day + Month (e.g. "fourteenth of October")
+  const ordinalWords = Object.keys(SPOKEN_ORDINAL_DAY_TO_NUM).join('|');
+  const spokenOrdRe = new RegExp(
+    `\\b(${ordinalWords})\\s+of\\s+(${MONTH_PATTERN_SRC})(?:\\s+\\d{4})?\\b`,
+    'gi'
+  );
+  while ((m = spokenOrdRe.exec(text)) !== null) {
+    if (overlaps(m.index, m.index + m[0].length)) continue;
+    const day = SPOKEN_ORDINAL_DAY_TO_NUM[m[1]!.toLowerCase()];
+    const monthKey = MONTH_NAME_TO_NUM[m[2]!.toLowerCase().replace(/\.$/, '')];
+    const k = day && monthKey ? fmtKey(monthKey, day) : null;
+    if (k) {
+      coveredSpans.push([m.index, m.index + m[0].length]);
+      results.push({ raw: m[0].trim(), keys: [k] });
+    }
+  }
+
+  // 4. Month + Day (e.g. "November 17, 2026")
+  const monthDayRe = new RegExp(
+    `\\b(${MONTH_PATTERN_SRC})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?\\b`,
+    'gi'
+  );
+  while ((m = monthDayRe.exec(text)) !== null) {
+    if (overlaps(m.index, m.index + m[0].length)) continue;
+    const monthKey = MONTH_NAME_TO_NUM[m[1]!.toLowerCase().replace(/\.$/, '')];
+    const day = Number(m[2]);
+    const k = monthKey ? fmtKey(monthKey, day) : null;
+    if (k) {
+      coveredSpans.push([m.index, m.index + m[0].length]);
+      results.push({ raw: m[0].trim(), keys: [k] });
+    }
+  }
+
+  // 5. UK Numeric Slash Date DD/MM/YYYY or DD/MM/YY (e.g. "17/11/2026")
+  const ukSlashRe = /\b([0-3]?\d)\/([01]?\d)\/(?:\d{4}|\d{2})\b/g;
+  while ((m = ukSlashRe.exec(text)) !== null) {
+    if (overlaps(m.index, m.index + m[0].length)) continue;
+    const day = Number(m[1]);
+    const monthNum = Number(m[2]);
+    if (monthNum >= 1 && monthNum <= 12 && day >= 1 && day <= 31) {
+      const k = fmtKey(String(monthNum).padStart(2, '0'), day);
+      if (k) {
+        coveredSpans.push([m.index, m.index + m[0].length]);
+        results.push({ raw: m[0].trim(), keys: [k] });
+      }
+    }
+  }
+
+  // 6. ISO Date YYYY-MM-DD
+  const isoDateRe = /\b\d{4}-([01]\d)-([0-3]\d)\b/g;
+  while ((m = isoDateRe.exec(text)) !== null) {
+    if (overlaps(m.index, m.index + m[0].length)) continue;
+    const monthNum = Number(m[1]);
+    const day = Number(m[2]);
+    if (monthNum >= 1 && monthNum <= 12 && day >= 1 && day <= 31) {
+      const k = fmtKey(String(monthNum).padStart(2, '0'), day);
+      if (k) {
+        coveredSpans.push([m.index, m.index + m[0].length]);
+        results.push({ raw: m[0].trim(), keys: [k] });
+      }
+    }
+  }
+
+  return results;
+}
+
+const SPOKEN_HOUR_WORD_TO_NUM: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+};
+
+const SPOKEN_MINUTE_WORD_TO_NUM: Record<string, number> = {
+  five: 5,
+  ten: 10,
+  quarter: 15,
+  fifteen: 15,
+  twenty: 20,
+  'twenty-five': 25,
+  half: 30,
+};
+
+function extractClockTimesWithOffsets(
+  text: string,
+  includeOffsetArithmetic: boolean
+): Set<string> {
+  const baseMinutes: number[] = [];
+  const out = new Set<string>();
+  const addMin = (totalMin: number) => {
+    const wrapped = ((totalMin % 1440) + 1440) % 1440;
+    const hh = String(Math.floor(wrapped / 60)).padStart(2, '0');
+    const mm = String(wrapped % 60).padStart(2, '0');
+    out.add(`${hh}:${mm}`);
+    return wrapped;
+  };
+
+  // 1. Standard 24h / 12h HH:MM(:SS) timestamps
+  const clockRe = /(?<![+-])\b([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = clockRe.exec(text)) !== null) {
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    baseMinutes.push(addMin(hh * 60 + mm));
+  }
+
+  // 2. Spoken British clock expressions (e.g. "twenty-past eight", "half past nine", "quarter to ten")
+  const minWords = Object.keys(SPOKEN_MINUTE_WORD_TO_NUM).join('|');
+  const hrWords = Object.keys(SPOKEN_HOUR_WORD_TO_NUM).join('|');
+  const spokenClockRe = new RegExp(
+    `\\b(${minWords})[-\\s]+(past|to)\\s+(${hrWords}|\\d{1,2})\\b`,
+    'gi'
+  );
+  while ((m = spokenClockRe.exec(text)) !== null) {
+    const minVal = SPOKEN_MINUTE_WORD_TO_NUM[m[1]!.toLowerCase()];
+    const dir = m[2]!.toLowerCase();
+    const rawHr = m[3]!.toLowerCase();
+    const hrVal = SPOKEN_HOUR_WORD_TO_NUM[rawHr] ?? Number(rawHr);
+    if (!minVal || !Number.isFinite(hrVal) || hrVal < 1 || hrVal > 12) continue;
+    const amMin = dir === 'past' ? (hrVal % 12) * 60 + minVal : ((hrVal % 12) * 60 - minVal + 720) % 720;
+    const pmMin = amMin + 720;
+    baseMinutes.push(addMin(amMin));
+    baseMinutes.push(addMin(pmMin));
+  }
+
+  if (!includeOffsetArithmetic || baseMinutes.length === 0) {
+    return out;
+  }
+
+  // 3. Explicit clock-drift or timezone offsets documented in the admitted record (e.g. "+14 minutes" / "+00:14:10" / UTC->BST +1h)
+  const offsetsMin = new Set<number>();
+  const driftMinRe =
+    /(?:[+-]\s*00:(\d{1,2})(?::\d{2})?\b|\b(\d{1,2})[-\s]+minutes?\s+(?:\d+\s+seconds?\s+)?(?:fast|slow|ahead|behind|drift|offset)\b|\bclock\s+drift\b[^.?!]{0,60}?\b(\d{1,2})[-\s]+minutes?\b)/gi;
+  while ((m = driftMinRe.exec(text)) !== null) {
+    const val = Number(m[1] || m[2] || m[3]);
+    if (Number.isFinite(val) && val > 0 && val <= 120) {
+      offsetsMin.add(val);
+    }
+  }
+  if (
+    /\b(?:utc|bst)\b/i.test(text) ||
+    /[+-]01:?00\b/.test(text) ||
+    (/\b23:00(?::00)?\b/.test(text) && /\b00:00\b/.test(text))
+  ) {
+    offsetsMin.add(60);
+  }
+
+  for (const base of baseMinutes) {
+    for (const off of offsetsMin) {
+      addMin(base + off);
+      addMin(base - off);
+    }
+  }
+
+  return out;
+}
 
 function normalizeMonetaryToken(raw: string): string | null {
   const s = raw.toLowerCase().replace(/,/g, '').replace(/\s+/g, ' ').trim();
@@ -853,11 +1298,21 @@ function buildProvedRecordCorpus(casePublic: CasePublic): {
   unadmittedDocs: EvidenceItemPublic[];
   swornTurns: CasePublic['courtTranscript'];
   provedTextLower: string;
+  provedWordsSet: Set<string>;
   provedMonetarySet: Set<string>;
+  provedDateKeysSet: Set<string>;
+  provedTimesSet: Set<string>;
+  unadmittedOnlyTimesSet: Set<string>;
 } {
+  const usedInOpenCourt = collectUsedInOpenCourtEvidenceIds(casePublic);
+  // CRITICAL (A1): Filter strictly by `isDossierItemVisibleToOpposingCounsel` so private Defence
+  // pre-trial interviews (INT-*) are physically excluded from markers, prompts, and violation strings!
+  const visibleDossier = casePublic.dossier.filter((d) =>
+    isDossierItemVisibleToOpposingCounsel(d, usedInOpenCourt)
+  );
   const admittedDocs = casePublic.dossier.filter((d) => d.exhibitStatus === 'ADMITTED');
   const admittedIdsSet = new Set(admittedDocs.map((d) => d.evidenceId.toUpperCase()));
-  const unadmittedDocs = casePublic.dossier.filter(
+  const unadmittedDocs = visibleDossier.filter(
     (d) => !admittedIdsSet.has(d.evidenceId.toUpperCase())
   );
   const swornTurns = casePublic.courtTranscript.filter(
@@ -879,8 +1334,10 @@ function buildProvedRecordCorpus(casePublic: CasePublic): {
     casePublic.incidentDate || '',
     casePublic.jurisdictionName || '',
     casePublic.courtDivision || '',
+    casePublic.locationSummary || '',
     ...(casePublic.statutoryElementsToProve || []),
     ...alwaysKnownNames,
+    'High Court of Assize New Albion Assize Code Crown Counsel Defence Counsel My Lord My Lady Your Lordship Your Ladyship Not Guilty',
     ...admittedDocs.map(
       (d) =>
         `${d.evidenceId} ${d.title} ${d.sourceAttribution} ${d.documentDate} ${d.provenanceSummary} ${d.summary} ${d.pages.map((p) => `${p.heading || ''} ${p.body}`).join(' ')}`
@@ -888,23 +1345,48 @@ function buildProvedRecordCorpus(casePublic: CasePublic): {
     ...swornTurns.map((u) => `${u.speakerName}: ${u.text}`),
   ].join('\n');
 
+  const provedTextLower = rawProved.toLowerCase();
+  const provedWordsSet = new Set(provedTextLower.match(/\b[a-z0-9]{3,}\b/g) || []);
   const provedMonetarySet = new Set(
     extractNormalizedMonetarySet(rawProved).map((x) => x.canonical)
   );
+  const provedDateKeysSet = new Set<string>();
+  for (const dm of extractCanonicalDateMentions(rawProved)) {
+    for (const k of dm.keys) provedDateKeysSet.add(k);
+  }
+
+  const provedTimesSet = extractClockTimesWithOffsets(rawProved, true);
+  const unadmittedRawText = unadmittedDocs
+    .map(
+      (d) =>
+        `${d.title} ${d.documentDate} ${d.summary} ${d.pages.map((p) => `${p.heading || ''} ${p.body}`).join(' ')}`
+    )
+    .join('\n');
+  const unadmittedOnlyTimesSet = new Set<string>();
+  for (const tm of extractClockTimesWithOffsets(unadmittedRawText, false)) {
+    if (!provedTimesSet.has(tm)) {
+      unadmittedOnlyTimesSet.add(tm);
+    }
+  }
 
   return {
     admittedDocs,
     unadmittedDocs,
     swornTurns,
-    provedTextLower: rawProved.toLowerCase(),
+    provedTextLower,
+    provedWordsSet,
     provedMonetarySet,
+    provedDateKeysSet,
+    provedTimesSet,
+    unadmittedOnlyTimesSet,
   };
 }
 
 /**
- * Review Point 5: Case-agnostic extraction of unadmitted exhibit IDs, proper names,
- * quoted codes, distinctive document-title nouns, 3-word content phrases, and genuine
- * non-accused culpable admissions (excluding innocent emergency reports like "I called the fire brigade").
+ * Review Point 5, A1 & A2: Case-agnostic extraction of unadmitted exhibit IDs, distinctive proper names,
+ * quoted alphanumeric codes, distinctive 3-word quotes/phrases, and sworn third-party culpable admissions:
+ * - Reads ONLY documents passing `isDossierItemVisibleToOpposingCounsel` (never private INT-* interviews).
+ * - NEVER bans a single ordinary English word from an unadmitted title.
  */
 export function collectForbiddenUnadmittedMarkers(casePublic: CasePublic): {
   unadmittedIds: string[];
@@ -912,20 +1394,33 @@ export function collectForbiddenUnadmittedMarkers(casePublic: CasePublic): {
   unadmittedThreeWordPhrases: Array<{ phrase: string; sourceEvidenceId: string }>;
   witnessesWithSwornThirdPartyDeviceOrActAdmissions: string[];
 } {
-  const { unadmittedDocs, swornTurns, provedTextLower } = buildProvedRecordCorpus(casePublic);
+  const { unadmittedDocs, swornTurns, provedTextLower, provedWordsSet } =
+    buildProvedRecordCorpus(casePublic);
   const candidatePhrases: Array<{ phrase: string; sourceEvidenceId: string }> = [];
   const threeWordCandidates: Array<{ phrase: string; sourceEvidenceId: string }> = [];
 
   for (const doc of unadmittedDocs) {
-    const fullDocText = `${doc.title}\n${doc.summary}\n${doc.pages.map((p) => `${p.heading || ''}\n${p.body}`).join('\n')}`;
+    const fullDocText = `${doc.title}\n${doc.sourceAttribution}\n${doc.summary}\n${doc.pages.map((p) => `${p.heading || ''}\n${p.body}`).join('\n')}`;
 
-    // 1. Multi-word capitalized proper-noun entities (e.g. "Marcus Hoyle", "Nurse Gable", "Lantern Club", "Kingsway Depot")
+    // 1. Multi-word distinctive proper-noun entities (e.g. "Marcus Hoyle", "Nurse Gable", "Lantern Club", "Kingsway Depot", "Camden Camera Exchange")
+    //    Never single ordinary words, and never generic Title-Case document headings ("Unsigned Letter", "Mobile Carrier", "Cash Deposit Advice").
     const properMatches =
       fullDocText.match(/\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3}\b/g) || [];
     for (const pn of properMatches) {
       const trimmed = pn.replace(/\s+/g, ' ').trim();
       const words = trimmed.split(' ');
-      if (words.every((w) => GENERIC_DOC_TITLE_STOPWORDS.has(w.toLowerCase()) || COMMON_ENGLISH_STOPWORDS.has(w.toLowerCase()))) {
+      const lowerWords = words.map((w) => w.toLowerCase());
+      if (GENERIC_TITLE_CASE_LEADING_WORDS.has(lowerWords[0]!)) {
+        continue;
+      }
+      const hasDistinctiveNovelProperToken = lowerWords.some(
+        (lw) =>
+          lw.length >= 4 &&
+          !GENERIC_DOC_TITLE_STOPWORDS.has(lw) &&
+          !COMMON_ENGLISH_STOPWORDS.has(lw) &&
+          !provedWordsSet.has(lw)
+      );
+      if (!hasDistinctiveNovelProperToken) {
         continue;
       }
       const lower = trimmed.toLowerCase();
@@ -934,43 +1429,37 @@ export function collectForbiddenUnadmittedMarkers(casePublic: CasePublic): {
       }
     }
 
-    // 2. Distinctive content nouns from the unadmitted document's title (e.g. "voicemail", "letter", "locker", "screenshot", "dining")
-    const titleWords = doc.title.match(/\b[A-Za-z]{5,}\b/g) || [];
-    for (const tw of titleWords) {
-      const twl = tw.toLowerCase();
-      if (GENERIC_DOC_TITLE_STOPWORDS.has(twl) || COMMON_ENGLISH_STOPWORDS.has(twl)) continue;
-      if (!new RegExp(`\\b${twl}\\b`, 'i').test(provedTextLower)) {
-        candidatePhrases.push({ phrase: twl, sourceEvidenceId: doc.evidenceId });
-      }
-    }
-
-    // 3. Quoted numbers or short codes inside unadmitted documents (e.g. "142", '142')
-    const quotedCodes = fullDocText.match(/["']([A-Za-z0-9-]{2,12})["']/g) || [];
+    // 2. Quoted numeric/alphanumeric codes inside unadmitted documents (e.g. "142", '142')
+    const quotedCodes = fullDocText.match(/["']([A-Za-z0-9#-]{2,12})["']/g) || [];
     for (const qc of quotedCodes) {
+      const inner = qc.slice(1, -1);
+      if (!/\d/.test(inner)) continue;
       const qcl = qc.toLowerCase();
       if (!provedTextLower.includes(qcl)) {
         candidatePhrases.push({ phrase: qc, sourceEvidenceId: doc.evidenceId });
       }
     }
 
-    // 4. Distinctive 3-word content n-grams from unadmitted body/summary (catches threats/quotes like "burn the harbour", "manifest before dawn")
+    // 3. Distinctive 3-word content phrases/quotes from unadmitted body/summary (e.g. "burn the harbour", "manifest before dawn")
     const bodyText = `${doc.summary} ${doc.pages.map((p) => p.body).join(' ')}`
       .toLowerCase()
       .replace(/[^a-z0-9£\s]+/g, ' ');
     const tokens = bodyText.split(/\s+/).filter((t) => t.length >= 2);
     for (let i = 0; i + 2 < tokens.length; i++) {
-      const w1 = tokens[i]!;
-      const w2 = tokens[i + 1]!;
-      const w3 = tokens[i + 2]!;
-      const contentCount = [w1, w2, w3].filter(
+      const triTokens = [tokens[i]!, tokens[i + 1]!, tokens[i + 2]!];
+      const contentTokens = triTokens.filter(
         (w) =>
           w.length >= 4 &&
           !COMMON_ENGLISH_STOPWORDS.has(w) &&
           !GENERIC_DOC_TITLE_STOPWORDS.has(w) &&
           !/^\d+$/.test(w)
-      ).length;
-      if (contentCount < 2) continue;
-      const tri = `${w1} ${w2} ${w3}`;
+      );
+      if (contentTokens.length < 2) continue;
+      const novelContentCount = contentTokens.filter((w) => !provedWordsSet.has(w)).length;
+      if (novelContentCount < 2 && !(contentTokens.length === 3 && novelContentCount >= 1)) {
+        continue;
+      }
+      const tri = triTokens.join(' ');
       if (!provedTextLower.includes(tri)) {
         threeWordCandidates.push({ phrase: tri, sourceEvidenceId: doc.evidenceId });
       }
@@ -1036,89 +1525,143 @@ export function collectForbiddenUnadmittedMarkers(casePublic: CasePublic): {
   };
 }
 
+export interface OpposingClosingValidationResult {
+  valid: boolean;
+  hardValid: boolean;
+  violations: string[];
+  hardViolations: string[];
+  softTimeViolations: string[];
+  failedRules: string[];
+}
+
 /**
- * Review Point 5: Case-agnostic programmatic audit of an Opposing Closing Speech against
- * Admitted Exhibits and the complete non-struck Courtroom Transcript:
- * 1. Must be structurally complete prose.
- * 2. Must not cite any unadmitted exhibit ID.
- * 3. Must not cite any monetary figure, calendar date, 24h clock timestamp, proper name,
- *    document genre, or 3-word content phrase absent from the admitted record & sworn testimony.
- * 4. Must not make false claims about what opposing counsel ("my learned friend" / "the defence" /
- *    "the Crown") did or did not suggest, name, or challenge on the transcript.
+ * Review Point 5, A1 & A2: Case-agnostic programmatic audit of an Opposing Closing Speech:
+ * - Zero single ordinary words ever banned.
+ * - Compares calendar dates by canonical `MM-DD` value (including abbreviations, UK numeric slash dates, ordinals, and ranges).
+ * - Accepts clock-drift/timezone-adjusted timestamps proved on the admitted record; treats timestamps from unadmitted
+ *   documents as hard failures while allowing non-leaked unrecorded timestamps at most one rewrite without forcing stock fallback.
  */
 export function validateOpposingClosingAgainstRecord(
   speech: string,
   casePublic: CasePublic
-): { valid: boolean; violations: string[] } {
-  const violations: string[] = [];
+): OpposingClosingValidationResult {
+  const hardViolations: string[] = [];
+  const softTimeViolations: string[] = [];
+  const failedRuleSet = new Set<string>();
+
+  const addHard = (rule: string, msg: string) => {
+    failedRuleSet.add(rule);
+    if (!hardViolations.includes(msg)) hardViolations.push(msg);
+  };
+  const addSoftTime = (msg: string) => {
+    failedRuleSet.add('UNRECORDED_TIME');
+    if (!softTimeViolations.includes(msg)) softTimeViolations.push(msg);
+  };
+
   if (!isStructurallyCompleteProse(speech)) {
-    violations.push('Speech ended mid-word or mid-sentence without terminal punctuation.');
+    addHard(
+      'INCOMPLETE_PROSE',
+      'Speech ended mid-word or mid-sentence without terminal punctuation.'
+    );
   }
 
-  const { admittedDocs, swornTurns, provedTextLower, provedMonetarySet } =
-    buildProvedRecordCorpus(casePublic);
+  const {
+    admittedDocs,
+    unadmittedDocs,
+    swornTurns,
+    provedMonetarySet,
+    provedDateKeysSet,
+    provedTimesSet,
+    unadmittedOnlyTimesSet,
+  } = buildProvedRecordCorpus(casePublic);
   const admittedIdsSet = new Set(admittedDocs.map((d) => d.evidenceId.toUpperCase()));
+  const visibleUnadmittedById = new Map(
+    unadmittedDocs.map((d) => [d.evidenceId.toUpperCase(), d])
+  );
   const markers = collectForbiddenUnadmittedMarkers(casePublic);
 
-  // 1. Any explicit exhibit reference (DOC-xxx / INT-xxx / EX-xxx) not in admittedIdsSet
+  // 1. Explicit exhibit references (DOC-xxx / INT-xxx / EX-xxx) not in admittedIdsSet
   const citedIds = speech.match(/\b(?:DOC|INT|EX)-\d+\b/gi) || [];
+  const seenCitedIds = new Set<string>();
   for (const cid of citedIds) {
-    if (!admittedIdsSet.has(cid.toUpperCase())) {
-      violations.push(`Referenced unadmitted exhibit ID "${cid.toUpperCase()}".`);
+    const upper = cid.toUpperCase();
+    if (seenCitedIds.has(upper) || admittedIdsSet.has(upper)) continue;
+    seenCitedIds.add(upper);
+    const visibleDoc = visibleUnadmittedById.get(upper);
+    if (visibleDoc) {
+      addHard(
+        'UNADMITTED_EXHIBIT_ID',
+        `Referenced unadmitted exhibit ID "${visibleDoc.evidenceId}" ("${visibleDoc.title}").`
+      );
+    } else {
+      // Never inspect or quote private non-visible INT-* files!
+      addHard(
+        'UNADMITTED_EXHIBIT_ID',
+        `Referenced exhibit ID "${upper}", which is not in the admitted record.`
+      );
     }
   }
   for (const badId of markers.unadmittedIds) {
+    const upper = badId.toUpperCase();
+    if (seenCitedIds.has(upper)) continue;
     const escaped = badId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     if (new RegExp(`\\b${escaped}\\b`, 'i').test(speech)) {
-      const msg = `Referenced unadmitted exhibit ID "${badId}".`;
-      if (!violations.includes(msg)) violations.push(msg);
+      seenCitedIds.add(upper);
+      const visibleDoc = visibleUnadmittedById.get(upper);
+      addHard(
+        'UNADMITTED_EXHIBIT_ID',
+        visibleDoc
+          ? `Referenced unadmitted exhibit ID "${visibleDoc.evidenceId}" ("${visibleDoc.title}").`
+          : `Referenced unadmitted exhibit ID "${badId}".`
+      );
     }
   }
 
   // 2. Monetary sums in speech must exist in provedMonetarySet
   for (const money of extractNormalizedMonetarySet(speech)) {
     if (!provedMonetarySet.has(money.canonical)) {
-      violations.push(
+      addHard(
+        'UNADMITTED_MONETARY_SUM',
         `Cited monetary figure "${money.raw}", which does not appear in any admitted exhibit or sworn testimony.`
       );
     }
   }
 
-  // 3. Specific calendar dates ("19 November") and 24h clock timestamps ("03:42") must exist in provedTextLower
-  const speechDates =
-    speech.match(
-      /\b\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\b/gi
-    ) || [];
-  for (const dt of speechDates) {
-    const normDate = dt.toLowerCase().replace(/\s+/g, ' ').trim();
-    if (!provedTextLower.includes(normDate)) {
-      violations.push(
-        `Cited date "${dt}", which is absent from admitted exhibits and sworn testimony.`
+  // 3. Specific calendar dates compared by canonical MM-DD value
+  for (const dm of extractCanonicalDateMentions(speech)) {
+    if (!dm.keys.every((k) => provedDateKeysSet.has(k))) {
+      addHard(
+        'UNADMITTED_DATE',
+        `Cited date "${dm.raw}", which is absent from admitted exhibits and sworn testimony.`
       );
     }
   }
 
+  // 4. 24h clock timestamps: hard-reject timestamps from unadmitted docs; soft-warn on other unrecorded times
   const speechTimes = speech.match(/\b(?:[01]\d|2[0-3]):[0-5]\d\b/g) || [];
   for (const tm of speechTimes) {
-    if (!provedTextLower.includes(tm)) {
-      violations.push(
-        `Cited timestamp "${tm}", which is absent from admitted exhibits and sworn testimony.`
+    if (provedTimesSet.has(tm)) continue;
+    if (unadmittedOnlyTimesSet.has(tm)) {
+      addHard(
+        'UNADMITTED_DOCUMENT_TIME',
+        `Cited unadmitted timestamp "${tm}", which appears only in unadmitted material outside the Court Record.`
+      );
+    } else {
+      addSoftTime(
+        `Cited unrecorded timestamp "${tm}", which does not appear verbatim in admitted exhibits or sworn testimony.`
       );
     }
   }
 
-  // 4. Unadmitted proper names, document-title words, quoted codes, and 3-word content phrases
+  // 5. Unadmitted distinctive proper names, quoted alphanumeric codes, and distinctive 3-word content phrases
   const lowerSpeech = speech.toLowerCase();
   const normalizedSpeechWords = lowerSpeech.replace(/[^a-z0-9£\s]+/g, ' ').replace(/\s+/g, ' ');
 
   for (const fp of markers.forbiddenTopicPhrases) {
     const target = fp.phrase.toLowerCase();
-    const isSingleWord = /^[a-z0-9-]+$/i.test(target);
-    const matched = isSingleWord
-      ? new RegExp(`\\b${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(speech)
-      : lowerSpeech.includes(target);
-    if (matched) {
-      violations.push(
+    if (lowerSpeech.includes(target)) {
+      addHard(
+        'UNADMITTED_PROPER_NAME_OR_CODE',
         `Mentioned unadmitted material "${fp.phrase}" (from unadmitted ${fp.sourceEvidenceId}), which is not in the admitted record or sworn testimony.`
       );
     }
@@ -1126,14 +1669,15 @@ export function validateOpposingClosingAgainstRecord(
 
   for (const tri of markers.unadmittedThreeWordPhrases) {
     if (normalizedSpeechWords.includes(tri.phrase)) {
-      violations.push(
+      addHard(
+        'UNADMITTED_CONTENT_QUOTE',
         `Quoted or paraphrased unadmitted content "${tri.phrase}" (from unadmitted ${tri.sourceEvidenceId}).`
       );
       break;
     }
   }
 
-  // 5. Transcript audit of claims about what the other side ("my learned friend" / "the defence" / "counsel") did or didn't say/suggest
+  // 6. Transcript audit of claims about what the other side ("my learned friend" / "the defence" / "counsel") did or didn't say/suggest
   const otherSideTurns = casePublic.courtTranscript.filter(
     (u) => !u.struckFromRecord && u.speakerRole === 'PLAYER_COUNSEL'
   );
@@ -1171,7 +1715,6 @@ export function validateOpposingClosingAgainstRecord(
         (w) => !COMMON_ENGLISH_STOPWORDS.has(w)
       );
 
-      // (a) Check if opposing counsel explicitly put/named a non-accused person (or "another individual/officer") on those topic words!
       const otherSideNamedThirdPartyOnTopic = otherSideTurns.some((t) => {
         const tl = t.text.toLowerCase();
         const mentionsThirdParty =
@@ -1182,7 +1725,6 @@ export function validateOpposingClosingAgainstRecord(
         return claimTopicWords.some((tw) => tl.includes(tw));
       });
 
-      // (b) Check if a non-accused witness gave a sworn culpable/unauthorized admission matching the topic (or blanket claim)
       const swornThirdPartyAdmissionMatches =
         markers.witnessesWithSwornThirdPartyDeviceOrActAdmissions.length > 0 &&
         (claimTopicWords.length === 0 ||
@@ -1215,14 +1757,14 @@ export function validateOpposingClosingAgainstRecord(
         );
         const detailSuffix =
           namedPersons.length > 0 ? ` (record explicitly involves ${namedPersons.join(', ')})` : '';
-        violations.push(
+        addHard(
+          'FALSE_TRANSCRIPT_CLAIM',
           `Falsely claimed opposing counsel did not suggest or identify another person ("${sent.trim()}"), contradicting the courtroom transcript${detailSuffix}.`
         );
       }
       continue;
     }
 
-    // Check general "my learned friend / the defence has never challenged / disputed / questioned <topic>" claims
     const deniedTopicMatch = sent.match(
       /\b(?:my\s+learned\s+friend|the\s+defen[cs]e|defen[cs]e\s+counsel|the\s+crown|the\s+prosecution|counsel)\s+(?:has|have|had|did)\s+(?:not|never)\s+(?:challenged?|disputed?|questioned?|contested?|addressed?)\s+([^.?!]{6,140})/i
     );
@@ -1232,14 +1774,23 @@ export function validateOpposingClosingAgainstRecord(
       );
       const matchedInOtherSide = targetWords.filter((w) => otherSideCorpusLower.includes(w));
       if (targetWords.length >= 2 && matchedInOtherSide.length >= Math.ceil(targetWords.length * 0.6)) {
-        violations.push(
+        addHard(
+          'FALSE_TRANSCRIPT_CLAIM',
           `Falsely claimed opposing counsel never challenged or addressed "${deniedTopicMatch[1]!.trim()}", which was addressed on the transcript.`
         );
       }
     }
   }
 
-  return { valid: violations.length === 0, violations };
+  const violations = [...hardViolations, ...softTimeViolations];
+  return {
+    valid: violations.length === 0,
+    hardValid: hardViolations.length === 0,
+    violations,
+    hardViolations,
+    softTimeViolations,
+    failedRules: [...failedRuleSet],
+  };
 }
 
 function buildSafeAdmittedOnlyFallbackClosing(
@@ -1285,13 +1836,11 @@ function buildSafeAdmittedOnlyFallbackClosing(
 }
 
 /**
- * Independent Opposing Closing Speech (#1, #10, #12, #14, #40 & Review Point 5):
+ * Independent Opposing Closing Speech (#1, #10, #12, #14, #40, Review Point 5, A1, A2 & A3):
  * - Synthesizes ONLY Admitted Exhibits + complete non-struck Sworn Testimony.
- * - Excludes both pre-trial `counselBrief` AND Opening Speeches so unadmitted assertions
- *   foreshadowed in Opening can NEVER leak into Closing.
- * - Re-validates after EVERY rewrite (`validateOpposingClosingAgainstRecord`), never splices
- *   placeholder text like "unadmitted material", and falls back to a deterministic admitted-only
- *   closing if rewrites still violate the closed record.
+ * - Excludes pre-trial `counselBrief`, Opening Speeches, and private `INT-*` interviews.
+ * - Re-validates after EVERY rewrite; allows at most one rewrite for an unrecorded non-leaked timestamp
+ *   without forcing the stock closing; logs exact failed rules whenever the stock closing is used.
  */
 export async function generateOpposingClosingSpeech(
   casePublic: CasePublic,
@@ -1308,7 +1857,6 @@ export async function generateOpposingClosingSpeech(
   const swornTestimonyTurns = nonStruckTranscript.filter((u) => !u.isAdvocacyOnly);
   const hasOpponentSpokenClosing = Boolean(casePublic.playerClosingTranscript?.trim());
 
-  // CRITICAL (Review Point 5): Exclude `counselBrief` AND exclude Opening Speeches (which may contain unadmitted previews)!
   const strictClosingPayload = {
     caseTitle: proj.caseTitle,
     jurisdictionName: proj.jurisdictionName,
@@ -1327,6 +1875,9 @@ export async function generateOpposingClosingSpeech(
       referencedExhibits: u.referencedEvidenceIds,
       text: u.text,
     })),
+    ...(proj.earlierCourtRecordSummary
+      ? { earlierCourtRecordSummary: proj.earlierCourtRecordSummary }
+      : {}),
     ...(hasOpponentSpokenClosing
       ? { opponentClosingSpeechDelivered: casePublic.playerClosingTranscript }
       : {}),
@@ -1337,7 +1888,7 @@ export async function generateOpposingClosingSpeech(
       ? `Unadmitted exhibit IDs (STRICTLY FORBIDDEN — never cite or refer to them): ${markers.unadmittedIds.join(', ')}.`
       : '',
     markers.forbiddenTopicPhrases.length > 0
-      ? `Unadmitted names, items, and topics absent from admitted evidence (STRICTLY FORBIDDEN — do NOT mention at all): ${markers.forbiddenTopicPhrases
+      ? `Unadmitted proper names and codes absent from admitted evidence (STRICTLY FORBIDDEN — do NOT mention at all): ${markers.forbiddenTopicPhrases
           .slice(0, 24)
           .map((f) => `"${f.phrase}"`)
           .join(', ')}.`
@@ -1366,10 +1917,7 @@ export async function generateOpposingClosingSpeech(
       ? `${sysPrompt}\n\nMANDATORY CORRECTION ON REWRITE:\n${extraInstruction}`
       : sysPrompt;
 
-    if (
-      resolveVoiceReasoningEngine(engine) === 'FISH_CLAUDE' &&
-      getProviderKey('ANTHROPIC_API_KEY')
-    ) {
+    if (shouldUseClaudeTextReasoning(engine)) {
       const out = await callClaudeNonJudgeText({
         caseId: casePublic.caseId,
         operation: extraInstruction ? 'opposing_closing_speech_repair' : 'opposing_closing_speech',
@@ -1392,9 +1940,17 @@ export async function generateOpposingClosingSpeech(
   };
 
   let currentDraft = await generateDraft();
+  let lastCheck: OpposingClosingValidationResult | null = null;
+
   for (let rewriteAttempt = 0; rewriteAttempt < 2 && currentDraft; rewriteAttempt++) {
     const check = validateOpposingClosingAgainstRecord(currentDraft, casePublic);
+    lastCheck = check;
     if (check.valid) {
+      return currentDraft;
+    }
+    // A2: A non-leaked unrecorded timestamp may trigger ONE rewrite (rewriteAttempt === 0),
+    // and if after that single rewrite zero hard violations exist, accept the speech rather than forcing stock closing!
+    if (rewriteAttempt >= 1 && check.hardValid) {
       return currentDraft;
     }
     currentDraft = await generateDraft(
@@ -1402,10 +1958,19 @@ export async function generateOpposingClosingSpeech(
     );
   }
 
-  if (currentDraft && validateOpposingClosingAgainstRecord(currentDraft, casePublic).valid) {
-    return currentDraft;
+  if (currentDraft) {
+    lastCheck = validateOpposingClosingAgainstRecord(currentDraft, casePublic);
+    if (lastCheck.hardValid) {
+      return currentDraft;
+    }
   }
 
-  // Review Point 5: Rewrites still failed validation (or provider unavailable) — return deterministic safe closing built strictly from admitted evidence!
+  const failedRules = lastCheck?.failedRules.length
+    ? lastCheck.failedRules
+    : ['DRAFT_GENERATION_UNAVAILABLE'];
+  const failedViolations = lastCheck?.violations ?? [];
+  console.warn(
+    `[OpposingClosingFallback] caseId=${casePublic.caseId} stock closing fallback used; failedRules=[${failedRules.join(', ')}] violations=${JSON.stringify(failedViolations)}`
+  );
   return buildSafeAdmittedOnlyFallbackClosing(casePublic, proj);
 }

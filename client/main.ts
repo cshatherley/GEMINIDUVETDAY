@@ -16,6 +16,10 @@ import type {
   ObjectionGround,
   ProceduralStage,
 } from '../src/shared/rules.js';
+import {
+  applyMishearingSuggestionAtPosition,
+  resolveSpeechAudioRetryFeedback,
+} from '../src/shared/completion-utils.js';
 import { STAGE_LABELS } from '../src/shared/rules.js';
 import {
   deriveEffectiveTrialState,
@@ -5975,10 +5979,13 @@ function bindDomEvents(): void {
       if (!sugg) return;
       const ta = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
       const current = ta ? ta.value : state.monologueDraftText;
-      const escapedHeard = sugg.heardText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const next = current.replace(new RegExp(`\\b${escapedHeard}\\b`, 'i'), sugg.suggestedText);
-      state.monologueDraftText = next !== current ? next : current.replace(sugg.heardText, sugg.suggestedText);
-      state.monologueSttSuggestions = state.monologueSttSuggestions.filter((_, i) => i !== idx);
+      const remaining = state.monologueSttSuggestions.filter((_, i) => i !== idx);
+      const applied = applyMishearingSuggestionAtPosition(current, sugg, remaining);
+      state.monologueDraftText = applied.text;
+      state.monologueSttSuggestions = applied.updatedSuggestions;
+      if (!applied.applied) {
+        showToast('That phrase was already edited — suggestion dismissed.', 'INFO');
+      }
       render();
     };
   });
@@ -6003,7 +6010,8 @@ function bindDomEvents(): void {
       try {
         const out = await apiClient.retrySpeechAudio(c.caseId, target);
         state.currentCase = out.caseData;
-        showToast('Spoken audio ready.', 'SUCCESS');
+        const fb = resolveSpeechAudioRetryFeedback(out);
+        showToast(fb.message, fb.level);
       } catch (err) {
         showToast(
           err instanceof Error

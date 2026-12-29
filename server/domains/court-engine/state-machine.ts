@@ -169,6 +169,96 @@ export function isPermissibleSttCorrection(original: string, corrected: string):
   return { allowed: true };
 }
 
+/**
+ * A7: Tight mishearing-only guard applied EXCLUSIVELY after Opposing Counsel has already
+ * delivered their reply speech. Permits genuine ASR fixes (names, figures, homophones)
+ * while rejecting added rebuttal sentences or substantive clause rewrites.
+ */
+function isPermissiblePostReplyMishearingCorrection(
+  original: string,
+  corrected: string
+): { allowed: boolean; reason?: string } {
+  const origClean = original.trim();
+  const corrClean = corrected.trim();
+  if (!corrClean) {
+    return { allowed: false, reason: 'Corrected transcript cannot be empty.' };
+  }
+  if (origClean === corrClean) return { allowed: true };
+
+  // 1. Block appending new sentences after hearing opposing counsel's reply
+  const countSentences = (s: string) =>
+    s
+      .split(/(?<=[.!?])\s+/)
+      .map((part) => part.trim())
+      .filter((part) => /[a-zA-Z0-9]/.test(part)).length;
+  const origSentenceCount = Math.max(1, countSentences(origClean));
+  const corrSentenceCount = countSentences(corrClean);
+  if (corrSentenceCount > origSentenceCount) {
+    return {
+      allowed: false,
+      reason:
+        'Cannot add new sentences after opposing counsel has replied. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  // 2. Tight character & word-count delta guard (<=12% chars / 12 chars, <=8% word count / 2 words)
+  const maxCharDelta = Math.max(12, Math.ceil(origClean.length * 0.12));
+  if (Math.abs(corrClean.length - origClean.length) > maxCharDelta) {
+    return {
+      allowed: false,
+      reason:
+        'Post-reply edit changes speech length beyond mishearing bounds. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  const tokenize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9£.-]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+  const origWords = tokenize(origClean);
+  const corrWords = tokenize(corrClean);
+  if (origWords.length === 0) return { allowed: false };
+
+  const maxWordCountDelta = Math.max(2, Math.ceil(origWords.length * 0.08));
+  if (Math.abs(corrWords.length - origWords.length) > maxWordCountDelta) {
+    return {
+      allowed: false,
+      reason:
+        'Post-reply edit adds or removes too many words. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  // 3. Word-level Levenshtein edit distance (in-order): <=15% of words (minimum 2 tokens) may change
+  const m = origWords.length;
+  const n = corrWords.length;
+  const dp = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) dp[j] = j;
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j]!;
+      const cost = origWords[i - 1] === corrWords[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  const wordEditDistance = dp[n]!;
+  const maxAllowedWordEdits = Math.max(2, Math.floor(origWords.length * 0.15));
+  if (wordEditDistance > maxAllowedWordEdits) {
+    return {
+      allowed: false,
+      reason:
+        'Post-reply edit alters too many words. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  return { allowed: true };
+}
+
 export function createCourtEngine(baseDir?: string) {
   const casesRepo = new DomainRepository<CasePublic>('cases_public', { baseDir });
   const lockedVerdictRepo = new DomainRepository<VerdictLockedPublic>('verdicts_locked', {
@@ -1126,11 +1216,12 @@ export function createCourtEngine(baseDir?: string) {
             );
             if (opponentHasRepliedAfter) {
               const baseline = existingSpeech.originalSttText || existingSpeech.text;
-              const check = isPermissibleSttCorrection(baseline, cleanedText);
+              const check = isPermissiblePostReplyMishearingCorrection(baseline, cleanedText);
               if (!check.allowed) {
                 throw new LegalRuleError(
                   'CLOSING_LOCKED_AFTER_OPPONENT_REPLY',
-                  'Opposing counsel has already delivered their reply speech. Only speech-recognition mishearing corrections are permitted now.',
+                  check.reason ||
+                    'Opposing counsel has already delivered their reply speech. Only speech-recognition mishearing corrections are permitted now.',
                   409
                 );
               }
@@ -1347,17 +1438,23 @@ export function createCourtEngine(baseDir?: string) {
           );
 
         const baseline = utt.originalSttText || utt.text;
-        if (!isAdvocacyMonologue || opponentHasRepliedAfter) {
+        if (opponentHasRepliedAfter) {
+          const check = isPermissiblePostReplyMishearingCorrection(baseline, nextCleaned);
+          if (!check.allowed) {
+            throw new LegalRuleError(
+              'CLOSING_LOCKED_AFTER_OPPONENT_REPLY',
+              check.reason ||
+                'Opposing counsel has already delivered their reply speech. Only speech-recognition mishearing corrections are permitted now.',
+              409
+            );
+          }
+        } else if (!isAdvocacyMonologue) {
           const check = isPermissibleSttCorrection(baseline, nextCleaned);
           if (!check.allowed) {
             throw new LegalRuleError(
-              opponentHasRepliedAfter
-                ? 'CLOSING_LOCKED_AFTER_OPPONENT_REPLY'
-                : 'STT_EDIT_EXCEEDS_BOUNDS',
-              opponentHasRepliedAfter
-                ? 'Opposing counsel has already delivered their reply speech. Only speech-recognition mishearing corrections are permitted now.'
-                : check.reason || 'Correction rejected.',
-              opponentHasRepliedAfter ? 409 : 400
+              'STT_EDIT_EXCEEDS_BOUNDS',
+              check.reason || 'Correction rejected.',
+              400
             );
           }
         } else {

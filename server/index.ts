@@ -2310,8 +2310,13 @@ export async function createAppServer(_overrides?: unknown) {
         const audioRes = await trySynthesizeMissingVerdictAudio(c, c.verdict);
         res.json({
           ok: Boolean(audioRes.lockedVerdict.spokenAudioUrl),
+          target: 'VERDICT' as const,
           audioUrl: audioRes.lockedVerdict.spokenAudioUrl,
-          audioSynthesisWarning: audioRes.audioWarning,
+          audioSynthesisWarning:
+            audioRes.audioWarning ||
+            (!audioRes.lockedVerdict.spokenAudioUrl
+              ? 'Voice synthesis is still unavailable — the written verdict remains safely locked.'
+              : undefined),
           verdict: audioRes.lockedVerdict,
           caseData: audioRes.caseState,
         });
@@ -2322,8 +2327,13 @@ export async function createAppServer(_overrides?: unknown) {
         const audioRes = await trySynthesizeMissingOpponentClosingAudio(c);
         res.json({
           ok: Boolean(audioRes.caseData.opponentClosingAudioUrl),
+          target: 'OPPONENT_CLOSING' as const,
           audioUrl: audioRes.caseData.opponentClosingAudioUrl,
-          audioSynthesisWarning: audioRes.audioWarning,
+          audioSynthesisWarning:
+            audioRes.audioWarning ||
+            (!audioRes.caseData.opponentClosingAudioUrl
+              ? 'Voice synthesis is still unavailable — the written closing remains safely saved.'
+              : undefined),
           caseData: audioRes.caseData,
         });
         return;
@@ -2360,8 +2370,13 @@ export async function createAppServer(_overrides?: unknown) {
         }
         res.json({
           ok: Boolean(c.opponentOpeningAudioUrl),
+          target: 'OPPONENT_OPENING' as const,
           audioUrl: c.opponentOpeningAudioUrl,
-          audioSynthesisWarning: audioWarning,
+          audioSynthesisWarning:
+            audioWarning ||
+            (!c.opponentOpeningAudioUrl
+              ? 'Voice service is still unavailable; please try again shortly.'
+              : undefined),
           caseData: c,
         });
         return;

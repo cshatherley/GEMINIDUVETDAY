@@ -143,7 +143,7 @@ export async function generateRefereeInvestigativeGuidance(params: {
     tutorProjection: proj,
   });
 
-  if (selectedEngine === 'FISH_CLAUDE' && getProviderKey('ANTHROPIC_API_KEY')) {
+  if (params.engine !== 'OPENAI_LIVE' && getProviderKey('ANTHROPIC_API_KEY')) {
     try {
       const { parsed } = await callClaudeNonJudgeJson<{
         replyText?: string;
@@ -313,10 +313,7 @@ export async function adjudicateCourtroomObjection(params: {
     targetUtteranceText: params.targetUtteranceText,
   });
 
-  if (
-    resolveVoiceReasoningEngine(params.engine) === 'FISH_CLAUDE' &&
-    getProviderKey('ANTHROPIC_API_KEY')
-  ) {
+  if (params.engine !== 'OPENAI_LIVE' && getProviderKey('ANTHROPIC_API_KEY')) {
     try {
       const { parsed } = await callClaudeNonJudgeJson<{
         ruling?: 'SUSTAINED' | 'OVERRULED';

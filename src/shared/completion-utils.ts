@@ -21,7 +21,15 @@ export interface JudicialFormsOfAddress {
 
 export function getJudicialFormsOfAddress(presidingJudgeName?: string | null): JudicialFormsOfAddress {
   const name = (presidingJudgeName || '').trim();
-  if (/^(?:mrs|ms|miss|dame|lady)\b/i.test(name) || /\b(?:mrs|ms|dame|lady)\s+justice\b/i.test(name)) {
+  const hasExplicitMaleTitle = /^(?:mr|sir|lord)\b/i.test(name) || /\b(?:mr|lord)\s+justice\b/i.test(name);
+  const hasExplicitFemaleTitle =
+    /^(?:mrs|ms|miss|dame|lady)\b/i.test(name) ||
+    /\b(?:mrs|ms|dame|lady)\s+justice\b/i.test(name) ||
+    (!hasExplicitMaleTitle &&
+      /\bjustice\s+(?:evelyn|eleanor|harriet|clara|rosalind|margaret|victoria|elizabeth|catherine|fiona|sarah|helen|helena|priya|nora|patricia|claire|alice|beatrice|charlotte|diana|edith|florence|grace|hannah|iris|judith|katherine|louise|martha|naomi|olivia|penelope|rachel|sophie|susan|theresa|vivian)\b/i.test(
+        name
+      ));
+  if (hasExplicitFemaleTitle) {
     return {
       directHonorific: 'My Lady',
       thirdPersonHonorific: 'Your Ladyship',
@@ -82,34 +90,53 @@ export function sanitizeBenchFormsOfAddress(
 }
 
 /**
- * Review Point 1: Never delete words from anything the player typed, pasted, or dictated.
- * Removes only literal asterisk characters while preserving every word, figure, and paragraph break.
+ * Review Point 1 & A6: Never delete words from anything the player typed, pasted, or dictated.
+ * Inserts a single space where one or more asterisks sit directly between two alphanumeric/currency
+ * characters (so "mine*and*" becomes "mine and", not "mineand"), and removes remaining asterisks.
  */
 export function sanitizePlayerSubmittedText(rawText: string): string {
   if (!rawText) return '';
   return rawText
-    .replace(/\*/g, '')
+    .replace(/(?<=[A-Za-z0-9£])\*+(?=[A-Za-z0-9£])/g, ' ')
+    .replace(/\*+/g, '')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
+/**
+ * A6: Written judgments MUST NEVER have any words deleted.
+ * Unwraps markdown bold/italic asterisks cleanly while inserting a space if asterisks sat directly
+ * between two letters or digits, preserving 100% of the Judge's words.
+ */
+export function unwrapJudgmentMarkdownPreservingAllWords(rawText: string): string {
+  if (!rawText) return '';
+  return rawText
+    .replace(/(?<=[A-Za-z0-9£])\*+(?=[A-Za-z0-9£])/g, ' ')
+    .replace(/\*+/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 const SINGLE_WORD_STAGE_CUE_RE =
-  /^(?:pauses?|pausing|sighs?|sighing|nods?|nodding|hesitates?|frowns?|blinks?|coughs?|swallows?|inhales?|exhales?|grimaces?|winces?|smiles?|chuckles?|shrugs?|whispers?|mutters?|stammers?|quietly|softly|beat|silence)$/i;
+  /^(?:pauses?|pausing|sighs?|sighing|nods?|nodding|hesitates?|frowns?|blinks?|coughs?|swallows?|inhales?|exhales?|grimaces?|winces?|chuckles?|shrugs?|stammers?|beat|silence)$/i;
 
 const MULTI_WORD_STAGE_CUE_RE =
-  /^(?:(?:he|she|they|the\s+witness|counsel)\s+)?(?:pauses?|pausing|sighs?|sighing|glances?|glancing|looks?|looking|clears?\s+(?:his|her|their)?\s*throat|shifts?|shifting|leans?|leaning|nods?|nodding|shakes?\s+(?:his|her|their)?\s*head|hesitates?|hesitating|fumbles?|fumbling|adjusts?|adjusting|taps?|tapping|stares?|staring|frowns?|frowning|blinks?|blinking|swallows?|swallowing|inhales?|exhales?|takes?\s+a\s+(?:deep\s+|slow\s+|steadying\s+|brief\s+)?(?:breath|sip|moment)|rubs?|rubbing|clasps?|clasping|folds?|folding|turns?\s+(?:the\s+|a\s+)?page|reads?\s+(?:quietly|silently|from)|points?\s+(?:at|to)|gestures?|gesturing|coughs?|coughing|mutters?|muttering|whispers?|whispering|smiles?|smiling|grimaces?|grimacing|winces?|wincing|straightens?|straightening|lowers?\s+(?:his|her|their)?\s*(?:voice|eyes|gaze)|raises?\s+(?:his|her|their)?\s*(?:voice|eyebrow|eyebrows|hand)|voice\s+(?:drops|dropping|lowers|lowering|tightens|trembles|softens|cracks)|after\s+a\s+(?:long\s+|brief\s+|short\s+)?(?:pause|moment|silence|beat)|speaking\s+(?:quietly|softly|slowly|carefully)|in\s+a\s+(?:low|quiet|soft|measured|steady|tight)\s+(?:voice|tone)|quietly|softly|slowly)\b/i;
+  /^(?:(?:he|she|they|the\s+witness|counsel)\s+)?(?:pauses?(?:,\s+|\s+(?:briefly|for\s+a\s+moment|before|and)\b)|pausing\b|sighs?\b|sighing\b|glances?\s+(?:down|up|at|over|across|toward|towards|back|around)\b|glancing\s+(?:down|up|at|over|across|toward|towards|back|around)\b|looks?\s+(?:down|up|away|around|over|across|back|at\s+(?:the|his|her|their|counsel|doc|exhibit|page))\b|looking\s+(?:down|up|away|around|over|across|back|uncomfortable|uneasy|visibly|at\s+(?:the|his|her|their|counsel|doc|exhibit|page))\b|clears?\s+(?:(?:his|her|their)\s+)?throat\b|shifts?\s+(?:uncomfortably|uneasily|in\s+(?:his|her|their)\s+(?:seat|chair)|(?:his|her|their)\s+weight)\b|shifting\s+(?:uncomfortably|uneasily|in\s+(?:his|her|their)\s+(?:seat|chair))\b|leans?\s+(?:forward|back|closer|over|in\s+toward|into\s+the\s+mic)\b|leaning\s+(?:forward|back|closer|over|into\s+the\s+mic)\b|nods?\s+(?:slowly|briefly|once|toward|at)\b|nodding\b|shakes?\s+(?:(?:his|her|their)\s+)?head\b|hesitates?(?:,\s+|\s+(?:briefly|for\s+a\s+moment|before)\b)|hesitating\b|fumbles?\s+(?:with|for)\b|fumbling\s+(?:with|for)\b|adjusts?\s+(?:(?:his|her|their|the)\s+)?(?:spectacles|glasses|collar|tie|cuffs|microphone|papers|notes)\b|adjusting\s+(?:(?:his|her|their|the)\s+)?(?:spectacles|glasses|collar|tie|cuffs|microphone|papers|notes)\b|taps?\s+(?:(?:the|his|her|their|a|an)\s+)?(?:desk|lectern|rail|page|margin|table|bar|folder|file|document|paper|pen|fingers?|counter|glass|surface)\b|tapping\s+(?:(?:the|his|her|their|a|an)\s+)?(?:desk|lectern|rail|page|margin|table|bar|folder|file|document|paper|pen|fingers?|counter|glass|surface)\b|stares?\s+(?:at|down|ahead|into|blankly)\b|staring\s+(?:at|down|ahead|into|blankly)\b|frowns?\s+(?:slightly|deeply|at)\b|frowning\b|blinks?\s+(?:twice|rapidly|slowly)\b|blinking\b|swallows?\s+hard\b|swallowing\s+hard\b|inhales?\s+(?:deeply|sharply|slowly)\b|exhales?\s+(?:slowly|quietly|heavily)\b|takes?\s+a\s+(?:deep\s+|slow\s+|steadying\s+|brief\s+)?(?:breath|sip)\b|rubs?\s+(?:(?:his|her|their|the)\s+)?(?:eyes|temples|forehead|chin|hands|neck)\b|rubbing\s+(?:(?:his|her|their|the)\s+)?(?:eyes|temples|forehead|chin|hands|neck)\b|clasps?\s+(?:(?:his|her|their)\s+)?hands\b|clasping\s+(?:(?:his|her|their)\s+)?hands\b|folds?\s+(?:(?:his|her|their)\s+)?(?:arms|hands)\b|folding\s+(?:(?:his|her|their)\s+)?(?:arms|hands)\b|turns?\s+(?:the\s+|a\s+)?page\b|reads?\s+(?:quietly|silently)\s+from\b|points?\s+(?:at|to)\s+(?:the|his|her|their|a|an|doc|exhibit|page|row|line|entry)\b|gestures?\s+(?:toward|towards|at|with)\b|gesturing\s+(?:toward|towards|at|with)\b|coughs?\s+(?:quietly|lightly|into)\b|coughing\b|mutters?\s+under\s+(?:his|her|their)\s+breath\b|muttering\s+under\s+(?:his|her|their)\s+breath\b|whispers?\s+(?:quietly|to)\b|whispering\b|smiles?\s+(?:faintly|thinly|wryly|slightly)\b|grimaces?\s+slightly\b|winces?\s+slightly\b|straightens?\s+(?:up|his|her|their)\b|lowers?\s+(?:(?:his|her|their|the)\s+)?(?:voice|eyes|gaze|head)\b|raises?\s+(?:(?:his|her|their|a)\s+)?(?:voice|eyebrow|eyebrows|hand|hands)\b|voice\s+(?:drops|dropping|lowers|lowering|tightens|trembles|softens|cracks)\b|after\s+a\s+(?:long\s+|brief\s+|short\s+)?(?:pause|silence|beat)\b|speaking\s+(?:quietly|softly|slowly|carefully)\b|in\s+a\s+(?:low|quiet|soft|measured|steady|tight)\s+(?:voice|tone)\b)/i;
 
 /**
  * Determines whether a single-asterisk `*...*` span in AI output is a genuine physical/vocal
- * stage direction (e.g. `*pauses, glancing down at the page*`) rather than emphasis (`*not*`),
- * a figure/time (`*22:27*`), a legal citation (`*R v. Marchbank*`), or a heading (`*VERDICT: NOT GUILTY*`).
+ * stage direction (e.g. `*pauses, glancing down at the page*`) rather than emphasis (`*not*`,
+ * `*points to*`, `*looks like*`, `*quietly confident*`), a figure/time (`*22:27*`), a legal
+ * citation (`*R v. Marchbank*`), or a heading (`*VERDICT: NOT GUILTY*`).
  */
 export function isGenuineStageDirectionSpan(rawInner: string): boolean {
   const inner = rawInner.trim();
   if (!inner || inner.length > 320) return false;
-  // Never strip spans containing colons (timestamps like *22:27*, headings like *VERDICT: NOT GUILTY*) or case citations (*R v. ...*)
   if (inner.includes(':')) return false;
   if (/\b(?:v\.?|vs\.?)\s+[A-Z]/.test(inner) || /^(?:In\s+re|Ex\s+parte)\b/i.test(inner)) {
     return false;
@@ -120,14 +147,14 @@ export function isGenuineStageDirectionSpan(rawInner: string): boolean {
   if (words.length === 1) {
     return SINGLE_WORD_STAGE_CUE_RE.test(words[0]!.replace(/[.,;!?]+$/g, ''));
   }
-  // Multi-word spans must start with an explicit physical/vocal stage-cue verb (allows e.g. "*adjusts spectacles and glances down at DOC-103*", while rejecting "*extension 211*" or "*142.6 million*")
   return MULTI_WORD_STAGE_CUE_RE.test(inner);
 }
 
 /**
- * Item #12 & Review Point 1: For AI-generated text, unwraps `**bold**` / `***bold-italic***` first
- * while keeping all words, removes only genuine physical `*stage directions*` (preserving emphasis
- * like `*not*` or case names like `*R v. Marchbank*`), and removes stray asterisk characters.
+ * Item #12, Review Point 1 & A6: For AI-generated non-judgment text, unwraps `**bold**` / `***bold-italic***`
+ * first while keeping all words, removes only genuine physical `*stage directions*` (preserving emphasis
+ * like `*not*`, `*points to*`, `*looks like*`, `*quietly confident*`, or `*R v. Marchbank*`), and cleans
+ * stray asterisk characters cleanly without gluing adjacent words together.
  */
 export function stripAllStageDirections(rawText: string): string {
   if (!rawText) return '';
@@ -141,13 +168,22 @@ export function stripAllStageDirections(rawText: string): string {
   );
 
   // 3. Handle inline single-asterisk spans: drop genuine stage directions, unwrap emphasis/case names
-  out = out.replace(/\*([^*\n]{1,320})\*/g, (_full, inner: string) =>
-    isGenuineStageDirectionSpan(inner) ? ' ' : inner
+  out = out.replace(
+    /([A-Za-z0-9£]?)\*([^*\n]{1,320})\*([A-Za-z0-9£]?)/g,
+    (_full, leftCh: string, inner: string, rightCh: string) => {
+      if (isGenuineStageDirectionSpan(inner)) {
+        return leftCh && rightCh ? `${leftCh} ${rightCh}` : `${leftCh} ${rightCh}`.trim() ? `${leftCh}${rightCh ? ` ${rightCh}` : ' '}` : ' ';
+      }
+      const sepLeft = leftCh ? `${leftCh} ` : '';
+      const sepRight = rightCh ? ` ${rightCh}` : '';
+      return `${sepLeft}${inner}${sepRight}`;
+    }
   );
 
-  // 4. Strip any remaining unmatched asterisk characters without deleting adjacent words
+  // 4. Clean any remaining unmatched asterisk characters without gluing letters/digits together
   return out
-    .replace(/\*/g, '')
+    .replace(/(?<=[A-Za-z0-9£])\*+(?=[A-Za-z0-9£])/g, ' ')
+    .replace(/\*+/g, '')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n[ \t]+/g, '\n')
     .replace(/[ \t]+\n/g, '\n')
@@ -156,20 +192,159 @@ export function stripAllStageDirections(rawText: string): string {
 }
 
 /**
- * Review Point 1: Prepares the exact final judgment text sent to TTS synthesis and checks for
- * the explicit spoken verdict line AFTER stripping markdown/stage directions.
+ * Review Point 1 & A6: Prepares the exact final judgment text sent to TTS synthesis without ever
+ * deleting words from the Judge's written judgment, and checks for the explicit spoken verdict line
+ * AFTER unwrapping markdown asterisks.
  */
 export function prepareFinalSpokenJudgmentText(
   fullWrittenJudgment: string,
   verdictOutcome: 'GUILTY' | 'NOT_GUILTY'
 ): string {
-  const cleaned = stripAllStageDirections(fullWrittenJudgment);
+  const cleaned = unwrapJudgmentMarkdownPreservingAllWords(fullWrittenJudgment);
   const tail = cleaned.slice(-260);
   const hasExplicitVerdictLine = /\bverdict\b[\s:—-]*(?:not\s+guilty|guilty)\b/i.test(tail);
   if (hasExplicitVerdictLine) {
     return cleaned;
   }
   return `${cleaned}\n\nVerdict: ${verdictOutcome === 'GUILTY' ? 'Guilty' : 'Not Guilty'}.`;
+}
+
+export interface PositionAnchoredMishearing {
+  suggestionId: string;
+  heardText: string;
+  suggestedText: string;
+  reason: string;
+  matchIndex: number;
+  contextBefore?: string;
+  contextAfter?: string;
+}
+
+function hasWordBoundariesAt(text: string, start: number, len: number): boolean {
+  const isWordCh = (ch: string | undefined) => Boolean(ch && /[A-Za-z0-9_]/.test(ch));
+  const firstHeardWord = isWordCh(text[start]);
+  const lastHeardWord = isWordCh(text[start + len - 1]);
+  if (firstHeardWord && start > 0 && isWordCh(text[start - 1])) return false;
+  if (lastHeardWord && start + len < text.length && isWordCh(text[start + len])) return false;
+  return true;
+}
+
+/**
+ * A4: Replaces a flagged mishearing strictly at its flagged position (never blindly mutating
+ * an earlier identical phrase). If the player edited earlier text in the textarea since STT ran,
+ * re-anchors using surrounding context (`contextBefore` / `contextAfter`) or drops the stale suggestion.
+ */
+export function applyMishearingSuggestionAtPosition<T extends PositionAnchoredMishearing>(
+  currentText: string,
+  suggestion: T,
+  remainingSuggestions: T[] = []
+): {
+  text: string;
+  applied: boolean;
+  updatedSuggestions: T[];
+} {
+  const heard = suggestion.heardText;
+  const len = heard.length;
+  if (!currentText || !heard) {
+    return { text: currentText, applied: false, updatedSuggestions: remainingSuggestions };
+  }
+
+  let targetPos = -1;
+
+  // 1. Exact check at the original flagged `matchIndex`
+  if (
+    suggestion.matchIndex >= 0 &&
+    suggestion.matchIndex + len <= currentText.length &&
+    currentText.slice(suggestion.matchIndex, suggestion.matchIndex + len).toLowerCase() ===
+      heard.toLowerCase() &&
+    hasWordBoundariesAt(currentText, suggestion.matchIndex, len)
+  ) {
+    targetPos = suggestion.matchIndex;
+  } else {
+    // 2. Text was edited since STT ran: find all word-boundary occurrences of `heardText`
+    const escaped = heard.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, 'gi');
+    const candidates: number[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(currentText)) !== null) {
+      if (hasWordBoundariesAt(currentText, m.index, len)) {
+        candidates.push(m.index);
+      }
+    }
+
+    if (candidates.length === 0) {
+      return { text: currentText, applied: false, updatedSuggestions: remainingSuggestions };
+    }
+
+    const ctxBefore = (suggestion.contextBefore || '').toLowerCase().trim();
+    const ctxAfter = (suggestion.contextAfter || '').toLowerCase().trim();
+
+    if (ctxBefore || ctxAfter) {
+      // Score each candidate against the flagged occurrence's surrounding words
+      const scored = candidates
+        .map((pos) => {
+          const actualBefore = currentText
+            .slice(Math.max(0, pos - 28), pos)
+            .toLowerCase()
+            .trim();
+          const actualAfter = currentText
+            .slice(pos + len, Math.min(currentText.length, pos + len + 28))
+            .toLowerCase()
+            .trim();
+          let score = 0;
+          if (ctxBefore && actualBefore.endsWith(ctxBefore.slice(-Math.min(12, ctxBefore.length)))) {
+            score += 3;
+          }
+          if (ctxAfter && actualAfter.startsWith(ctxAfter.slice(0, Math.min(12, ctxAfter.length)))) {
+            score += 2;
+          }
+          return { pos, score, dist: Math.abs(pos - suggestion.matchIndex) };
+        })
+        .filter((c) => c.score > 0)
+        .sort((a, b) => b.score - a.score || a.dist - b.dist);
+
+      if (scored.length > 0) {
+        targetPos = scored[0]!.pos;
+      }
+    } else if (candidates.length === 1) {
+      targetPos = candidates[0]!;
+    }
+  }
+
+  if (targetPos < 0) {
+    return { text: currentText, applied: false, updatedSuggestions: remainingSuggestions };
+  }
+
+  const nextText = `${currentText.slice(0, targetPos)}${suggestion.suggestedText}${currentText.slice(targetPos + len)}`;
+  const delta = suggestion.suggestedText.length - len;
+  const updatedSuggestions = remainingSuggestions.map((s) =>
+    s.matchIndex > targetPos ? { ...s, matchIndex: s.matchIndex + delta } : { ...s }
+  );
+
+  return {
+    text: nextText,
+    applied: true,
+    updatedSuggestions,
+  };
+}
+
+/**
+ * A5: Determines toast feedback for `/retry-speech-audio` so `ok: false` on HTTP 200
+ * displays a clear warning rather than falsely announcing "Spoken audio ready."
+ */
+export function resolveSpeechAudioRetryFeedback(resp: {
+  ok: boolean;
+  audioUrl?: string;
+  audioSynthesisWarning?: string;
+}): { level: 'SUCCESS' | 'WARN'; message: string } {
+  if (resp.ok === true && Boolean(resp.audioUrl)) {
+    return { level: 'SUCCESS', message: 'Spoken audio ready.' };
+  }
+  return {
+    level: 'WARN',
+    message:
+      resp.audioSynthesisWarning ||
+      'Voice synthesis is still unavailable — the written text remains safely locked.',
+  };
 }
 
 const TRAILING_PERSONAL_TITLE_ABBREV_RE =
@@ -391,9 +566,14 @@ export function countSpokenWords(text: string): number {
  */
 export function splitTextIntoSpeechSegments(
   fullText: string,
-  maxSegmentChars = 1450
+  maxSegmentChars = 1450,
+  options?: { preserveAllWords?: boolean }
 ): string[] {
-  const cleaned = stripAllStageDirections(fullText)
+  const cleaned = (
+    options?.preserveAllWords
+      ? unwrapJudgmentMarkdownPreservingAllWords(fullText)
+      : stripAllStageDirections(fullText)
+  )
     .replace(/\r\n/g, '\n')
     .trim();
   if (!cleaned) return [];
