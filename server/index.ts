@@ -92,10 +92,18 @@ import {
 import { createPostVerdictRevealService } from './domains/reveal/post-verdict.js';
 import { synthesizeSpokenClip } from './domains/umpire/media-pipeline.js';
 import {
+  precheckSomethingElseLead,
+  submitClerkEnquiryRequest,
+} from './domains/referee/clerk-enquiries.js';
+import {
   LlmOutputTruncatedError,
+  callClaudeNonJudgeText,
   generateCompleteCharacterTextReply,
 } from './domains/voice/claude-nonjudge-client.js';
-import { generateCompleteGptCharacterTextReply } from './domains/voice/gpt-nonjudge-client.js';
+import {
+  callGptNonJudgeText,
+  generateCompleteGptCharacterTextReply,
+} from './domains/voice/gpt-nonjudge-client.js';
 import {
   askCharacterViaTextFallback,
   attachLiveVoiceWebSocketServer,
@@ -899,6 +907,198 @@ export async function createAppServer(_overrides?: unknown) {
       }
       const replyText = answerProceduralMechanicsQuestion(String(req.body?.question || ''), c);
       res.json({ replyText });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Section B (B13): Free "Something else" typo/mishearing pre-check (NEVER spends a request or leaks unmentioned items)
+  app.post('/api/cases/:caseId/clerk-request/precheck', async (req, res, next) => {
+    try {
+      const c = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!c) {
+        res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      const rawQuery = String(req.body?.query || '');
+      const result = precheckSomethingElseLead({ casePublic: c, rawQuery });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Section B (B11-B23): 3-Step Clerk Enquiry Request (MATERIAL / INCIDENTAL / UNAVAILABLE)
+  app.post('/api/cases/:caseId/clerk-request', async (req, res, next) => {
+    try {
+      const Schema = z.object({
+        leadId: z.string().optional(),
+        somethingElseQuery: z.string().max(300).optional(),
+        playerReason: z.string().max(1200).default(''),
+      });
+      const body = Schema.parse(req.body);
+      const c = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!c) {
+        res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      const out = await submitClerkEnquiryRequest({
+        caseId: c.caseId,
+        actorSide: c.playerRole,
+        leadId: body.leadId,
+        somethingElseQuery: body.somethingElseQuery,
+        playerReason: body.playerReason,
+        courtEngine: defaultCourtEngine,
+        truthVault: defaultTruthVault,
+      });
+      res.json({
+        ...out,
+        guidedPrompt: getGuidedApprenticeshipPromptForState(out.caseData),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Section B (B28): Point of Order — active at ANY time in court, including during opening & closing speeches
+  app.post('/api/cases/:caseId/point-of-order', async (req, res, next) => {
+    try {
+      const Schema = z.object({
+        submission: z.string().min(4).max(1200),
+      });
+      const body = Schema.parse(req.body);
+      const c = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!c) {
+        res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      if (
+        c.currentStage === 'BRIEFING' ||
+        c.currentStage === 'PREPARATION' ||
+        c.currentStage === 'POST_TRIAL_REVEAL'
+      ) {
+        res.status(400).json({
+          error: 'COURT_NOT_IN_SESSION',
+          message: 'A Point of Order may be raised once the Court of Assize is in session.',
+        });
+        return;
+      }
+
+      const judgeMember = c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+      const judgeName = judgeMember?.fullName || 'The Presiding Judge';
+      const counselLabel = c.playerRole === 'PROSECUTION' ? 'Crown Counsel' : 'Defence Counsel';
+      const recentTurns = c.courtTranscript
+        .filter((u) => !u.struckFromRecord)
+        .slice(-6)
+        .map((u) => `[#${u.sequenceNumber} ${u.speakerName}]: ${u.text.slice(0, 260)}`)
+        .join('\n');
+
+      const systemPrompt = [
+        `You are ${judgeName}, Presiding Judge of the High Court of Assize of New Albion (bench trial, no jury).`,
+        'Counsel has raised a Point of Order in open court. Deliver a concise, authoritative judicial ruling (2 to 4 sentences) grounded ONLY in courtroom procedure and the public record before you.',
+        'Do NOT assume facts not in evidence and NEVER invent unseen truth.',
+      ].join('\n');
+
+      const userPrompt = [
+        `Case: ${c.caseTitle} · Stage: ${c.currentStage}`,
+        `Recent Public Courtroom Record:\n${recentTurns || '(No prior turns yet)'}`,
+        `Point of Order raised by ${counselLabel}:\n"${body.submission.trim()}"`,
+        'Give your short reasoned ruling now (begin with "Point of Order noted." or "Ruling on Point of Order:").',
+      ].join('\n\n');
+
+      const provider = resolveCaseThinkingProvider(c);
+      let rulingText = '';
+      try {
+        if (provider === 'GPT') {
+          rulingText = (
+            await callGptNonJudgeText({
+              caseId: c.caseId,
+              operation: 'point_of_order_ruling',
+              systemPrompt,
+              userPrompt,
+              maxTokens: 260,
+              tier: 'FAST',
+            })
+          ).trim();
+        } else {
+          rulingText = (
+            await callClaudeNonJudgeText({
+              caseId: c.caseId,
+              operation: 'point_of_order_ruling',
+              systemPrompt,
+              userPrompt,
+              maxTokens: 260,
+            })
+          ).trim();
+        }
+      } catch {
+        rulingText = `Ruling on Point of Order: ${counselLabel}’s point of order is noted on the record. Both sides are reminded that only admitted exhibits and sworn testimony form the evidential record, and proceedings shall continue in proper order.`;
+      }
+
+      const cleanRuling = sanitizeBenchFormsOfAddress(
+        stripAllStageDirections(rulingText),
+        judgeName
+      );
+
+      // Record both Counsel's Point of Order and the Judge's reasoned ruling on the court record
+      const raised = await defaultCourtEngine.appendCourtUtterance({
+        caseId: c.caseId,
+        speakerId: 'player_counsel',
+        speakerName: counselLabel,
+        speakerRole: 'PLAYER_COUNSEL',
+        text: `[POINT OF ORDER] ${body.submission.trim()}`,
+        referencedEvidenceIds: [],
+        isAdvocacyOnly: true,
+      });
+      const ruled = await defaultCourtEngine.appendCourtUtterance({
+        caseId: c.caseId,
+        speakerId: judgeMember?.characterId || 'judge',
+        speakerName: judgeName,
+        speakerRole: 'PRESIDING_JUDGE',
+        text: `[RULING ON POINT OF ORDER] ${cleanRuling}`,
+        referencedEvidenceIds: [],
+        isAdvocacyOnly: true,
+      });
+
+      const updatedCase = await defaultCourtEngine.casesRepo.transact(c.caseId, (curr) => {
+        if (!curr) throw new Error('Case missing');
+        const seqBase = curr.courtEvents.length;
+        const now = new Date().toISOString();
+        const next: CasePublic = {
+          ...curr,
+          courtEvents: [
+            ...curr.courtEvents,
+            {
+              eventId: `ev_poo_${Date.now()}_1`,
+              sequenceNumber: seqBase + 1,
+              timestamp: now,
+              stage: curr.currentStage,
+              eventType: 'POINT_OF_ORDER_RAISED',
+              actorName: counselLabel,
+              summary: body.submission.trim().slice(0, 220),
+            },
+            {
+              eventId: `ev_poo_${Date.now()}_2`,
+              sequenceNumber: seqBase + 2,
+              timestamp: now,
+              stage: curr.currentStage,
+              eventType: 'POINT_OF_ORDER_RULED',
+              actorName: judgeName,
+              summary: cleanRuling.slice(0, 260),
+            },
+          ],
+          updatedAt: now,
+        };
+        return { next, result: next };
+      });
+
+      res.json({
+        rulingText: cleanRuling,
+        raisedUtteranceId: raised.utterance.utteranceId,
+        ruledUtteranceId: ruled.utterance.utteranceId,
+        caseData: updatedCase,
+        guidedPrompt: getGuidedApprenticeshipPromptForState(updatedCase),
+      });
     } catch (err) {
       next(err);
     }

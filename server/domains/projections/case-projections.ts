@@ -356,14 +356,18 @@ export function verifyClosedCourtRecordBeforeDeliberation(params: {
     failures.push('Struck utterance leaked into JudgeSessionInput.');
   }
 
-  // 5. Zero private notebook leakage (structural keys + distinctive long private notes)
+  // 5. Zero private notebook / leads / clerkRequests leakage
   const rawObj = judgeInput as unknown as Record<string, unknown>;
   const zeroPrivateNotesLeaked =
     !('notebook' in rawObj) &&
     !('hints' in rawObj) &&
-    !('interviews' in rawObj);
+    !('interviews' in rawObj) &&
+    !('investigativeLeads' in rawObj) &&
+    !('clerkRequests' in rawObj);
   if (!zeroPrivateNotesLeaked) {
-    failures.push('Private notebook, hints, or raw interviews key present on JudgeSessionInput.');
+    failures.push(
+      'Private notebook, hints, leads, clerkRequests, or raw interviews key present on JudgeSessionInput.'
+    );
   }
 
   // 6. Zero untendered/unadmitted INT-* interview exhibits in admittedExhibits
@@ -567,7 +571,8 @@ function summarizeEarlierCourtTurns(earlierTurns: TranscriptUtterance[]): string
 
 export function isDossierItemVisibleToOpposingCounsel(
   d: EvidenceItemPublic,
-  usedInOpenCourtEvidenceIds: ReadonlySet<string>
+  usedInOpenCourtEvidenceIds: ReadonlySet<string>,
+  opposingRole?: AdvocateRole
 ): boolean {
   const isPrivatePreTrialInterview =
     d.receivedStage === 'PRE_TRIAL_INTERVIEW' ||
@@ -577,6 +582,20 @@ export function isDossierItemVisibleToOpposingCounsel(
   if (isPrivatePreTrialInterview) {
     // Stage 1B hard rule: private pre-trial interviews (including client INT-101) are NEVER
     // visible to Opposing Counsel unless used/referenced/tendered/admitted in open court!
+    return (
+      d.exhibitStatus === 'ADMITTED' ||
+      d.exhibitStatus === 'CHALLENGED_PENDING' ||
+      d.exhibitStatus === 'MARKED_FOR_ID' ||
+      usedInOpenCourtEvidenceIds.has(d.evidenceId.toUpperCase())
+    );
+  }
+
+  // Section B (B23): Hidden evidence unlocked by one side's Clerk Enquiry stays strictly
+  // private to that side until used, shown, tendered, or admitted in open court!
+  if (d.receivedStage === 'CLERK_ENQUIRY') {
+    if (opposingRole && d.privateToSide === opposingRole) {
+      return true;
+    }
     return (
       d.exhibitStatus === 'ADMITTED' ||
       d.exhibitStatus === 'CHALLENGED_PENDING' ||
@@ -609,7 +628,7 @@ export function buildOpposingCounselProjection(
   const usedInOpenCourt = collectUsedInOpenCourtEvidenceIds(casePublic);
 
   const authorizedFiles = casePublic.dossier.filter((d) =>
-    isDossierItemVisibleToOpposingCounsel(d, usedInOpenCourt)
+    isDossierItemVisibleToOpposingCounsel(d, usedInOpenCourt, casePublic.opposingRole)
   );
 
   const judgeProfile = casePublic.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
@@ -1054,7 +1073,7 @@ export function buildSinglePersonaInstructions(params: {
                   : 'HARD PROHIBITION (`willEverFullyConfess: false`): You MUST NEVER confess or admit committing the concealed core act itself. Even when cornered by the specific evidence above, concede ONLY the narrow, inescapable documentary fact shown on the page while maintaining your denial or innocent explanation of the underlying act.'
               }`
           ),
-          `RESISTANCE RULE FOR CONCEALMENTS: Repeated questioning or bare accusations alone MUST NOT break your cover story. Hold your cover position until Counsel actually brings to bear the specific evidence or logical pressure described in "Legitimate Condition to Shift / Concede". Note: any private fact listed in Section 2 that directly describes a concealed act in Section 5 is your PRIVATE guilty memory — NEVER blurt it out while your Section 5 cover story or confession ceiling applies!`,
+          `RESISTANCE & TACTICAL RETREAT RULE (B24): Repeated questioning, tone pressure, or bare accusations alone MUST NEVER break your cover story. Especially in a pre-trial interview, a person with serious legal or personal stakes does NOT blurt out a confession merely because Counsel asks twice. Hold your cover position until Counsel puts SPECIFIC contradicting exhibits or inescapable documentary contradictions before you. Even when cornered on one point, retreat ONLY one narrow step at a time (e.g. conceding a single timestamp or document entry while offering an alternative self-protective explanation), and NEVER collapse into a full confession unless every pillar of your cover story has been independently refuted by exhibits AND full confession is explicitly permitted above. Any private fact in Section 2 that describes a concealed act in Section 5 is your PRIVATE memory — never volunteer it while your cover story holds!`,
         ].join('\n');
 
   // 3. Persistent Shown Exhibits (full verbatim contents, distinguishing pre-existing knowledge vs learned from exhibit)
