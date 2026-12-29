@@ -18,7 +18,7 @@ import OpenAI from 'openai';
 import {
   isStructurallyCompleteProse,
   mergeContinuationWithoutDuplication,
-  stripAllStageDirections,
+  unwrapJudgmentMarkdownPreservingAllWords,
 } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getDedicatedGameProviderKey } from '../../config.js';
 import {
@@ -245,7 +245,9 @@ export async function renderBlindGptJudicialVerdict(params: {
     }
 
     const parsedDecision = JudgeRawDecisionSchema.parse(JSON.parse(resp.output_text));
-    parsedDecision.fullWrittenJudgment = stripAllStageDirections(parsedDecision.fullWrittenJudgment);
+    parsedDecision.fullWrittenJudgment = unwrapJudgmentMarkdownPreservingAllWords(
+      parsedDecision.fullWrittenJudgment
+    );
     if (
       /\bVERDICT\s*[:—-]?\s*(?:NOT\s+GUILTY|GUILTY)$/i.test(
         parsedDecision.fullWrittenJudgment.trim()
@@ -253,7 +255,9 @@ export async function renderBlindGptJudicialVerdict(params: {
     ) {
       parsedDecision.fullWrittenJudgment = `${parsedDecision.fullWrittenJudgment.trim()}.`;
     }
-    parsedDecision.headlineSummary = stripAllStageDirections(parsedDecision.headlineSummary);
+    parsedDecision.headlineSummary = unwrapJudgmentMarkdownPreservingAllWords(
+      parsedDecision.headlineSummary
+    );
 
     if (
       resp.status === 'incomplete' ||
@@ -287,7 +291,7 @@ export async function renderBlindGptJudicialVerdict(params: {
         cachedTok += tailResp.usage?.input_tokens_details?.cached_tokens ?? 0;
         cacheWriteTok += tailResp.usage?.input_tokens_details?.cache_write_tokens ?? 0;
         outTok += tailResp.usage?.output_tokens ?? 0;
-        const cleanTail = stripAllStageDirections(tailResp.output_text || '');
+        const cleanTail = unwrapJudgmentMarkdownPreservingAllWords(tailResp.output_text || '');
         if (cleanTail) {
           parsedDecision.fullWrittenJudgment = mergeContinuationWithoutDuplication(
             parsedDecision.fullWrittenJudgment,

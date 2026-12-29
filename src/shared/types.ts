@@ -160,6 +160,8 @@ export interface SpeechMishearingSuggestion {
   suggestedText: string;
   reason: string;
   matchIndex: number;
+  contextBefore?: string;
+  contextAfter?: string;
 }
 
 export interface SpeechChunkGapWarning {

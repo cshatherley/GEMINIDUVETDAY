@@ -17,7 +17,7 @@ import { z } from 'zod';
 import {
   isStructurallyCompleteProse,
   mergeContinuationWithoutDuplication,
-  stripAllStageDirections,
+  unwrapJudgmentMarkdownPreservingAllWords,
 } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getDedicatedGameProviderKey } from '../../config.js';
 import {
@@ -297,7 +297,9 @@ export async function renderBlindJudicialVerdict(params: {
     const parsedDecision = JudgeRawDecisionSchema.parse(parsedJson);
 
     // If the Judge ended with a formal heading like "**VERDICT: NOT GUILTY**" without a period, unwrap and add terminal period cleanly
-    parsedDecision.fullWrittenJudgment = stripAllStageDirections(parsedDecision.fullWrittenJudgment);
+    parsedDecision.fullWrittenJudgment = unwrapJudgmentMarkdownPreservingAllWords(
+      parsedDecision.fullWrittenJudgment
+    );
     if (/\bVERDICT\s*[:—-]?\s*(?:NOT\s+GUILTY|GUILTY)$/i.test(parsedDecision.fullWrittenJudgment.trim())) {
       parsedDecision.fullWrittenJudgment = `${parsedDecision.fullWrittenJudgment.trim()}.`;
     }
@@ -325,7 +327,7 @@ export async function renderBlindJudicialVerdict(params: {
         if (tailBlock?.text?.trim()) {
           parsedDecision.fullWrittenJudgment = mergeContinuationWithoutDuplication(
             parsedDecision.fullWrittenJudgment,
-            stripAllStageDirections(tailBlock.text.trim())
+            unwrapJudgmentMarkdownPreservingAllWords(tailBlock.text.trim())
           );
         }
       } catch {
@@ -333,7 +335,9 @@ export async function renderBlindJudicialVerdict(params: {
       }
     }
 
-    parsedDecision.headlineSummary = stripAllStageDirections(parsedDecision.headlineSummary);
+    parsedDecision.headlineSummary = unwrapJudgmentMarkdownPreservingAllWords(
+      parsedDecision.headlineSummary
+    );
     if (!isStructurallyCompleteProse(parsedDecision.headlineSummary)) {
       parsedDecision.headlineSummary = `${parsedDecision.headlineSummary.replace(/[,;:\s]+$/, '')}.`;
     }

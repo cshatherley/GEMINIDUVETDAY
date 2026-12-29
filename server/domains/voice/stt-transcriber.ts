@@ -701,12 +701,19 @@ export function detectPotentialSpeechMishearings(
     const key = `${matchIndex}::${heardText.toLowerCase()}::${suggestedText.toLowerCase()}`;
     if (seenKeys.has(key)) return;
     seenKeys.add(key);
+    const contextBefore = transcript.slice(Math.max(0, matchIndex - 24), matchIndex);
+    const contextAfter = transcript.slice(
+      matchIndex + heardText.length,
+      Math.min(transcript.length, matchIndex + heardText.length + 24)
+    );
     suggestions.push({
       suggestionId: `sug_${suggestions.length + 1}_${matchIndex}`,
       heardText,
       suggestedText,
       reason,
       matchIndex,
+      contextBefore,
+      contextAfter,
     });
   };
 

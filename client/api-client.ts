@@ -661,7 +661,9 @@ export const apiClient = {
     return requestJson<{
       ok: boolean;
       target: 'VERDICT' | 'OPPONENT_CLOSING' | 'OPPONENT_OPENING';
-      audioUrl: string;
+      audioUrl?: string;
+      audioSynthesisWarning?: string;
+      verdict?: VerdictLockedPublic;
       caseData: CasePublic;
     }>(`/api/cases/${encodeURIComponent(caseId)}/retry-speech-audio`, {
       method: 'POST',
