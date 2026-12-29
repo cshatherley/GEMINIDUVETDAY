@@ -20,6 +20,7 @@ import { WebSocket as WsSocket } from 'ws';
 import type { CasePublic, CharacterPublicProfile } from '../../../src/shared/types.js';
 import {
   SERVER_CONFIG,
+  getDedicatedGameProviderKey,
   getProviderKey,
   resolveCaseThinkingProvider,
   resolveFishLive3VoiceForCharacter,
@@ -220,10 +221,15 @@ export async function runFishLive3DuplexSession(params: {
   closeFishTransport: () => Promise<void>;
 }> {
   const fishKey = getProviderKey('FISH_API_KEY');
-  const anthropicKey = getProviderKey('ANTHROPIC_API_KEY');
-  if (!fishKey || !anthropicKey) {
-    throw new Error(
-      'Fish Live 3 + Claude requires both FISH_API_KEY and ANTHROPIC_API_KEY to be configured.'
+  const caseProv = resolveCaseThinkingProvider(params.casePublic);
+  const thinkingKey =
+    caseProv === 'GPT'
+      ? getDedicatedGameProviderKey('OPENAI_API_KEY')
+      : getDedicatedGameProviderKey('ANTHROPIC_API_KEY');
+  if (!fishKey || !thinkingKey) {
+    throw new CaseProviderUnavailableError(
+      caseProv,
+      'Fish Live 3 Duplex requires FISH_API_KEY and the case thinking provider key.'
     );
   }
 

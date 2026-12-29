@@ -38,6 +38,7 @@ import {
   isPrimaryChambersPlayerId,
   linkCaseIdsToPlayerAccount,
   normalizeCaseReferenceCode,
+  refreshAdminRuntimeSettingsIfStale,
 } from '../../security/session-auth.js';
 import { DomainRepository } from '../../storage/store.js';
 import {
@@ -1275,6 +1276,7 @@ export function createUmpireCompilationService(options?: {
           ? params.forceGuidedTutorial
           : caseNumberForPlayer === 1;
 
+      await refreshAdminRuntimeSettingsIfStale();
       const jobId = `job_${crypto.randomBytes(8).toString('hex')}`;
       const generatedCaseId = `case_${crypto.randomBytes(8).toString('hex')}`;
       const now = new Date().toISOString();

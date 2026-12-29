@@ -498,7 +498,9 @@ export function formatJudgmentAndVerdictForCopy(c: CasePublic): string {
     `=== IN THE HIGH COURT OF ASSIZE OF NEW ALBION ===`,
     `Case: ${c.caseTitle}${c.caseReferenceCode ? ` (${c.caseReferenceCode})` : ''}`,
     `Indictment: ${c.indictmentCharge}`,
-    `Presiding Judge: ${v.presidingJudgeName} [${v.provider.toUpperCase()} · ${v.model}]`,
+    v.provider && v.model
+      ? `Presiding Judge: ${v.presidingJudgeName} [${v.provider.toUpperCase()} · ${v.model}]`
+      : `Presiding Judge: ${v.presidingJudgeName}`,
     `VERDICT: ${v.verdict.replace(/_/g, ' ')} (${v.playerSucceeded ? 'COUNSEL SUCCEEDED' : 'COUNSEL DEFEATED'})`,
     `Burden & Standard Applied: ${v.burdenAndStandardApplied}`,
     `Headline: ${v.headlineSummary}`,

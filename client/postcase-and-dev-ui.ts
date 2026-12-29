@@ -856,7 +856,7 @@ export function renderVaultAndDevSettingsBlock(params: {
   const sinceCost = usage?.sinceBaselineCostUsd ?? usage?.totalEstimatedCostUsd ?? 0;
   const sinceCalls = usage?.sinceBaselineCallCount ?? usage?.callCount ?? 0;
   const activeDefaultProvider: ThinkingProvider =
-    adminSettings?.defaultThinkingProvider || 'GPT';
+    adminSettings?.defaultThinkingProvider || 'CLAUDE';
   const dailyLimitUsd = adminSettings?.dailySpendLimitUsd ?? 12;
   const todaySpendUsd = adminSettings?.todaySpendUsd ?? 0;
 

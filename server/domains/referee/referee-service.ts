@@ -12,9 +12,22 @@ import {
 } from '../../../src/shared/rules.js';
 import type { CasePublic, VoiceReasoningEngine } from '../../../src/shared/types.js';
 import { resolveCaseThinkingProvider } from '../../config.js';
+import {
+  CaseProviderUnavailableError,
+  DailySpendLimitExceededError,
+  SpendLedgerUnavailableError,
+} from '../../security/session-auth.js';
 import { buildRefereeTutorProjection } from '../projections/case-projections.js';
 import { callClaudeNonJudgeJson } from '../voice/claude-nonjudge-client.js';
 import { callGptNonJudgeJson } from '../voice/gpt-nonjudge-client.js';
+
+function isFatalRefereeProviderOrCapError(err: unknown): boolean {
+  return (
+    err instanceof CaseProviderUnavailableError ||
+    err instanceof DailySpendLimitExceededError ||
+    err instanceof SpendLedgerUnavailableError
+  );
+}
 
 export const CASE_1_GRADUATION_QUOTE =
   "Well done, Counsel. You've learned the fundamentals. You're on your own now. For your next case, and each case thereafter, I'm available three times if you need me.";
@@ -149,41 +162,63 @@ export async function generateRefereeInvestigativeGuidance(params: {
     tutorProjection: proj,
   });
 
-  const { parsed } =
-    caseProvider === 'GPT'
-      ? await callGptNonJudgeJson<{
-          replyText?: string;
-          referencedEvidenceIds?: string[];
-        }>({
-          caseId: params.casePublic.caseId,
-          operation: 'referee_investigative_consultation',
-          tier: 'ARCHITECT',
-          systemPrompt,
-          userPrompt: userPayload,
-          maxTokens: 900,
-          jsonSchema: REFEREE_GUIDANCE_JSON_SCHEMA,
-          schemaName: 'referee_guidance',
-        })
-      : await callClaudeNonJudgeJson<{
-          replyText?: string;
-          referencedEvidenceIds?: string[];
-        }>({
-          caseId: params.casePublic.caseId,
-          operation: 'referee_investigative_consultation',
-          tier: 'FAST',
-          systemPrompt,
-          userPrompt: userPayload,
-          maxTokens: 900,
-        });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const { parsed } =
+        caseProvider === 'GPT'
+          ? await callGptNonJudgeJson<{
+              replyText?: string;
+              referencedEvidenceIds?: string[];
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'referee_investigative_consultation',
+              tier: 'ARCHITECT',
+              systemPrompt,
+              userPrompt: userPayload,
+              maxTokens: attempt === 0 ? 2400 : 3400,
+              jsonSchema: REFEREE_GUIDANCE_JSON_SCHEMA,
+              schemaName: 'referee_guidance',
+            })
+          : await callClaudeNonJudgeJson<{
+              replyText?: string;
+              referencedEvidenceIds?: string[];
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'referee_investigative_consultation',
+              tier: 'FAST',
+              systemPrompt,
+              userPrompt: userPayload,
+              maxTokens: attempt === 0 ? 1400 : 2200,
+            });
 
-  const validIds = (parsed.referencedEvidenceIds || []).filter((id) =>
-    proj.availableDossierSummaries.some((d) => d.evidenceId === id)
-  );
+      if (parsed.replyText && parsed.replyText.trim().length > 0) {
+        const validIds = (parsed.referencedEvidenceIds || []).filter((id) =>
+          proj.availableDossierSummaries.some((d) => d.evidenceId === id)
+        );
+        return {
+          replyText: parsed.replyText.trim(),
+          referencedEvidenceIds: validIds,
+        };
+      }
+    } catch (err) {
+      if (isFatalRefereeProviderOrCapError(err)) throw err;
+    }
+  }
+
+  // B4: Built-in deterministic Mentor fallback using ONLY player's legitimate dossier summaries (never calls other provider!)
+  const unreadDocs = proj.availableDossierSummaries.filter((d) => !d.wasReadByPlayer).slice(0, 2);
+  const firstTwoDocs = proj.availableDossierSummaries.slice(0, 2);
+  const refIds = (unreadDocs.length > 0 ? unreadDocs : firstTwoDocs).map((d) => d.evidenceId);
+  const fallbackGuidance =
+    unreadDocs.length > 0
+      ? `Begin by reading your remaining unreviewed dossier files (${unreadDocs.map((d) => `${d.evidenceId}: "${d.title}"`).join(' and ')}) and cross-checking their timestamps and provenance against the statutory elements. Under Assize Code § 3, confirm which witness can authenticate each contested exhibit before trial.`
+      : firstTwoDocs.length >= 2
+        ? `Compare ${firstTwoDocs[0]!.evidenceId} ("${firstTwoDocs[0]!.title}") directly against ${firstTwoDocs[1]!.evidenceId} ("${firstTwoDocs[1]!.title}") for timing, custody, and provenance discrepancies, and ensure every exhibit central to your theory has a clear authentication route under Assize Code § 3.`
+        : 'Review unread items in your disclosure bundle and verify how each key exhibit will be authenticated in court under Assize Code § 3.';
+
   return {
-    replyText:
-      parsed.replyText ||
-      'Review unread items in your disclosure bundle and verify how each key exhibit will be authenticated in court.',
-    referencedEvidenceIds: validIds,
+    replyText: fallbackGuidance,
+    referencedEvidenceIds: refIds,
   };
 }
 
@@ -264,45 +299,60 @@ export async function adjudicateCourtroomObjection(params: {
   });
 
   const caseProvider = resolveCaseThinkingProvider(params.casePublic);
-  const { parsed } =
-    caseProvider === 'GPT'
-      ? await callGptNonJudgeJson<{
-          ruling?: 'SUSTAINED' | 'OVERRULED';
-          explanation?: string;
-        }>({
-          caseId: params.casePublic.caseId,
-          operation: 'referee_objection_ruling',
-          tier: 'ARCHITECT',
-          systemPrompt: objSys,
-          userPrompt: objPayload,
-          maxTokens: 260,
-          schemaName: 'objection_ruling',
-          jsonSchema: {
-            type: 'object',
-            properties: {
-              ruling: { type: 'string', enum: ['SUSTAINED', 'OVERRULED'] },
-              explanation: { type: 'string' },
-            },
-            required: ['ruling', 'explanation'],
-            additionalProperties: false,
-          },
-        })
-      : await callClaudeNonJudgeJson<{
-          ruling?: 'SUSTAINED' | 'OVERRULED';
-          explanation?: string;
-        }>({
-          caseId: params.casePublic.caseId,
-          operation: 'referee_objection_ruling',
-          tier: 'FAST',
-          systemPrompt: objSys,
-          userPrompt: objPayload,
-          maxTokens: 260,
-        });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const { parsed } =
+        caseProvider === 'GPT'
+          ? await callGptNonJudgeJson<{
+              ruling?: 'SUSTAINED' | 'OVERRULED';
+              explanation?: string;
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'referee_objection_ruling',
+              tier: 'ARCHITECT',
+              systemPrompt: objSys,
+              userPrompt: objPayload,
+              maxTokens: attempt === 0 ? 1200 : 1800,
+              schemaName: 'objection_ruling',
+              jsonSchema: {
+                type: 'object',
+                properties: {
+                  ruling: { type: 'string', enum: ['SUSTAINED', 'OVERRULED'] },
+                  explanation: { type: 'string' },
+                },
+                required: ['ruling', 'explanation'],
+                additionalProperties: false,
+              },
+            })
+          : await callClaudeNonJudgeJson<{
+              ruling?: 'SUSTAINED' | 'OVERRULED';
+              explanation?: string;
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'referee_objection_ruling',
+              tier: 'FAST',
+              systemPrompt: objSys,
+              userPrompt: objPayload,
+              maxTokens: attempt === 0 ? 600 : 1000,
+            });
 
+      if (parsed.ruling === 'SUSTAINED' || parsed.ruling === 'OVERRULED') {
+        return {
+          ruling: parsed.ruling,
+          explanation:
+            parsed.explanation?.trim() ||
+            'Noted on the record; counsel may proceed strictly within the bounds of Assize Code § 4.',
+        };
+      }
+    } catch (err) {
+      if (isFatalRefereeProviderOrCapError(err)) throw err;
+    }
+  }
+
+  // B4: Built-in deterministic objection ruling fallback on double bad/truncated output
   return {
-    ruling: parsed.ruling === 'SUSTAINED' ? 'SUSTAINED' : 'OVERRULED',
+    ruling: 'OVERRULED',
     explanation:
-      parsed.explanation ||
       'Noted on the record; counsel may proceed strictly within the bounds of Assize Code § 4.',
   };
 }

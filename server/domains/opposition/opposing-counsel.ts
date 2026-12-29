@@ -22,6 +22,7 @@ import { resolveCaseThinkingProvider } from '../../config.js';
 import {
   CaseProviderUnavailableError,
   DailySpendLimitExceededError,
+  SpendLedgerUnavailableError,
 } from '../../security/session-auth.js';
 import {
   buildOpposingCounselProjection,
@@ -37,6 +38,14 @@ import {
   callGptNonJudgeJson,
   callGptNonJudgeText,
 } from '../voice/gpt-nonjudge-client.js';
+
+function isFatalProviderOrCapError(err: unknown): boolean {
+  return (
+    err instanceof CaseProviderUnavailableError ||
+    err instanceof DailySpendLimitExceededError ||
+    err instanceof SpendLedgerUnavailableError
+  );
+}
 
 function cleanAdvocacySpeech(raw: string, presidingJudgeName: string): string {
   return sanitizeBenchFormsOfAddress(stripAllStageDirections(raw), presidingJudgeName);
@@ -102,26 +111,32 @@ export async function generateOpposingOpeningAddress(
     `Deliver a crisp, persuasive 5-7 sentence spoken Opening Address based ONLY on the exhibits you actually intend and are able to adduce in court and your case theory. Never invent unlisted documents or cite private interviews not in your bundle. Output ONLY your spoken words (no asterisks or stage directions) and end with a complete concluding sentence.`,
   ].join('\n');
 
-  const out =
-    caseProvider === 'GPT'
-      ? await callGptNonJudgeText({
-          caseId: casePublic.caseId,
-          operation: 'opposing_opening_address',
-          tier: 'STRONG',
-          systemPrompt: sysPrompt,
-          userPrompt: JSON.stringify(proj),
-          maxTokens: 1400,
-        })
-      : await callClaudeNonJudgeText({
-          caseId: casePublic.caseId,
-          operation: 'opposing_opening_address',
-          systemPrompt: sysPrompt,
-          userPrompt: JSON.stringify(proj),
-          maxTokens: 1400,
-        });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const out =
+        caseProvider === 'GPT'
+          ? await callGptNonJudgeText({
+              caseId: casePublic.caseId,
+              operation: 'opposing_opening_address',
+              tier: 'STRONG',
+              systemPrompt: sysPrompt,
+              userPrompt: JSON.stringify(proj),
+              maxTokens: attempt === 0 ? 2800 : 3600,
+            })
+          : await callClaudeNonJudgeText({
+              caseId: casePublic.caseId,
+              operation: 'opposing_opening_address',
+              systemPrompt: sysPrompt,
+              userPrompt: JSON.stringify(proj),
+              maxTokens: attempt === 0 ? 1800 : 2600,
+            });
 
-  if (out) {
-    return cleanAdvocacySpeech(out, proj.presidingJudgeName);
+      if (out?.trim()) {
+        return cleanAdvocacySpeech(out, proj.presidingJudgeName);
+      }
+    } catch (err) {
+      if (isFatalProviderOrCapError(err)) throw err;
+    }
   }
 
   return cleanAdvocacySpeech(
@@ -320,60 +335,69 @@ export async function generateOpposingExaminationAction(params: {
   };
 
   const caseProvider = resolveCaseThinkingProvider(params.casePublic);
-  const { parsed } =
-    caseProvider === 'GPT'
-      ? await callGptNonJudgeJson<{
-          spokenQuestion?: string;
-          putExhibitIdToWitness?: string | null;
-          tenderEvidenceId?: string | null;
-          tenderFoundation?: string | null;
-          concludePhase?: boolean;
-        }>({
-          caseId: params.casePublic.caseId,
-          operation: 'opposing_examination_turn',
-          tier: 'FAST',
-          systemPrompt: sysPrompt,
-          userPrompt: JSON.stringify(proj),
-          maxTokens: 650,
-          schemaName: 'opposing_exam_turn',
-          jsonSchema: {
-            type: 'object',
-            properties: {
-              spokenQuestion: { type: 'string' },
-              putExhibitIdToWitness: { type: ['string', 'null'] },
-              tenderEvidenceId: { type: ['string', 'null'] },
-              tenderFoundation: { type: ['string', 'null'] },
-              concludePhase: { type: 'boolean' },
-            },
-            required: [
-              'spokenQuestion',
-              'putExhibitIdToWitness',
-              'tenderEvidenceId',
-              'tenderFoundation',
-              'concludePhase',
-            ],
-            additionalProperties: false,
-          },
-        })
-      : await callClaudeNonJudgeJson<{
-          spokenQuestion?: string;
-          putExhibitIdToWitness?: string | null;
-          tenderEvidenceId?: string | null;
-          tenderFoundation?: string | null;
-          concludePhase?: boolean;
-        }>({
-          caseId: params.casePublic.caseId,
-          operation: 'opposing_examination_turn',
-          tier: 'FAST',
-          systemPrompt: sysPrompt,
-          userPrompt: JSON.stringify(proj),
-          maxTokens: 650,
-        });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const { parsed } =
+        caseProvider === 'GPT'
+          ? await callGptNonJudgeJson<{
+              spokenQuestion?: string;
+              putExhibitIdToWitness?: string | null;
+              tenderEvidenceId?: string | null;
+              tenderFoundation?: string | null;
+              concludePhase?: boolean;
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'opposing_examination_turn',
+              tier: 'FAST',
+              systemPrompt: sysPrompt,
+              userPrompt: JSON.stringify(proj),
+              maxTokens: attempt === 0 ? 1400 : 2200,
+              schemaName: 'opposing_exam_turn',
+              jsonSchema: {
+                type: 'object',
+                properties: {
+                  spokenQuestion: { type: 'string' },
+                  putExhibitIdToWitness: { type: ['string', 'null'] },
+                  tenderEvidenceId: { type: ['string', 'null'] },
+                  tenderFoundation: { type: ['string', 'null'] },
+                  concludePhase: { type: 'boolean' },
+                },
+                required: [
+                  'spokenQuestion',
+                  'putExhibitIdToWitness',
+                  'tenderEvidenceId',
+                  'tenderFoundation',
+                  'concludePhase',
+                ],
+                additionalProperties: false,
+              },
+            })
+          : await callClaudeNonJudgeJson<{
+              spokenQuestion?: string;
+              putExhibitIdToWitness?: string | null;
+              tenderEvidenceId?: string | null;
+              tenderFoundation?: string | null;
+              concludePhase?: boolean;
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'opposing_examination_turn',
+              tier: 'FAST',
+              systemPrompt: sysPrompt,
+              userPrompt: JSON.stringify(proj),
+              maxTokens: attempt === 0 ? 1000 : 1600,
+            });
 
-  return finalizeParsed({
-    ...parsed,
-    tenderFoundation: parsed.tenderFoundation ?? undefined,
-  });
+      return finalizeParsed({
+        ...parsed,
+        tenderFoundation: parsed.tenderFoundation ?? undefined,
+      });
+    } catch (err) {
+      if (isFatalProviderOrCapError(err)) throw err;
+    }
+  }
+
+  // B4: Built-in deterministic fallback question & tailored exhibit foundation on double bad/truncated output
+  return finalizeParsed({});
 }
 
 /**
@@ -1836,7 +1860,7 @@ export async function generateOpposingClosingSpeech(
               tier: 'STRONG',
               systemPrompt: effectiveSys,
               userPrompt: userPayload,
-              maxTokens: 2400,
+              maxTokens: 4200,
             })
           : await callClaudeNonJudgeText({
               caseId: casePublic.caseId,
@@ -1845,14 +1869,11 @@ export async function generateOpposingClosingSpeech(
                 : 'opposing_closing_speech',
               systemPrompt: effectiveSys,
               userPrompt: userPayload,
-              maxTokens: 2400,
+              maxTokens: 2800,
             });
       return out ? cleanAdvocacySpeech(out, proj.presidingJudgeName) : null;
     } catch (err) {
-      if (
-        err instanceof CaseProviderUnavailableError ||
-        err instanceof DailySpendLimitExceededError
-      ) {
+      if (isFatalProviderOrCapError(err)) {
         throw err;
       }
       return null;

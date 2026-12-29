@@ -24,7 +24,10 @@ import {
   unwrapJudgmentMarkdownPreservingAllWords,
 } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+import {
+  assertWithinDailySpendLimit,
+  recordProviderUsage,
+} from '../../security/session-auth.js';
 import { persistGeneratedMediaBlob, rehydrateGeneratedMediaBlob } from '../../storage/store.js';
 import {
   isTextCriticalDocumentaryExhibit,
@@ -138,6 +141,7 @@ export async function generateScopedVisualAsset(params: {
 
   const openAiKey = getProviderKey('OPENAI_API_KEY');
   if (!params.skipExternalForUnitTest && openAiKey) {
+    await assertWithinDailySpendLimit();
     const startMs = Date.now();
     try {
       const client = new OpenAI({ apiKey: openAiKey, timeout: 90_000, maxRetries: 1 });
@@ -301,6 +305,8 @@ export async function synthesizeSpokenClip(params: {
   if (!fishKey && !openAiKey) {
     return {};
   }
+
+  await assertWithinDailySpendLimit();
 
   const fishVoiceByRole: Record<typeof params.voiceRole, string> = {
     UMPIRE_CLERK: '283c705d24334216964ff9ec67c6b987', // Ethan (measured Chief Clerk)

@@ -25,10 +25,12 @@ import {
   resolveCaseThinkingProvider,
   resolveVoiceReasoningEngine,
 } from '../../config.js';
+import { sanitizePlayerSubmittedText } from '../../../src/shared/completion-utils.js';
 import type { VoiceReasoningEngine } from '../../../src/shared/types.js';
 import {
   CaseProviderUnavailableError,
   DailySpendLimitExceededError,
+  SpendLedgerUnavailableError,
   assertWithinDailySpendLimit,
   recordProviderUsage,
   verifySignedSessionToken,
@@ -264,13 +266,16 @@ export function attachLiveVoiceWebSocketServer(params: {
     try {
       await assertWithinDailySpendLimit();
     } catch (err) {
-      if (err instanceof DailySpendLimitExceededError) {
+      if (
+        err instanceof DailySpendLimitExceededError ||
+        err instanceof SpendLedgerUnavailableError
+      ) {
         sendClient({
           type: 'error',
           code: err.code,
           message: err.message,
         });
-        clientWs.close(1008, 'Daily spend limit reached');
+        clientWs.close(1008, 'Spend check blocked');
         return;
       }
       throw err;
@@ -287,10 +292,10 @@ export function attachLiveVoiceWebSocketServer(params: {
       if (!fishKey) {
         sendClient({
           type: 'error',
-          code: 'FISH_VOICE_UNAVAILABLE',
-          message: 'Fish Live 3 voice credentials are not configured; use text mode or configure FISH_API_KEY.',
+          code: 'VOICE_SERVICE_UNAVAILABLE',
+          message: 'Live voice synthesis is temporarily unavailable; please use text mode or retry shortly.',
         });
-        clientWs.close(1011, 'Fish key missing');
+        clientWs.close(1011, 'Voice key missing');
         return;
       }
       const requiredThinkingKey = caseProvider === 'GPT' ? openAiKey : anthropicKey;
@@ -298,7 +303,8 @@ export function attachLiveVoiceWebSocketServer(params: {
         sendClient({
           type: 'error',
           code: 'CASE_THINKING_PROVIDER_UNAVAILABLE',
-          message: `This case is permanently locked to ${caseProvider} thinking, whose API credentials are currently unavailable. Automatic provider switching is disabled.`,
+          message:
+            'The courtroom reasoning service for this brief is temporarily unavailable. Your progress is safely saved — please retry shortly.',
         });
         clientWs.close(1011, 'Case thinking provider key missing');
         return;
@@ -308,18 +314,20 @@ export function attachLiveVoiceWebSocketServer(params: {
         sendClient({
           type: 'error',
           code: 'CASE_THINKING_PROVIDER_MISMATCH',
-          message: 'This case was started on Claude and stays permanently on Claude for all witness thinking; use Fish Live 3 voice or text mode.',
+          message:
+            'Direct alternate voice transport is not enabled for this brief; please use the primary duplex voice channel or text mode.',
         });
-        clientWs.close(1008, 'Case locked to Claude');
+        clientWs.close(1008, 'Case transport mismatch');
         return;
       }
       if (!openAiKey) {
         sendClient({
           type: 'error',
           code: 'CASE_THINKING_PROVIDER_UNAVAILABLE',
-          message: 'This case is locked to GPT thinking, whose OpenAI API credentials are unavailable.',
+          message:
+            'The courtroom reasoning service for this brief is temporarily unavailable. Your progress is safely saved — please retry shortly.',
         });
-        clientWs.close(1011, 'OpenAI key missing');
+        clientWs.close(1011, 'Case thinking provider key missing');
         return;
       }
     }
@@ -1127,8 +1135,56 @@ export async function askCharacterViaTextFallback(params: {
     }
   }
 
-  // Capture chronological multi-turn Q&A history BEFORE appending the new question so the current question isn't duplicated
-  const historyBeforeTurn = buildChronologicalCharacterConversationHistory(casePublic, characterId);
+  const normalizedQuestion = sanitizePlayerSubmittedText(questionText);
+  const activeInterview = interviewId
+    ? casePublic.interviews.find((i) => i.interviewId === interviewId)
+    : undefined;
+  const lastInterviewUtt =
+    activeInterview && activeInterview.utterances.length > 0
+      ? activeInterview.utterances[activeInterview.utterances.length - 1]
+      : undefined;
+  const reusableInterviewQuestionUtt =
+    lastInterviewUtt &&
+    lastInterviewUtt.speakerRole === 'PLAYER_COUNSEL' &&
+    sanitizePlayerSubmittedText(lastInterviewUtt.text) === normalizedQuestion
+      ? lastInterviewUtt
+      : undefined;
+
+  const lastCourtUtt =
+    isTrialExam && casePublic.courtTranscript.length > 0
+      ? casePublic.courtTranscript[casePublic.courtTranscript.length - 1]
+      : undefined;
+  const reusableCourtQuestionUtt =
+    lastCourtUtt &&
+    !lastCourtUtt.struckFromRecord &&
+    !lastCourtUtt.isAdvocacyOnly &&
+    lastCourtUtt.speakerRole === 'PLAYER_COUNSEL' &&
+    sanitizePlayerSubmittedText(lastCourtUtt.text) === normalizedQuestion
+      ? lastCourtUtt
+      : undefined;
+
+  // Exclude any trailing unanswered copy of this question so historyBeforeTurn never feeds the question twice
+  const caseForHistory =
+    reusableCourtQuestionUtt || reusableInterviewQuestionUtt
+      ? {
+          ...casePublic,
+          courtTranscript: reusableCourtQuestionUtt
+            ? casePublic.courtTranscript.slice(0, -1)
+            : casePublic.courtTranscript,
+          interviews: reusableInterviewQuestionUtt
+            ? casePublic.interviews.map((iv) =>
+                iv.interviewId === interviewId
+                  ? { ...iv, utterances: iv.utterances.slice(0, -1) }
+                  : iv
+              )
+            : casePublic.interviews,
+        }
+      : casePublic;
+
+  const historyBeforeTurn = buildChronologicalCharacterConversationHistory(
+    caseForHistory,
+    characterId
+  );
 
   const shownExhibits = collectAllShownExhibitsForCharacter(
     casePublic,
@@ -1136,10 +1192,10 @@ export async function askCharacterViaTextFallback(params: {
     knowledge
   );
   const priorOwnUtterances = [
-    ...casePublic.interviews
+    ...caseForHistory.interviews
       .filter((i) => i.characterId === characterId)
       .flatMap((i) => i.utterances),
-    ...casePublic.courtTranscript.filter(
+    ...caseForHistory.courtTranscript.filter(
       (u) =>
         u.speakerId === characterId ||
         u.speakerRole === 'PLAYER_COUNSEL' ||
@@ -1184,70 +1240,63 @@ export async function askCharacterViaTextFallback(params: {
       }
     | undefined;
 
-  if (isTrialExam) {
-    const qRes = await courtEngine.appendCourtUtterance({
-      caseId,
-      speakerId: playerId,
-      speakerName: `${casePublic.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
-      speakerRole: 'PLAYER_COUNSEL',
-      text: questionText,
-      referencedEvidenceIds: referencedIds,
-      isAdvocacyOnly: false,
-    });
-    casePublic = qRes.caseState;
+  let persistedCourtQuestionAlready = Boolean(reusableCourtQuestionUtt);
 
+  if (isTrialExam && !persistedCourtQuestionAlready) {
     const oppBrief = await truthVault.getOpposingBrief(caseId);
-    if (oppBrief) {
-      const maybeObj = evaluateBoundedOpponentObjection({
-        casePublic,
-        brief: oppBrief,
-        playerQuestionText: questionText,
-      });
-      if (maybeObj) {
-        const ruling = await adjudicateCourtroomObjection({
+    const maybeObj = oppBrief
+      ? evaluateBoundedOpponentObjection({
           casePublic,
-          raisedBy: 'OPPOSING_COUNSEL',
-          ground: maybeObj.ground,
-          argument: maybeObj.argument,
-          targetUtteranceText: questionText,
-          examinationMode: casePublic.activeExaminationMode,
-        });
-        casePublic = await courtEngine.ruleOnObjection({
-          caseId,
-          raisedBy: 'OPPOSING_COUNSEL',
-          ground: maybeObj.ground,
-          argument: maybeObj.argument,
-          targetUtteranceId: ruling.ruling === 'SUSTAINED' ? qRes.utterance.utteranceId : undefined,
-          ruling: ruling.ruling,
-          rulingExplanation: ruling.explanation,
-        });
-        objectionRuling = {
-          raisedBy: oppBrief.fullName,
-          ground: maybeObj.ground,
-          argument: maybeObj.argument,
-          ruling: ruling.ruling,
-          explanation: ruling.explanation,
+          brief: oppBrief,
+          playerQuestionText: questionText,
+        })
+      : null;
+
+    if (maybeObj && oppBrief) {
+      const qRes = await courtEngine.appendCourtUtterance({
+        caseId,
+        speakerId: playerId,
+        speakerName: `${casePublic.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
+        speakerRole: 'PLAYER_COUNSEL',
+        text: questionText,
+        referencedEvidenceIds: referencedIds,
+        isAdvocacyOnly: false,
+      });
+      casePublic = qRes.caseState;
+      persistedCourtQuestionAlready = true;
+
+      const ruling = await adjudicateCourtroomObjection({
+        casePublic,
+        raisedBy: 'OPPOSING_COUNSEL',
+        ground: maybeObj.ground,
+        argument: maybeObj.argument,
+        targetUtteranceText: questionText,
+        examinationMode: casePublic.activeExaminationMode,
+      });
+      casePublic = await courtEngine.ruleOnObjection({
+        caseId,
+        raisedBy: 'OPPOSING_COUNSEL',
+        ground: maybeObj.ground,
+        argument: maybeObj.argument,
+        targetUtteranceId: ruling.ruling === 'SUSTAINED' ? qRes.utterance.utteranceId : undefined,
+        ruling: ruling.ruling,
+        rulingExplanation: ruling.explanation,
+      });
+      objectionRuling = {
+        raisedBy: oppBrief.fullName,
+        ground: maybeObj.ground,
+        argument: maybeObj.argument,
+        ruling: ruling.ruling,
+        explanation: ruling.explanation,
+      };
+      if (ruling.ruling === 'SUSTAINED') {
+        return {
+          replyText: '[Witness directed by the Bench not to answer the struck question.]',
+          caseState: casePublic,
+          objectionRuling,
         };
-        if (ruling.ruling === 'SUSTAINED') {
-          return {
-            replyText: '[Witness directed by the Bench not to answer the struck question.]',
-            caseState: casePublic,
-            objectionRuling,
-          };
-        }
       }
     }
-  } else if (interviewId) {
-    const qRes = await courtEngine.appendInterviewUtterance({
-      caseId,
-      interviewId,
-      speakerId: playerId,
-      speakerName: `${casePublic.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
-      speakerRole: 'PLAYER_COUNSEL',
-      text: questionText,
-      referencedEvidenceIds: referencedIds,
-    });
-    casePublic = qRes.caseState;
   }
 
   const formattedUserPrompt =
@@ -1255,32 +1304,47 @@ export async function askCharacterViaTextFallback(params: {
       ? `[Counsel places Exhibit ${referencedIds[0]} ("${newlyPresentedExhibitTitle}") before you] ${questionText}`
       : questionText;
 
-  let replyText = `I can only speak to what I personally observed: ${knowledge.verifiedPersonalObservations[0]}`;
+  // B3: NEVER initialize or fall back to a canned observation from verifiedPersonalObservations!
+  const rawWitnessReply =
+    caseProvider === 'GPT'
+      ? await generateCompleteGptCharacterTextReply({
+          caseId,
+          characterId,
+          systemPrompt: liveFrontendInstructions,
+          history: historyBeforeTurn,
+          currentUserQuestion: formattedUserPrompt,
+          maxTokens: 1250,
+        })
+      : await generateCompleteCharacterTextReply({
+          caseId,
+          systemPrompt: liveFrontendInstructions,
+          history: historyBeforeTurn,
+          currentUserQuestion: formattedUserPrompt,
+          maxTokens: 1250,
+        });
 
-  if (caseProvider === 'GPT') {
-    const gptOut = await generateCompleteGptCharacterTextReply({
-      caseId,
-      characterId,
-      systemPrompt: liveFrontendInstructions,
-      history: historyBeforeTurn,
-      currentUserQuestion: formattedUserPrompt,
-      maxTokens: 1250,
-    });
-    if (gptOut) replyText = gptOut;
-  } else {
-    const claudeOut = await generateCompleteCharacterTextReply({
-      caseId,
-      systemPrompt: liveFrontendInstructions,
-      history: historyBeforeTurn,
-      currentUserQuestion: formattedUserPrompt,
-      maxTokens: 1250,
-    });
-    if (claudeOut) replyText = claudeOut;
+  const replyText = stripStageDirectionsForSpeech(rawWitnessReply || '').trim();
+  if (!replyText) {
+    throw new CaseProviderUnavailableError(
+      caseProvider,
+      'Witness reply was empty after stage-direction cleanup.'
+    );
   }
 
-  replyText = stripStageDirectionsForSpeech(replyText);
-
+  // B6: Persist player question + witness answer together AFTER witness generation succeeds (reusing any prior unanswered question)
   if (isTrialExam) {
+    if (!persistedCourtQuestionAlready) {
+      const qRes = await courtEngine.appendCourtUtterance({
+        caseId,
+        speakerId: playerId,
+        speakerName: `${casePublic.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
+        speakerRole: 'PLAYER_COUNSEL',
+        text: questionText,
+        referencedEvidenceIds: referencedIds,
+        isAdvocacyOnly: false,
+      });
+      casePublic = qRes.caseState;
+    }
     const aRes = await courtEngine.appendCourtUtterance({
       caseId,
       speakerId: characterId,
@@ -1292,6 +1356,18 @@ export async function askCharacterViaTextFallback(params: {
     });
     casePublic = aRes.caseState;
   } else if (interviewId) {
+    if (!reusableInterviewQuestionUtt) {
+      const qRes = await courtEngine.appendInterviewUtterance({
+        caseId,
+        interviewId,
+        speakerId: playerId,
+        speakerName: `${casePublic.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
+        speakerRole: 'PLAYER_COUNSEL',
+        text: questionText,
+        referencedEvidenceIds: referencedIds,
+      });
+      casePublic = qRes.caseState;
+    }
     const aRes = await courtEngine.appendInterviewUtterance({
       caseId,
       interviewId,

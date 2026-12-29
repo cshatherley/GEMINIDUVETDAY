@@ -24,7 +24,10 @@ import type {
 } from '../../../src/shared/types.js';
 import { getJudicialFormsOfAddress } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+import {
+  assertWithinDailySpendLimit,
+  recordProviderUsage,
+} from '../../security/session-auth.js';
 
 export interface AudioChunkPayload {
   audioBase64: string;
@@ -1088,6 +1091,8 @@ export async function transcribeCourtroomAudio(
     err.code = 'TRANSCRIBE_UNAVAILABLE';
     throw err;
   }
+
+  await assertWithinDailySpendLimit();
 
   const keyterms = buildCaseSttKeyterms(input.casePublic, {
     maxTerms: 128,

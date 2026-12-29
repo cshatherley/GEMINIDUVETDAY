@@ -76,9 +76,12 @@ export function getProviderKey(
 }
 
 /**
- * Resolves this game's dedicated API key (stored identically in AES-256-GCM `server_vault`
- * or `TRS_<NAME>`, never falling back to a shared unscoped `OPENAI_API_KEY` when `TRS_OPENAI_API_KEY`
- * and the game's encrypted vault entry are absent unless explicitly configured in tests).
+ * Resolves this game's dedicated API key:
+ * 1. Local 127.0.0.1/localhost mock server override in unit tests (`process.env[name]`).
+ * 2. Local/devbox `TRS_<NAME>` override when outside Cloud Run.
+ * 3. AES-256-GCM encrypted `server_vault` (`runtime_keys`).
+ * 4. `TRS_<NAME>` environment variable.
+ * 5. Plain `<NAME>` environment variable mounted on this game's dedicated service (matching README.md).
  */
 export function getDedicatedGameProviderKey(
   name: 'OPENAI_API_KEY' | 'ANTHROPIC_API_KEY' | 'FISH_API_KEY'
@@ -96,11 +99,43 @@ export function getDedicatedGameProviderKey(
   if (process.env[`TRS_${name}`]) {
     return process.env[`TRS_${name}`];
   }
-  // Allow isolated mock-server unit tests (TRS_DISABLE_FIRESTORE=1) that set process.env[name] temporarily
-  if (process.env.TRS_DISABLE_FIRESTORE === '1' && process.env[name]) {
+  if (process.env[name]) {
     return process.env[name];
   }
   return undefined;
+}
+
+/**
+ * B2: Inspects configured vs missing provider keys BY NAME ONLY (never reads or prints secret values)
+ * so startup logs clearly identify any missing key without risking credential leakage.
+ */
+export function inspectStartupProviderKeyStatus(): {
+  configuredKeys: Array<'ANTHROPIC_API_KEY' | 'OPENAI_API_KEY' | 'FISH_API_KEY'>;
+  missingKeys: Array<'ANTHROPIC_API_KEY' | 'OPENAI_API_KEY' | 'FISH_API_KEY'>;
+  summaryMessage: string;
+} {
+  const requiredNames = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'FISH_API_KEY'] as const;
+  const configuredKeys: Array<(typeof requiredNames)[number]> = [];
+  const missingKeys: Array<(typeof requiredNames)[number]> = [];
+
+  for (const keyName of requiredNames) {
+    const resolved =
+      keyName === 'FISH_API_KEY'
+        ? getProviderKey('FISH_API_KEY')
+        : getDedicatedGameProviderKey(keyName);
+    if (resolved && resolved.trim().length > 0) {
+      configuredKeys.push(keyName);
+    } else {
+      missingKeys.push(keyName);
+    }
+  }
+
+  const summaryMessage =
+    missingKeys.length === 0
+      ? `[StartupKeys] All core provider keys configured (${configuredKeys.join(', ')}).`
+      : `[StartupKeys] Missing provider key(s): ${missingKeys.join(', ')} (configured: ${configuredKeys.join(', ') || 'NONE'}). Configure missing keys via Encrypted Vault or environment variables.`;
+
+  return { configuredKeys, missingKeys, summaryMessage };
 }
 
 import type {
@@ -109,8 +144,9 @@ import type {
   VoiceReasoningEngine,
 } from '../src/shared/types.js';
 
+// B1: Default thinking provider MUST be CLAUDE unless explicitly set to GPT by admin or DEFAULT_THINKING_PROVIDER=GPT
 let runtimeAdminThinkingProvider: ThinkingProvider =
-  process.env.DEFAULT_THINKING_PROVIDER === 'CLAUDE' ? 'CLAUDE' : 'GPT';
+  process.env.DEFAULT_THINKING_PROVIDER === 'GPT' ? 'GPT' : 'CLAUDE';
 
 // Default $12.00/day cap (~8–12 complete trials/day while guarding against runaway API spend)
 let runtimeDailySpendLimitUsd = Number(process.env.DAILY_SPEND_LIMIT_USD || 12.0);
@@ -120,7 +156,7 @@ export function getAdminThinkingProvider(): ThinkingProvider {
 }
 
 export function setAdminThinkingProvider(provider: ThinkingProvider): void {
-  runtimeAdminThinkingProvider = provider === 'CLAUDE' ? 'CLAUDE' : 'GPT';
+  runtimeAdminThinkingProvider = provider === 'GPT' ? 'GPT' : 'CLAUDE';
 }
 
 export function getDailySpendLimitUsd(): number {

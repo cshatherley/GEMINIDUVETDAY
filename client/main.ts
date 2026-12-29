@@ -2841,7 +2841,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
             <span><strong>IN THE HIGH COURT OF ASSIZE OF NEW ALBION</strong></span>
             <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
               <span>${
-                state.devAuthorized
+                state.devAuthorized && c.verdict.provider && c.verdict.model
                   ? `IMMUTABLE LOCK · ${esc(c.verdict.provider.toUpperCase())} (${esc(c.verdict.model)})`
                   : 'IMMUTABLE JUDICIAL SEAL'
               }</span>

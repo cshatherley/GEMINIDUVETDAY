@@ -277,7 +277,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
   await assertWithinDailySpendLimit();
   const apiKey = requireDedicatedClaudeKey();
 
-  const client = new Anthropic({ apiKey, timeout: 45_000, maxRetries: 1 });
+  const client = new Anthropic({ apiKey, timeout: 45_000, maxRetries: 0 });
   const systemText = [
     params.basePersonaInstructions,
     buildFishLive3SpokenFormattingDirective(params.textRules),
@@ -295,130 +295,171 @@ export async function streamClaudeDuplexWitnessReply(params: {
   ];
 
   const startMs = Date.now();
-  const stageStripper = createStreamingStageDirectionStripper();
-  let fullSpokenText = '';
-  let pendingClause = '';
   const usageAcc: AnthropicUsageAccumulator = {
     uncachedInputTokens: 0,
     cacheReadInputTokens: 0,
     cacheWriteInputTokens: 0,
     outputTokens: 0,
   };
-  let hitMaxTokens = false;
+  let lastFailReason = 'Claude witness stream returned empty, refused, or incomplete reply';
 
-  try {
-    const stream = client.messages.stream(
-      {
-        model: SERVER_CONFIG.models.claudeCharacterFastModel,
-        max_tokens: 1800,
-        thinking: { type: 'disabled' },
-        system: cachedSystem,
-        messages,
-      },
-      { signal: params.abortSignal }
-    );
+  for (let retryAttempt = 0; retryAttempt < 2; retryAttempt += 1) {
+    const stageStripper = createStreamingStageDirectionStripper();
+    let fullSpokenText = '';
+    let pendingClause = '';
+    let hitMaxTokens = false;
+    let sawRefusal = false;
+    let recoveryErrored = false;
 
-    for await (const ev of stream) {
-      if (params.abortSignal.aborted) break;
-      if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
-        const rawPiece = ev.delta.text;
-        if (!rawPiece) continue;
-        const cleanPiece = stageStripper.pushDelta(rawPiece);
-        if (!cleanPiece) continue;
-
-        fullSpokenText += cleanPiece;
-        pendingClause += cleanPiece;
-
-        // Flush on natural word/clause boundaries (<= 900 bytes, well inside Fish 4096-byte limit)
-        if (
-          pendingClause.length >= 24 &&
-          (/[\s.,?!]$/.test(pendingClause) || Buffer.byteLength(pendingClause, 'utf8') >= 600)
-        ) {
-          const toSend = pendingClause;
-          pendingClause = '';
-          await params.onTextChunk(toSend);
-        }
-      }
-    }
-
-    const flushedTail = stageStripper.flushRemainder();
-    if (flushedTail) {
-      fullSpokenText += flushedTail;
-      pendingClause += flushedTail;
-    }
-
-    if (!params.abortSignal.aborted) {
-      try {
-        const finalMsg = await stream.finalMessage();
-        addAnthropicUsage(usageAcc, finalMsg.usage);
-        hitMaxTokens = finalMsg.stop_reason === 'max_tokens';
-      } catch {
-        // ignore if aborted
-      }
-    }
-  } catch (err) {
-    wrapClaudeError(err, params.abortSignal);
-  }
-
-  // Review Point 2: Continue ONLY on max_tokens or clearly unfinished text (never alter finished answers!)
-  for (
-    let attempt = 0;
-    attempt < 2 &&
-    !params.abortSignal.aborted &&
-    fullSpokenText.trim().length > 0 &&
-    (hitMaxTokens || !isStructurallyCompleteProse(fullSpokenText));
-    attempt += 1
-  ) {
     try {
-      const beforeMerge = fullSpokenText;
-      const tailResp = await client.messages.create(
+      const stream = client.messages.stream(
         {
           model: SERVER_CONFIG.models.claudeCharacterFastModel,
-          max_tokens: 450,
+          max_tokens: 1800,
           thinking: { type: 'disabled' },
           system: cachedSystem,
-          messages: [
-            ...messages,
-            { role: 'assistant', content: fullSpokenText.trimEnd() },
-            {
-              role: 'user',
-              content:
-                '[SYSTEM CONTINUATION: Your previous spoken reply cut off mid-sentence before completion. Output ONLY the exact remaining characters/words from the cut point so the current unfinished sentence concludes naturally, with ZERO extra sentences, ZERO repetition, and NO stage directions.]',
-            },
-          ],
+          messages,
         },
         { signal: params.abortSignal }
       );
-      addAnthropicUsage(usageAcc, tailResp.usage);
-      hitMaxTokens = tailResp.stop_reason === 'max_tokens';
-      const tailBlock = tailResp.content.find((b) => b.type === 'text');
-      const tailClean = stripStageDirectionsForSpeech(
-        tailBlock && tailBlock.type === 'text' ? tailBlock.text : ''
-      );
-      if (!tailClean) break;
 
-      const merged = mergeContinuationWithoutDuplication(beforeMerge, tailClean);
-      const newlyAddedSuffix = merged.startsWith(beforeMerge.trimEnd())
-        ? merged.slice(beforeMerge.trimEnd().length)
-        : ` ${tailClean}`;
-      fullSpokenText = merged;
-      if (newlyAddedSuffix.trim()) {
-        pendingClause += newlyAddedSuffix;
+      for await (const ev of stream) {
+        if (params.abortSignal.aborted) break;
+        if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
+          const rawPiece = ev.delta.text;
+          if (!rawPiece) continue;
+          const cleanPiece = stageStripper.pushDelta(rawPiece);
+          if (!cleanPiece) continue;
+
+          fullSpokenText += cleanPiece;
+          pendingClause += cleanPiece;
+
+          // Flush on natural word/clause boundaries (<= 900 bytes, well inside Fish 4096-byte limit)
+          if (
+            pendingClause.length >= 24 &&
+            (/[\s.,?!]$/.test(pendingClause) || Buffer.byteLength(pendingClause, 'utf8') >= 600)
+          ) {
+            const toSend = pendingClause;
+            pendingClause = '';
+            await params.onTextChunk(toSend);
+          }
+        }
       }
-    } catch {
-      // Never lose the witness turn if continuation recovery fails
-      break;
-    }
-  }
 
-  if (!params.abortSignal.aborted && pendingClause.trim().length > 0) {
-    await params.onTextChunk(pendingClause);
-    pendingClause = '';
+      const flushedTail = stageStripper.flushRemainder();
+      if (flushedTail) {
+        fullSpokenText += flushedTail;
+        pendingClause += flushedTail;
+      }
+
+      if (!params.abortSignal.aborted) {
+        try {
+          const finalMsg = await stream.finalMessage();
+          addAnthropicUsage(usageAcc, finalMsg.usage);
+          hitMaxTokens = finalMsg.stop_reason === 'max_tokens';
+          sawRefusal = (finalMsg.stop_reason as string | null) === 'refusal';
+        } catch {
+          // ignore if aborted
+        }
+      }
+    } catch (err) {
+      if (params.abortSignal.aborted) {
+        return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
+      }
+      lastFailReason = err instanceof Error ? err.message : 'Claude witness stream error';
+      if (retryAttempt === 0 && !fullSpokenText.trim()) continue;
+      wrapClaudeError(err, params.abortSignal);
+    }
+
+    // Review Point 2: Continue ONLY on max_tokens or clearly unfinished text (never alter finished answers!)
+    for (
+      let attempt = 0;
+      attempt < 2 &&
+      !params.abortSignal.aborted &&
+      !sawRefusal &&
+      fullSpokenText.trim().length > 0 &&
+      (hitMaxTokens || !isStructurallyCompleteProse(fullSpokenText));
+      attempt += 1
+    ) {
+      try {
+        const beforeMerge = fullSpokenText;
+        const tailResp = await client.messages.create(
+          {
+            model: SERVER_CONFIG.models.claudeCharacterFastModel,
+            max_tokens: 450,
+            thinking: { type: 'disabled' },
+            system: cachedSystem,
+            messages: [
+              ...messages,
+              { role: 'assistant', content: fullSpokenText.trimEnd() },
+              {
+                role: 'user',
+                content:
+                  '[SYSTEM CONTINUATION: Your previous spoken reply cut off mid-sentence before completion. Output ONLY the exact remaining characters/words from the cut point so the current unfinished sentence concludes naturally, with ZERO extra sentences, ZERO repetition, and NO stage directions.]',
+              },
+            ],
+          },
+          { signal: params.abortSignal }
+        );
+        addAnthropicUsage(usageAcc, tailResp.usage);
+        hitMaxTokens = tailResp.stop_reason === 'max_tokens';
+        if ((tailResp.stop_reason as string | null) === 'refusal') break;
+        const tailBlock = tailResp.content.find((b) => b.type === 'text');
+        const tailClean = stripStageDirectionsForSpeech(
+          tailBlock && tailBlock.type === 'text' ? tailBlock.text : ''
+        );
+        if (!tailClean) break;
+
+        const merged = mergeContinuationWithoutDuplication(beforeMerge, tailClean);
+        const newlyAddedSuffix = merged.startsWith(beforeMerge.trimEnd())
+          ? merged.slice(beforeMerge.trimEnd().length)
+          : ` ${tailClean}`;
+        fullSpokenText = merged;
+        if (newlyAddedSuffix.trim()) {
+          pendingClause += newlyAddedSuffix;
+        }
+      } catch {
+        // Never lose the witness turn if continuation recovery fails
+        recoveryErrored = true;
+        break;
+      }
+    }
+
+    if (params.abortSignal.aborted) {
+      return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
+    }
+
+    const cleanedFinal = stripAllStageDirections(fullSpokenText).trim();
+    const persistentlyIncomplete =
+      !recoveryErrored && hitMaxTokens && !isStructurallyCompleteProse(cleanedFinal);
+
+    if (!sawRefusal && cleanedFinal.length > 0 && !persistentlyIncomplete) {
+      if (pendingClause.trim().length > 0) {
+        await params.onTextChunk(pendingClause);
+        pendingClause = '';
+      }
+      const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
+      if (summary.totalInputTokens > 0 || summary.outputTokens > 0) {
+        void recordProviderUsage({
+          caseId: params.caseId,
+          provider: 'anthropic',
+          operation: 'fish_live3_claude_witness_turn',
+          model: SERVER_CONFIG.models.claudeCharacterFastModel,
+          inputTokens: summary.totalInputTokens,
+          cachedInputTokens: summary.cachedInputTokens,
+          cacheWriteInputTokens: summary.cacheWriteInputTokens,
+          outputTokens: summary.outputTokens,
+          estimatedCostUsd: summary.costUsd,
+          latencyMs: Date.now() - startMs,
+        }).catch(() => undefined);
+      }
+      return { fullGeneratedText: cleanedFinal };
+    }
   }
 
   const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
   if (summary.totalInputTokens > 0 || summary.outputTokens > 0) {
-    void recordProviderUsage({
+    await recordProviderUsage({
       caseId: params.caseId,
       provider: 'anthropic',
       operation: 'fish_live3_claude_witness_turn',
@@ -432,14 +473,15 @@ export async function streamClaudeDuplexWitnessReply(params: {
     }).catch(() => undefined);
   }
 
-  return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
+  throw new CaseProviderUnavailableError('CLAUDE', lastFailReason);
 }
 
 /**
  * Multi-turn Character Text Interview / Examination Completion (`claude-haiku-5-5`).
  * Strips genuine `*stage directions*` (`#12`) while preserving bold/emphasis (`Review Point 1`),
- * never appends extra text to finished sentences (`Review Point 2`), and never loses the witness
- * turn if continuation recovery fails (`Review Point 2`).
+ * never appends extra text to finished sentences (`Review Point 2`), preserves non-empty witness
+ * replies when continuation hits a transient network error (`Review Point 2`), and retries once
+ * on empty, refused, or persistently incomplete replies before throwing recoverable 503 (`B3`).
  */
 export async function generateCompleteCharacterTextReply(params: {
   caseId: string;
@@ -451,7 +493,7 @@ export async function generateCompleteCharacterTextReply(params: {
   await assertWithinDailySpendLimit();
   const apiKey = requireDedicatedClaudeKey();
 
-  const client = new Anthropic({ apiKey, timeout: 60_000, maxRetries: 1 });
+  const client = new Anthropic({ apiKey, timeout: 60_000, maxRetries: 0 });
   const startMs = Date.now();
   const cachedSystem = buildCachedSystemBlocks(params.systemPrompt);
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
@@ -464,83 +506,111 @@ export async function generateCompleteCharacterTextReply(params: {
     cacheWriteInputTokens: 0,
     outputTokens: 0,
   };
+  let lastFailReason = 'Claude witness response was empty, refused, or incomplete';
 
-  let resp;
   try {
-    resp = await client.messages.create({
-      model: SERVER_CONFIG.models.claudeCharacterFastModel,
-      max_tokens: params.maxTokens || 1800,
-      thinking: { type: 'disabled' },
-      system: cachedSystem,
-      messages,
-    });
-  } catch (err) {
-    wrapClaudeError(err);
-  }
+    for (let retryAttempt = 0; retryAttempt < 2; retryAttempt += 1) {
+      let resp;
+      try {
+        resp = await client.messages.create({
+          model: SERVER_CONFIG.models.claudeCharacterFastModel,
+          max_tokens: params.maxTokens || 1800,
+          thinking: { type: 'disabled' },
+          system: cachedSystem,
+          messages,
+        });
+      } catch (err) {
+        lastFailReason = err instanceof Error ? err.message : 'Claude witness turn failed';
+        if (retryAttempt === 0) continue;
+        wrapClaudeError(err);
+      }
 
-  const textBlock = resp.content.find((b) => b.type === 'text');
-  let outText = stripAllStageDirections(
-    textBlock && textBlock.type === 'text' ? textBlock.text : ''
-  );
-  addAnthropicUsage(usageAcc, resp.usage);
-  let hitMax = resp.stop_reason === 'max_tokens';
+      addAnthropicUsage(usageAcc, resp.usage);
+      const stopReasonStr = String(resp.stop_reason || '');
+      if (stopReasonStr === 'refusal') {
+        lastFailReason = 'Model refusal on witness turn';
+        continue;
+      }
 
-  for (
-    let attempt = 0;
-    attempt < 2 &&
-    outText.length > 0 &&
-    (hitMax || !isStructurallyCompleteProse(outText));
-    attempt += 1
-  ) {
-    try {
-      const cont = await client.messages.create({
-        model: SERVER_CONFIG.models.claudeCharacterFastModel,
-        max_tokens: 600,
-        thinking: { type: 'disabled' },
-        system: cachedSystem,
-        messages: [
-          ...messages,
-          { role: 'assistant', content: outText },
-          {
-            role: 'user',
-            content:
-              '[SYSTEM CONTINUATION: Your previous answer cut off mid-sentence before completion. Output ONLY the exact remaining words from the cut point so the unfinished sentence finishes naturally in character, with ZERO extra sentences, ZERO repetition, and NO stage directions.]',
-          },
-        ],
-      });
-      addAnthropicUsage(usageAcc, cont.usage);
-      hitMax = cont.stop_reason === 'max_tokens';
-      const contBlock = cont.content.find((b) => b.type === 'text');
-      const tail = stripAllStageDirections(
-        contBlock && contBlock.type === 'text' ? contBlock.text : ''
+      const textBlock = resp.content.find((b) => b.type === 'text');
+      let outText = stripAllStageDirections(
+        textBlock && textBlock.type === 'text' ? textBlock.text : ''
       );
-      if (!tail) break;
-      outText = mergeContinuationWithoutDuplication(outText, tail);
-    } catch {
-      // Review Point 2: If recovery fails, don't lose the witness turn!
-      break;
+      let hitMax = stopReasonStr === 'max_tokens';
+      let recoveryErrored = false;
+
+      for (
+        let contAttempt = 0;
+        contAttempt < 2 &&
+        outText.trim().length > 0 &&
+        (hitMax || !isStructurallyCompleteProse(outText));
+        contAttempt += 1
+      ) {
+        try {
+          const cont = await client.messages.create({
+            model: SERVER_CONFIG.models.claudeCharacterFastModel,
+            max_tokens: 600,
+            thinking: { type: 'disabled' },
+            system: cachedSystem,
+            messages: [
+              ...messages,
+              { role: 'assistant', content: outText },
+              {
+                role: 'user',
+                content:
+                  '[SYSTEM CONTINUATION: Your previous answer cut off mid-sentence before completion. Output ONLY the exact remaining words from the cut point so the unfinished sentence finishes naturally in character, with ZERO extra sentences, ZERO repetition, and NO stage directions.]',
+              },
+            ],
+          });
+          addAnthropicUsage(usageAcc, cont.usage);
+          const contStop = String(cont.stop_reason || '');
+          hitMax = contStop === 'max_tokens';
+          if (contStop === 'refusal') break;
+          const contBlock = cont.content.find((b) => b.type === 'text');
+          const tail = stripAllStageDirections(
+            contBlock && contBlock.type === 'text' ? contBlock.text : ''
+          );
+          if (!tail) break;
+          outText = mergeContinuationWithoutDuplication(outText, tail);
+        } catch {
+          // Review Point 2: If recovery fails on a non-empty witness turn, don't lose the turn!
+          recoveryErrored = true;
+          break;
+        }
+      }
+
+      const trimmed = outText.trim();
+      const persistentlyIncomplete =
+        !recoveryErrored && hitMax && !isStructurallyCompleteProse(trimmed);
+
+      if (trimmed.length > 0 && !persistentlyIncomplete) {
+        return trimmed;
+      }
+
+      lastFailReason =
+        trimmed.length === 0
+          ? 'Empty witness reply'
+          : 'Incomplete witness reply after continuation';
+    }
+
+    throw new CaseProviderUnavailableError('CLAUDE', lastFailReason);
+  } finally {
+    const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
+    if (summary.totalInputTokens > 0 || summary.outputTokens > 0) {
+      await recordProviderUsage({
+        caseId: params.caseId,
+        provider: 'anthropic',
+        operation: 'persona_text_fallback_turn',
+        model: SERVER_CONFIG.models.claudeCharacterFastModel,
+        inputTokens: summary.totalInputTokens,
+        cachedInputTokens: summary.cachedInputTokens,
+        cacheWriteInputTokens: summary.cacheWriteInputTokens,
+        outputTokens: summary.outputTokens,
+        estimatedCostUsd: summary.costUsd,
+        latencyMs: Date.now() - startMs,
+      });
     }
   }
-
-  const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
-  await recordProviderUsage({
-    caseId: params.caseId,
-    provider: 'anthropic',
-    operation: 'persona_text_fallback_turn',
-    model: SERVER_CONFIG.models.claudeCharacterFastModel,
-    inputTokens: summary.totalInputTokens,
-    cachedInputTokens: summary.cachedInputTokens,
-    cacheWriteInputTokens: summary.cacheWriteInputTokens,
-    outputTokens: summary.outputTokens,
-    estimatedCostUsd: summary.costUsd,
-    latencyMs: Date.now() - startMs,
-  });
-
-  if (!outText.trim()) {
-    throw new LlmOutputTruncatedError('Character response was empty.');
-  }
-
-  return outText;
 }
 
 /**

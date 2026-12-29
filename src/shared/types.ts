@@ -275,8 +275,8 @@ export interface VerdictLockedPublic {
   fullWrittenJudgment: string;
   spokenAudioUrl?: string;
   inputRecordHash: string;
-  provider: 'anthropic' | 'openai';
-  model: string;
+  provider?: 'anthropic' | 'openai';
+  model?: string;
   committedAt: string;
   immutableLock: true;
 }

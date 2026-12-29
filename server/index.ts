@@ -23,6 +23,7 @@ import {
   getDedicatedGameProviderKey,
   getProviderAvailabilitySummary,
   getProviderKey,
+  inspectStartupProviderKeyStatus,
   resolveCaseThinkingProvider,
   resolveFishLive3VoiceForCharacter,
   resolveVoiceReasoningEngine,
@@ -31,6 +32,7 @@ import {
 import {
   CaseProviderUnavailableError,
   DailySpendLimitExceededError,
+  SpendLedgerUnavailableError,
   assertWithinDailySpendLimit,
   authenticateRequest,
   buildPlayerAccountSummary,
@@ -51,6 +53,7 @@ import {
   resetUsageSpendBaseline,
   saveAdminRuntimeSettings,
   saveEncryptedRuntimeKeys,
+  scrubSecretsFromLogText,
   signInOrCreateCounselAccount,
   verifyDeveloperAccessCode,
 } from './security/session-auth.js';
@@ -88,7 +91,10 @@ import {
 } from './domains/judge/gpt-judge.js';
 import { createPostVerdictRevealService } from './domains/reveal/post-verdict.js';
 import { synthesizeSpokenClip } from './domains/umpire/media-pipeline.js';
-import { generateCompleteCharacterTextReply } from './domains/voice/claude-nonjudge-client.js';
+import {
+  LlmOutputTruncatedError,
+  generateCompleteCharacterTextReply,
+} from './domains/voice/claude-nonjudge-client.js';
 import { generateCompleteGptCharacterTextReply } from './domains/voice/gpt-nonjudge-client.js';
 import {
   askCharacterViaTextFallback,
@@ -116,8 +122,47 @@ import {
 
 const revealService = createPostVerdictRevealService(defaultTruthVault);
 
+/**
+ * B7: Strips technical provider/model metadata (`thinkingProvider`, `verdict.provider`, `verdict.model`)
+ * from HTTP JSON payloads returned to ordinary players while keeping disk records and developer
+ * (`req.player.isDeveloperAuthorized`) responses completely intact.
+ */
+function stripProviderMetadataForPlayerPayload(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => stripProviderMetadataForPlayerPayload(item));
+  }
+  const obj = value as Record<string, unknown>;
+  const isCaseObject =
+    typeof obj.caseId === 'string' && Array.isArray(obj.dossier) && Array.isArray(obj.cast);
+  const isJobObject =
+    typeof obj.jobId === 'string' &&
+    typeof obj.progressPercent === 'number' &&
+    typeof obj.stage === 'string';
+  const isVerdictObject =
+    typeof obj.verdictId === 'string' &&
+    typeof obj.verdict === 'string' &&
+    typeof obj.fullWrittenJudgment === 'string';
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if ((isCaseObject || isJobObject) && k === 'thinkingProvider') {
+      continue;
+    }
+    if (isVerdictObject && (k === 'provider' || k === 'model')) {
+      continue;
+    }
+    out[k] = stripProviderMetadataForPlayerPayload(v);
+  }
+  return out;
+}
+
 export async function createAppServer(_overrides?: unknown) {
   await loadEncryptedRuntimeKeysOnBoot();
+  const startupKeys = inspectStartupProviderKeyStatus();
+  if (startupKeys.missingKeys.length > 0 && process.env.TRS_DISABLE_FIRESTORE !== '1') {
+    console.warn(startupKeys.summaryMessage);
+  }
 
   const app = express();
   app.disable('x-powered-by');
@@ -184,6 +229,18 @@ export async function createAppServer(_overrides?: unknown) {
 
   // All subsequent `/api/*` endpoints require authenticated player session
   app.use('/api', authenticateRequest);
+  app.use('/api', (req, res, next) => {
+    if (!req.path.startsWith('/dev') && !req.player?.isDeveloperAuthorized) {
+      const origJson = res.json.bind(res);
+      res.json = ((body?: unknown) => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          return origJson(stripProviderMetadataForPlayerPayload(body));
+        }
+        return origJson(body);
+      }) as typeof res.json;
+    }
+    next();
+  });
 
   // Session Bootstrap, Cross-Device Account Summary & Legal Ruleset
   app.get('/api/session', async (req, res) => {
@@ -1015,12 +1072,17 @@ export async function createAppServer(_overrides?: unknown) {
     spokenQuestion: string;
     putExhibitId?: string;
     engine: string | null;
+    alreadyAppendedOpponentQuestion?: boolean;
   }): Promise<string> {
     const { casePublic, witnessId } = params;
+    const caseProvider = resolveCaseThinkingProvider(casePublic);
     const witness = casePublic.cast.find((m) => m.characterId === witnessId);
     let pk = await defaultTruthVault.getSinglePersonaKnowledge(casePublic.caseId, witnessId);
     if (!witness || !pk) {
-      return `That is accurate to the best of my recollection.`;
+      throw new CaseProviderUnavailableError(
+        caseProvider,
+        'Witness knowledge record unavailable for examination turn.'
+      );
     }
 
     let putExhibitTitle = '';
@@ -1043,11 +1105,13 @@ export async function createAppServer(_overrides?: unknown) {
       }
     }
 
-    // Build chronological history BEFORE the newly appended opponent question
-    const trimmedCaseForHistory: CasePublic = {
-      ...casePublic,
-      courtTranscript: casePublic.courtTranscript.slice(0, -1),
-    };
+    // Build chronological history BEFORE any already-appended opponent question
+    const trimmedCaseForHistory: CasePublic = params.alreadyAppendedOpponentQuestion
+      ? {
+          ...casePublic,
+          courtTranscript: casePublic.courtTranscript.slice(0, -1),
+        }
+      : casePublic;
     const history = buildChronologicalCharacterConversationHistory(
       trimmedCaseForHistory,
       witnessId
@@ -1081,7 +1145,6 @@ export async function createAppServer(_overrides?: unknown) {
       ? `[${params.counselName} in Open Court places Exhibit ${params.putExhibitId}${putExhibitTitle ? ` ("${putExhibitTitle}")` : ''} before you] ${params.spokenQuestion}`
       : `[${params.counselName} in Open Court] ${params.spokenQuestion}`;
 
-    const caseProvider = resolveCaseThinkingProvider(casePublic);
     const reply =
       caseProvider === 'GPT'
         ? await generateCompleteGptCharacterTextReply({
@@ -1100,9 +1163,14 @@ export async function createAppServer(_overrides?: unknown) {
             currentUserQuestion: userPrompt,
             maxTokens: 1250,
           });
-    if (reply) return stripAllStageDirections(reply);
-
-    return pk.verifiedPersonalObservations[0] || `I stand by my signed statement.`;
+    const cleaned = stripAllStageDirections(reply || '').trim();
+    if (!cleaned) {
+      throw new CaseProviderUnavailableError(
+        caseProvider,
+        'Witness returned an empty response.'
+      );
+    }
+    return cleaned;
   }
 
   async function runOpponentCourtroomStep(params: {
@@ -1401,6 +1469,18 @@ export async function createAppServer(_overrides?: unknown) {
       });
     }
 
+    const witnessAnswerText = await generateWitnessCourtAnswerToOpponent({
+      casePublic: c,
+      witnessId: witness.characterId,
+      questioningSide: c.opposingRole,
+      examinationMode: mode,
+      counselName: oppBrief.fullName,
+      spokenQuestion: oppAction.spokenQuestion,
+      putExhibitId: refIds[0],
+      engine: params.reqEngine,
+      alreadyAppendedOpponentQuestion: false,
+    });
+
     const qTurn = await defaultCourtEngine.appendCourtUtterance({
       caseId: c.caseId,
       speakerId: oppBrief.characterId,
@@ -1411,17 +1491,6 @@ export async function createAppServer(_overrides?: unknown) {
       isAdvocacyOnly: false,
     });
     c = qTurn.caseState;
-
-    const witnessAnswerText = await generateWitnessCourtAnswerToOpponent({
-      casePublic: c,
-      witnessId: witness.characterId,
-      questioningSide: c.opposingRole,
-      examinationMode: mode,
-      counselName: oppBrief.fullName,
-      spokenQuestion: oppAction.spokenQuestion,
-      putExhibitId: refIds[0],
-      engine: params.reqEngine,
-    });
 
     const aTurn = await defaultCourtEngine.appendCourtUtterance({
       caseId: c.caseId,
@@ -2545,14 +2614,16 @@ export async function createAppServer(_overrides?: unknown) {
     });
   }
 
-  // Centralized Structured Error Handler (Never leaks stack traces or secrets)
+  // Centralized Structured Error Handler (Never leaks stack traces, secrets, or provider names to players)
   app.use(
     (
       err: unknown,
-      _req: express.Request,
+      req: express.Request,
       res: express.Response,
       _next: express.NextFunction
     ) => {
+      const isDev = Boolean(req.player?.isDeveloperAuthorized);
+
       if (err instanceof SecurityIsolationViolationError) {
         res.status(403).json({ error: 'SECURITY_ISOLATION_VIOLATION', message: err.message });
         return;
@@ -2566,21 +2637,41 @@ export async function createAppServer(_overrides?: unknown) {
         });
         return;
       }
+      if (err instanceof SpendLedgerUnavailableError) {
+        res.status(503).json({
+          error: err.code,
+          recoverable: true,
+          message: err.message,
+        });
+        return;
+      }
       if (err instanceof CaseProviderUnavailableError) {
         res.status(503).json({
           error: err.code,
-          provider: err.provider,
+          ...(isDev ? { provider: err.provider } : {}),
           recoverable: true,
           message: err.message,
         });
         return;
       }
       if (err instanceof JudgeServiceUnavailableError) {
-        const isGptJudge = /\b(?:gpt|openai)\b/i.test(err.message);
         res.status(503).json({
-          error: isGptJudge ? 'JUDGE_GPT_UNAVAILABLE' : 'JUDGE_ANTHROPIC_UNAVAILABLE',
+          error: 'JUDGE_SERVICE_UNAVAILABLE',
           recoverable: true,
           message: err.message,
+        });
+        return;
+      }
+      if (err instanceof LlmOutputTruncatedError) {
+        console.warn(
+          '[ServerRecoverableTruncation]',
+          scrubSecretsFromLogText(err.message)
+        );
+        res.status(503).json({
+          error: 'REASONING_OUTPUT_INCOMPLETE',
+          recoverable: true,
+          message:
+            'The courtroom response did not complete cleanly. Your progress is safely saved — please retry.',
         });
         return;
       }
@@ -2595,10 +2686,13 @@ export async function createAppServer(_overrides?: unknown) {
         });
         return;
       }
-      console.error('[ServerError]', err instanceof Error ? err.message : 'Unknown error');
+      const scrubbedErrMsg = scrubSecretsFromLogText(
+        err instanceof Error ? err.message : 'Unknown error'
+      );
+      console.error('[ServerError]', scrubbedErrMsg);
       res.status(500).json({
         error: 'INTERNAL_SERVER_ERROR',
-        message: err instanceof Error ? err.message : 'Unexpected courtroom engine error.',
+        message: isDev ? scrubbedErrMsg : 'Unexpected courtroom engine error.',
       });
     }
   );

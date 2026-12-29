@@ -240,99 +240,103 @@ export async function renderBlindGptJudicialVerdict(params: {
     let cacheWriteTok = resp.usage?.input_tokens_details?.cache_write_tokens ?? 0;
     let outTok = resp.usage?.output_tokens ?? 0;
 
-    if (!resp.output_text) {
-      throw new JudgeServiceUnavailableError('GPT Judge returned an empty output.');
-    }
+    try {
+      if (!resp.output_text) {
+        throw new JudgeServiceUnavailableError('GPT Judge returned an empty output.');
+      }
 
-    const parsedDecision = JudgeRawDecisionSchema.parse(JSON.parse(resp.output_text));
-    parsedDecision.fullWrittenJudgment = unwrapJudgmentMarkdownPreservingAllWords(
-      parsedDecision.fullWrittenJudgment
-    );
-    if (
-      /\bVERDICT\s*[:—-]?\s*(?:NOT\s+GUILTY|GUILTY)$/i.test(
-        parsedDecision.fullWrittenJudgment.trim()
-      )
-    ) {
-      parsedDecision.fullWrittenJudgment = `${parsedDecision.fullWrittenJudgment.trim()}.`;
-    }
-    parsedDecision.headlineSummary = unwrapJudgmentMarkdownPreservingAllWords(
-      parsedDecision.headlineSummary
-    );
+      const parsedDecision = JudgeRawDecisionSchema.parse(JSON.parse(resp.output_text));
+      parsedDecision.fullWrittenJudgment = unwrapJudgmentMarkdownPreservingAllWords(
+        parsedDecision.fullWrittenJudgment
+      );
+      if (
+        /\bVERDICT\s*[:—-]?\s*(?:NOT\s+GUILTY|GUILTY)$/i.test(
+          parsedDecision.fullWrittenJudgment.trim()
+        )
+      ) {
+        parsedDecision.fullWrittenJudgment = `${parsedDecision.fullWrittenJudgment.trim()}.`;
+      }
+      parsedDecision.headlineSummary = unwrapJudgmentMarkdownPreservingAllWords(
+        parsedDecision.headlineSummary
+      );
 
-    if (
-      resp.status === 'incomplete' ||
-      !isStructurallyCompleteProse(parsedDecision.fullWrittenJudgment)
-    ) {
-      try {
-        const tailResp = await client.responses.create({
-          model,
-          reasoning: { effort: 'low' },
-          max_output_tokens: 900,
-          prompt_cache_key: isolatedCacheKey,
-          prompt_cache_options: { mode: 'implicit', ttl: '30m' },
-          input: [
-            {
-              role: 'developer',
-              content: [
-                {
-                  type: 'input_text',
-                  text: systemPrompt,
-                  prompt_cache_breakpoint: { mode: 'explicit' },
-                },
-              ],
-            },
-            {
-              role: 'user',
-              content: `${userMessageContent}\n\n[JUDGMENT COMPLETION RECOVERY]: Your "fullWrittenJudgment" ended mid-sentence at: "${parsedDecision.fullWrittenJudgment.slice(-220)}". Output ONLY the exact remaining plain-text sentences needed to conclude the written judgment and explicit final Verdict line ("Verdict: ${parsedDecision.verdict === 'GUILTY' ? 'Guilty' : 'Not Guilty'}."), with ZERO repetition.`,
-            },
-          ],
-        });
-        inTok += tailResp.usage?.input_tokens ?? 0;
-        cachedTok += tailResp.usage?.input_tokens_details?.cached_tokens ?? 0;
-        cacheWriteTok += tailResp.usage?.input_tokens_details?.cache_write_tokens ?? 0;
-        outTok += tailResp.usage?.output_tokens ?? 0;
-        const cleanTail = unwrapJudgmentMarkdownPreservingAllWords(tailResp.output_text || '');
-        if (cleanTail) {
-          parsedDecision.fullWrittenJudgment = mergeContinuationWithoutDuplication(
-            parsedDecision.fullWrittenJudgment,
-            cleanTail
-          );
+      if (
+        resp.status === 'incomplete' ||
+        !isStructurallyCompleteProse(parsedDecision.fullWrittenJudgment)
+      ) {
+        try {
+          const tailResp = await client.responses.create({
+            model,
+            reasoning: { effort: 'low' },
+            max_output_tokens: 900,
+            prompt_cache_key: isolatedCacheKey,
+            prompt_cache_options: { mode: 'implicit', ttl: '30m' },
+            input: [
+              {
+                role: 'developer',
+                content: [
+                  {
+                    type: 'input_text',
+                    text: systemPrompt,
+                    prompt_cache_breakpoint: { mode: 'explicit' },
+                  },
+                ],
+              },
+              {
+                role: 'user',
+                content: `${userMessageContent}\n\n[JUDGMENT COMPLETION RECOVERY]: Your "fullWrittenJudgment" ended mid-sentence at: "${parsedDecision.fullWrittenJudgment.slice(-220)}". Output ONLY the exact remaining plain-text sentences needed to conclude the written judgment and explicit final Verdict line ("Verdict: ${parsedDecision.verdict === 'GUILTY' ? 'Guilty' : 'Not Guilty'}."), with ZERO repetition.`,
+              },
+            ],
+          });
+          inTok += tailResp.usage?.input_tokens ?? 0;
+          cachedTok += tailResp.usage?.input_tokens_details?.cached_tokens ?? 0;
+          cacheWriteTok += tailResp.usage?.input_tokens_details?.cache_write_tokens ?? 0;
+          outTok += tailResp.usage?.output_tokens ?? 0;
+          const cleanTail = unwrapJudgmentMarkdownPreservingAllWords(tailResp.output_text || '');
+          if (cleanTail) {
+            parsedDecision.fullWrittenJudgment = mergeContinuationWithoutDuplication(
+              parsedDecision.fullWrittenJudgment,
+              cleanTail
+            );
+          }
+        } catch {
+          // Non-fatal: verify structural completion below
         }
-      } catch {
-        // Non-fatal: verify structural completion below
+      }
+
+      if (!isStructurallyCompleteProse(parsedDecision.headlineSummary)) {
+        parsedDecision.headlineSummary = `${parsedDecision.headlineSummary.replace(/[,;:\s]+$/, '')}.`;
+      }
+
+      if (!isStructurallyCompleteProse(parsedDecision.fullWrittenJudgment)) {
+        throw new JudgeServiceUnavailableError(
+          'GPT Judge written judgment remained structurally incomplete after recovery. Judgment paused safely without locking partial output.'
+        );
+      }
+
+      return parsedDecision;
+    } finally {
+      if (inTok > 0 || outTok > 0) {
+        await recordProviderUsage({
+          caseId,
+          provider: 'openai',
+          operation: 'blind_judge_verdict',
+          model,
+          inputTokens: inTok,
+          cachedInputTokens: cachedTok,
+          cacheWriteInputTokens: cacheWriteTok,
+          outputTokens: outTok,
+          estimatedCostUsd: computeJudgeGptCostUsd({
+            model,
+            inputTokens: inTok,
+            cachedTokens: cachedTok,
+            cacheWriteTokens: cacheWriteTok,
+            outputTokens: outTok,
+          }),
+          latencyMs: Date.now() - startMs,
+        });
       }
     }
-
-    if (!isStructurallyCompleteProse(parsedDecision.headlineSummary)) {
-      parsedDecision.headlineSummary = `${parsedDecision.headlineSummary.replace(/[,;:\s]+$/, '')}.`;
-    }
-
-    if (!isStructurallyCompleteProse(parsedDecision.fullWrittenJudgment)) {
-      throw new JudgeServiceUnavailableError(
-        'GPT Judge written judgment remained structurally incomplete after recovery. Judgment paused safely without locking partial output.'
-      );
-    }
-
-    await recordProviderUsage({
-      caseId,
-      provider: 'openai',
-      operation: 'blind_judge_verdict',
-      model,
-      inputTokens: inTok,
-      cachedInputTokens: cachedTok,
-      cacheWriteInputTokens: cacheWriteTok,
-      outputTokens: outTok,
-      estimatedCostUsd: computeJudgeGptCostUsd({
-        model,
-        inputTokens: inTok,
-        cachedTokens: cachedTok,
-        cacheWriteTokens: cacheWriteTok,
-        outputTokens: outTok,
-      }),
-      latencyMs: Date.now() - startMs,
-    });
-
-    return parsedDecision;
   };
 
   let rawDecision: JudgeRawDecision;
