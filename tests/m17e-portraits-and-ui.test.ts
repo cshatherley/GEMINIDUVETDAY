@@ -105,3 +105,108 @@ test('Section C: talking-face video toggle, WebRTC LiveAvatarView, and paid Live
     'Paid LiveAvatar.start call still present in server/domains/voice/live-voice-bridge.ts'
   );
 });
+
+test('Section D1: renderCourtroomV3Layout renders all top-down courtroom zones and swaps (YOU) vs (OPPOSING) cleanly by player role', async () => {
+  const { renderCourtroomV3Layout } = await import('../client/courtroom-v3-ui.js');
+  const esc = (v: string) =>
+    v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const baseChar = {
+    characterId: 'w_1',
+    fullName: 'Dr Priya Raman',
+    titleOrOccupation: 'Digital Forensics Examiner',
+    courtRole: 'NEUTRAL_EXPERT_OR_WITNESS' as const,
+    avatarConfig: {
+      fallbackPortraitUrl: '/portraits/civilian_female_02.jpg',
+    },
+  } as any;
+
+  const defenceHtml = renderCourtroomV3Layout({
+    caseData: {
+      playerRole: 'DEFENCE',
+      opposingRole: 'PROSECUTION',
+      currentStage: 'TRIAL_PROSECUTION_CASE',
+      activeWitnessId: 'w_1',
+      courtTranscript: [],
+    } as any,
+    activeCharacter: baseChar,
+    activeCharacterRoleLabel: 'Expert witness - called by the Crown',
+    judgeName: 'Mr Justice Edmund Harrowgate',
+    latestBenchComment: 'Objection sustained. Please rephrase without leading the witness.',
+    benchStatusLabel: 'CROWN EXAMINING',
+    liveMicActive: false,
+    micMuted: false,
+    currentQuestionHtml: '<div>Active question HTML</div>',
+    actionConsoleHtml: '<div>Action console HTML</div>',
+    transcriptHtml: '<div>Transcript HTML</div>',
+    featuredExhibit: {
+      evidenceId: 'DOC-105',
+      title: 'Audit Export Log',
+      summary: 'UTC timestamped export',
+      exhibitStatus: 'ADMITTED',
+    } as any,
+    pinnedItems: [
+      { id: 'n1', label: 'DOC-105 · Pinned Note', detail: '21:14:58 UTC = 22:14:58 BST', evidenceId: 'DOC-105' },
+    ],
+    nextPreparedQuestion: {
+      questionId: 'q1',
+      text: 'Could anyone with the passcode have opened the preview?',
+      linkedEvidenceId: 'DOC-105',
+      remainingCount: 3,
+    },
+    privateCounts: {
+      notes: 4,
+      interviewQuestions: 5,
+      courtQuestions: 3,
+      exhibits: 9,
+      admittedExhibits: 2,
+    },
+    opponentCounselName: 'Rosalind Ashcombe KC',
+    isOpponentTurn: true,
+    esc,
+  });
+
+  assert.ok(defenceHtml.includes('data-testid="courtroom-v3-judges-bench"'));
+  assert.ok(defenceHtml.includes('data-testid="courtroom-v3-witness-box"'));
+  assert.ok(defenceHtml.includes('data-testid="courtroom-v3-current-question"'));
+  assert.ok(defenceHtml.includes('data-testid="courtroom-v3-exhibits"'));
+  assert.ok(defenceHtml.includes('data-testid="courtroom-v3-transcript"'));
+  assert.ok(defenceHtml.includes('data-testid="courtroom-v3-action-console"'));
+  assert.ok(defenceHtml.includes('PROSECUTION · CROWN COUNSEL (OPPOSING)'));
+  assert.ok(defenceHtml.includes('DEFENCE COUNSEL (YOU)'));
+  assert.ok(defenceHtml.includes('/portraits/civilian_female_02.jpg'));
+  assert.ok(defenceHtml.includes('Point of Order'));
+  assert.ok(defenceHtml.includes('Could anyone with the passcode have opened the preview?'));
+
+  const prosecutionHtml = renderCourtroomV3Layout({
+    caseData: {
+      playerRole: 'PROSECUTION',
+      opposingRole: 'DEFENCE',
+      currentStage: 'TRIAL_PROSECUTION_CASE',
+      activeWitnessId: 'w_1',
+      courtTranscript: [],
+    } as any,
+    activeCharacter: baseChar,
+    activeCharacterRoleLabel: 'Expert witness - called by the Crown',
+    judgeName: 'Mr Justice Edmund Harrowgate',
+    latestBenchComment: 'Proceed, Counsel.',
+    benchStatusLabel: 'CROWN AT PODIUM',
+    liveMicActive: true,
+    micMuted: false,
+    currentQuestionHtml: '<div>Active question HTML</div>',
+    actionConsoleHtml: '<div>Action console HTML</div>',
+    transcriptHtml: '<div>Transcript HTML</div>',
+    featuredExhibit: null,
+    pinnedItems: [],
+    nextPreparedQuestion: null,
+    privateCounts: { notes: 0, interviewQuestions: 0, courtQuestions: 0, exhibits: 6, admittedExhibits: 0 },
+    opponentCounselName: 'Marcus Vance KC',
+    isOpponentTurn: false,
+    esc,
+  });
+
+  assert.ok(prosecutionHtml.includes('PROSECUTION · CROWN COUNSEL (YOU)'));
+  assert.ok(prosecutionHtml.includes('DEFENCE COUNSEL (OPPOSING)'));
+  assert.ok(prosecutionHtml.includes('LIVE MICROPHONE'));
+});
+

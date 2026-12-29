@@ -25,6 +25,7 @@ import {
   highlightSearchTermsHtml,
   searchEntireCaseRecord,
 } from '../src/shared/case-search.js';
+import { renderCourtroomV3Layout } from './courtroom-v3-ui.js';
 import { STAGE_LABELS } from '../src/shared/rules.js';
 import {
   deriveEffectiveTrialState,
@@ -2019,23 +2020,11 @@ function renderSpeakTab(c: CasePublic): string {
       !q.asked
   );
 
-  // Honest Avatar Face Video status pill (`1C.4`)
-  const avatarStatusBadgeHtml = !audioCtrl.avatarVideoEnabled
-    ? `<span class="badge" title="Live face video toggled off — audio-only portrait mode">Portrait + Voice</span>`
-    : !audioCtrl.liveCallOpen
-      ? `<span class="badge">Portrait Ready</span>`
-      : state.avatarVideoState === 'LIVE'
-        ? `<span class="badge badge-admitted" data-testid="avatar-status-pill">● Live Face Video</span>`
-        : state.avatarVideoState === 'MUTED'
-          ? `<span class="badge badge-brass" data-testid="avatar-status-pill">● Face Video (Muted)</span>`
-          : state.avatarVideoState === 'CONNECTING'
-            ? `<span class="badge badge-brass" data-testid="avatar-status-pill">◌ Connecting Face…</span>`
-            : `<span class="badge" data-testid="avatar-status-pill" title="${esc(state.avatarFallbackReason || 'Still portrait active while voice continues live')}">Portrait + Live Voice</span>`;
+  const avatarStatusBadgeHtml = audioCtrl.liveCallOpen
+    ? `<span class="badge badge-admitted" data-testid="avatar-status-pill">● Live Voice Active</span>`
+    : `<span class="badge" data-testid="avatar-status-pill">Portrait &amp; Voice Ready</span>`;
 
-  return `
-    <div>
-      ${renderCourtroomTurnBanner(c)}
-
+  const currentQuestionSectionHtml = `
       ${
         isExam &&
         eff.subPhase !== 'OPPONENT_OPENING_DUE' &&
@@ -2271,7 +2260,9 @@ function renderSpeakTab(c: CasePublic): string {
             `
             : ''
       }
+  `;
 
+  const actionConsoleSectionHtml = `
       ${
         isPrep
           ? `
@@ -2701,10 +2692,12 @@ function renderSpeakTab(c: CasePublic): string {
           }>Ask</button>
         </div>
       </form>
+  `;
 
+  const transcriptSectionHtml = `
       <!-- Verbatim Speaker-Attributed Transcript -->
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin:0.8rem 0 0.45rem;">
-        <h3 style="font-size:1.15rem;">${isPrep ? `Verbatim Interview Record (${relevantTranscript.length})` : `Official Courtroom Transcript (${relevantTranscript.length})`}</h3>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin:${isExam ? '0 0 0.45rem' : '0.8rem 0 0.45rem'};">
+        <h3 style="font-size:${isExam ? '0.96rem' : '1.15rem'};margin:0;">${isPrep ? `Verbatim Interview Record (${relevantTranscript.length})` : `Official Courtroom Transcript (${relevantTranscript.length})`}</h3>
         <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
           <button
             id="btn-copy-full-transcript"
@@ -2767,7 +2760,7 @@ function renderSpeakTab(c: CasePublic): string {
                       </button>
                       ${
                         u.speakerRole === 'PLAYER_COUNSEL' && !c.verdict
-                          ? `<button type="button" class="btn btn-compact" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.7rem;" data-fix-stt="${esc(u.utteranceId)}">Fix STT</button>`
+                          ? `<button type="button" class="btn btn-compact" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.7rem;" data-fix-stt="${esc(u.utteranceId)}">Fix wording</button>`
                           : ''
                       }
                     </span>
@@ -2791,6 +2784,112 @@ function renderSpeakTab(c: CasePublic): string {
                 .join('')
         }
       </div>
+  `;
+
+  if (isExam) {
+    const judgeMember = c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+    const latestJudgeTurn = [...c.courtTranscript]
+      .reverse()
+      .find((u) => u.speakerRole === 'PRESIDING_JUDGE');
+    const latestBenchComment = latestJudgeTurn
+      ? latestJudgeTurn.text
+      : eff.turnOwner === 'OPPOSING_COUNSEL'
+        ? `${oppMember?.fullName || `${oppSideTitle} Counsel`} has the floor for ${eff.examinationLabel}. Listen closely and raise any Objection or Point of Order.`
+        : `${playerSideTitle} Counsel has the floor for ${eff.examinationLabel}. Put your questions clearly to ${activeChar.fullName}.`;
+
+    const benchStatusLabel = audioCtrl.liveCallOpen
+      ? audioCtrl.micMuted
+        ? 'MIC MUTED'
+        : 'LIVE MICROPHONE · LISTENING'
+      : eff.turnOwner === 'OPPOSING_COUNSEL'
+        ? `${oppSideTitle.toUpperCase()} EXAMINING`
+        : `${playerSideTitle.toUpperCase()} AT PODIUM`;
+
+    const lastReferencedEvidenceId =
+      state.shownExhibitInCall ||
+      [...c.courtTranscript]
+        .reverse()
+        .find((u) => u.referencedEvidenceIds.length > 0)?.referencedEvidenceIds[0] ||
+      c.dossier.find((d) => d.exhibitStatus === 'ADMITTED')?.evidenceId ||
+      c.dossier[0]?.evidenceId;
+    const featuredExhibit = lastReferencedEvidenceId
+      ? c.dossier.find((d) => d.evidenceId === lastReferencedEvidenceId) || null
+      : null;
+
+    const pinnedItems = [
+      ...c.notebook.annotations
+        .filter((a) => a.pinnedToBoard)
+        .map((a) => ({
+          id: a.annotationId,
+          label: a.evidenceId ? `${a.evidenceId} · Pinned Note` : 'Pinned Note',
+          detail: a.noteText,
+          evidenceId: a.evidenceId,
+        })),
+      ...c.dossier
+        .filter(
+          (d) =>
+            d.exhibitStatus === 'ADMITTED' &&
+            !c.notebook.annotations.some((a) => a.pinnedToBoard && a.evidenceId === d.evidenceId)
+        )
+        .slice(0, 4)
+        .map((d) => ({
+          id: d.evidenceId,
+          label: `${d.evidenceId} · Admitted`,
+          detail: d.title,
+          evidenceId: d.evidenceId,
+        })),
+    ];
+
+    const allCourtQsForWitness = (c.notebook.witnessQuestions || []).filter(
+      (q) => q.characterId === activeChar.characterId && (q.questionScope || 'INTERVIEW') === 'COURT'
+    );
+    const untickedCourtQs = allCourtQsForWitness.filter((q) => !q.asked);
+    const nextQ = untickedCourtQs[0] || activeWitnessUntickedQs[0] || null;
+    const allWitnessQs = c.notebook.witnessQuestions || [];
+
+    return renderCourtroomV3Layout({
+      caseData: c,
+      activeCharacter: activeChar,
+      activeCharacterRoleLabel: formatCastRoleDisplay(activeChar, c),
+      judgeName: judgeMember?.fullName || 'Presiding Judge',
+      latestBenchComment,
+      benchStatusLabel,
+      liveMicActive: audioCtrl.liveCallOpen,
+      micMuted: audioCtrl.micMuted,
+      currentQuestionHtml: currentQuestionSectionHtml.trim()
+        ? currentQuestionSectionHtml
+        : `<div style="font-size:0.86rem;color:var(--text-secondary);">Ready for ${esc(eff.examinationLabel)} of ${esc(activeChar.fullName)}. Use the Action Console below to proceed.</div>`,
+      actionConsoleHtml: actionConsoleSectionHtml,
+      transcriptHtml: transcriptSectionHtml,
+      featuredExhibit,
+      pinnedItems,
+      nextPreparedQuestion: nextQ
+        ? {
+            questionId: nextQ.questionId,
+            text: nextQ.questionText,
+            linkedEvidenceId: nextQ.linkedEvidenceId,
+            remainingCount: untickedCourtQs.length || activeWitnessUntickedQs.length,
+          }
+        : null,
+      privateCounts: {
+        notes: c.notebook.annotations.length,
+        interviewQuestions: allWitnessQs.filter((q) => (q.questionScope || 'INTERVIEW') === 'INTERVIEW').length,
+        courtQuestions: allWitnessQs.filter((q) => (q.questionScope || 'INTERVIEW') === 'COURT').length,
+        exhibits: c.dossier.length,
+        admittedExhibits: c.dossier.filter((d) => d.exhibitStatus === 'ADMITTED').length,
+      },
+      opponentCounselName: oppMember?.fullName || `${oppSideTitle} Counsel`,
+      isOpponentTurn: eff.turnOwner === 'OPPOSING_COUNSEL',
+      esc,
+    });
+  }
+
+  return `
+    <div>
+      ${renderCourtroomTurnBanner(c)}
+      ${currentQuestionSectionHtml}
+      ${actionConsoleSectionHtml}
+      ${transcriptSectionHtml}
     </div>
   `;
 }
@@ -3291,6 +3390,10 @@ function renderWorkspaceView(): string {
   const backdrop = getActiveSceneBackdrop(c);
   const admittedCount = c.dossier.filter((d) => d.exhibitStatus === 'ADMITTED').length;
 
+  const isCourtroomV3 =
+    state.activeTab === 'SPEAK' &&
+    (c.currentStage === 'TRIAL_PROSECUTION_CASE' || c.currentStage === 'TRIAL_DEFENCE_CASE');
+
   return `
     <div style="display:flex;flex-direction:column;min-height:100dvh;">
       <header class="workspace-header">
@@ -3347,8 +3450,12 @@ function renderWorkspaceView(): string {
           : ''
       }
 
-      <div class="workspace-grid">
-        <!-- Upper Stage Theater (Inline Witness Box + Portrait Fallback) -->
+      <div class="workspace-grid ${isCourtroomV3 ? 'courtroom-v3-active' : ''}">
+        ${
+          isCourtroomV3
+            ? renderSpeakTab(c)
+            : `
+        <!-- Upper Stage Theater (Inline Witness Box + Portrait) -->
         <section
           class="stage-theater ${state.theaterCollapsed ? 'collapsed' : ''}"
           style="background-image:linear-gradient(180deg,rgba(14,11,8,0.55),rgba(14,11,8,0.88)),url('${esc(backdrop)}');"
@@ -3453,6 +3560,8 @@ function renderWorkspaceView(): string {
                   : renderDocketAndVerdictTab(c)
           }
         </main>
+        `
+        }
       </div>
 
       <!-- Mobile Thumb-Zone Bottom Tab Bar -->
@@ -4758,16 +4867,17 @@ function bindDomEvents(): void {
     };
   }
 
-  // Section B (B28): Point of Order button & modal
-  const btnPointOfOrder = document.getElementById('btn-point-of-order');
-  if (btnPointOfOrder) {
-    btnPointOfOrder.onclick = () => {
-      audioCtrl.stopRecordedClip();
-      audioCtrl.playCourtroomSfx('OBJECTION');
-      state.activeModal = 'POINT_OF_ORDER';
-      render();
-    };
-  }
+  // Section B (B28) + Section D1: Point of Order button & modal
+  document
+    .querySelectorAll<HTMLElement>('#btn-point-of-order, [data-open-point-of-order]')
+    .forEach((btn) => {
+      btn.onclick = () => {
+        audioCtrl.stopRecordedClip();
+        audioCtrl.playCourtroomSfx('OBJECTION');
+        state.activeModal = 'POINT_OF_ORDER';
+        render();
+      };
+    });
   const formPointOfOrder = document.getElementById('form-point-of-order') as HTMLFormElement | null;
   if (formPointOfOrder) {
     formPointOfOrder.onsubmit = async (e) => {
