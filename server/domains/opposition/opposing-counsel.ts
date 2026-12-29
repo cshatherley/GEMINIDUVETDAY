@@ -1399,69 +1399,166 @@ export function collectForbiddenUnadmittedMarkers(casePublic: CasePublic): {
   const candidatePhrases: Array<{ phrase: string; sourceEvidenceId: string }> = [];
   const threeWordCandidates: Array<{ phrase: string; sourceEvidenceId: string }> = [];
 
+  const NON_ENTITY_BOUNDARY_WORDS = new Set([
+    'tell',
+    'ask',
+    'call',
+    'send',
+    'wire',
+    'leave',
+    'meet',
+    'keep',
+    'check',
+    'show',
+    'dear',
+    'from',
+    'subject',
+    'date',
+    'time',
+    'total',
+    'page',
+    'item',
+    'booking',
+  ]);
+  const HONORIFIC_PREFIXES = new Set([
+    'mr',
+    'mrs',
+    'ms',
+    'dr',
+    'prof',
+    'sir',
+    'lord',
+    'lady',
+    'inspector',
+    'sgt',
+    'sister',
+    'nurse',
+  ]);
+
   for (const doc of unadmittedDocs) {
-    const fullDocText = `${doc.title}\n${doc.sourceAttribution}\n${doc.summary}\n${doc.pages.map((p) => `${p.heading || ''}\n${p.body}`).join('\n')}`;
+    // CRITICAL (Item 1): Inspect each field and line separately — NEVER concatenate across
+    // separate fields, headings, or line breaks.
+    const separateFieldSegments = [
+      doc.title,
+      doc.sourceAttribution,
+      doc.summary,
+      ...doc.pages.flatMap((p) => [p.heading || '', p.body]),
+    ];
 
-    // 1. Multi-word distinctive proper-noun entities (e.g. "Marcus Hoyle", "Nurse Gable", "Lantern Club", "Kingsway Depot", "Camden Camera Exchange")
-    //    Never single ordinary words, and never generic Title-Case document headings ("Unsigned Letter", "Mobile Carrier", "Cash Deposit Advice").
-    const properMatches =
-      fullDocText.match(/\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3}\b/g) || [];
-    for (const pn of properMatches) {
-      const trimmed = pn.replace(/\s+/g, ' ').trim();
-      const words = trimmed.split(' ');
-      const lowerWords = words.map((w) => w.toLowerCase());
-      if (GENERIC_TITLE_CASE_LEADING_WORDS.has(lowerWords[0]!)) {
-        continue;
-      }
-      const hasDistinctiveNovelProperToken = lowerWords.some(
-        (lw) =>
-          lw.length >= 4 &&
-          !GENERIC_DOC_TITLE_STOPWORDS.has(lw) &&
-          !COMMON_ENGLISH_STOPWORDS.has(lw) &&
-          !provedWordsSet.has(lw)
-      );
-      if (!hasDistinctiveNovelProperToken) {
-        continue;
-      }
-      const lower = trimmed.toLowerCase();
-      if (!provedTextLower.includes(lower)) {
-        candidatePhrases.push({ phrase: trimmed, sourceEvidenceId: doc.evidenceId });
+    for (const rawField of separateFieldSegments) {
+      if (!rawField) continue;
+      for (const singleLine of rawField.split(/[\r\n]+/)) {
+        const line = singleLine.trim();
+        if (!line) continue;
+
+        // 1. Multi-word distinctive proper-noun entities within a single line (horizontal spaces only):
+        //    Extracts 2- to 4-word proper-noun sub-spans (e.g. "Lantern Club" out of
+        //    "Itemised Lantern Club Private Dining Bill", "Marcus Hoyle" out of "Tell Marcus Hoyle",
+        //    "Nurse Gable", "Kingsway Depot") while keeping single ordinary words allowed.
+        const properRunRe =
+          /\b(?:(?:Mr|Mrs|Ms|Dr|Prof|Sir|Lord|Lady|Inspector|Sgt|Sister|Nurse)\.?[ \t]+[A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,})*|[A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,})+)\b/g;
+        const properRuns = line.match(properRunRe) || [];
+        for (const rawRun of properRuns) {
+          const runWords = rawRun.trim().split(/[ \t]+/);
+          const maxWin = Math.min(4, runWords.length);
+          for (let winLen = 2; winLen <= maxWin; winLen++) {
+            for (let start = 0; start + winLen <= runWords.length; start++) {
+              const subWords = runWords.slice(start, start + winLen);
+              const lowerWords = subWords.map((w) => w.replace(/\.$/, '').toLowerCase());
+              const firstLw = lowerWords[0]!;
+              const lastLw = lowerWords[lowerWords.length - 1]!;
+
+              if (
+                !HONORIFIC_PREFIXES.has(firstLw) &&
+                (GENERIC_TITLE_CASE_LEADING_WORDS.has(firstLw) ||
+                  GENERIC_DOC_TITLE_STOPWORDS.has(firstLw) ||
+                  COMMON_ENGLISH_STOPWORDS.has(firstLw) ||
+                  NON_ENTITY_BOUNDARY_WORDS.has(firstLw))
+              ) {
+                continue;
+              }
+              if (
+                GENERIC_TITLE_CASE_LEADING_WORDS.has(lastLw) ||
+                GENERIC_DOC_TITLE_STOPWORDS.has(lastLw) ||
+                COMMON_ENGLISH_STOPWORDS.has(lastLw) ||
+                NON_ENTITY_BOUNDARY_WORDS.has(lastLw)
+              ) {
+                continue;
+              }
+
+              const hasDistinctiveNovelProperToken = lowerWords.some(
+                (lw) =>
+                  lw.length >= 4 &&
+                  !HONORIFIC_PREFIXES.has(lw) &&
+                  !GENERIC_DOC_TITLE_STOPWORDS.has(lw) &&
+                  !GENERIC_TITLE_CASE_LEADING_WORDS.has(lw) &&
+                  !COMMON_ENGLISH_STOPWORDS.has(lw) &&
+                  !NON_ENTITY_BOUNDARY_WORDS.has(lw) &&
+                  !provedWordsSet.has(lw)
+              );
+              if (!hasDistinctiveNovelProperToken) {
+                continue;
+              }
+
+              const phrase = subWords.join(' ');
+              const lower = phrase.toLowerCase();
+              if (!provedTextLower.includes(lower)) {
+                candidatePhrases.push({ phrase, sourceEvidenceId: doc.evidenceId });
+              }
+            }
+          }
+        }
+
+        // 2. Quoted numeric/alphanumeric codes inside unadmitted documents (e.g. "142", '142')
+        const quotedCodes = line.match(/["']([A-Za-z0-9#-]{2,12})["']/g) || [];
+        for (const qc of quotedCodes) {
+          const inner = qc.slice(1, -1);
+          if (!/\d/.test(inner)) continue;
+          const qcl = qc.toLowerCase();
+          if (!provedTextLower.includes(qcl)) {
+            candidatePhrases.push({ phrase: qc, sourceEvidenceId: doc.evidenceId });
+          }
+        }
       }
     }
 
-    // 2. Quoted numeric/alphanumeric codes inside unadmitted documents (e.g. "142", '142')
-    const quotedCodes = fullDocText.match(/["']([A-Za-z0-9#-]{2,12})["']/g) || [];
-    for (const qc of quotedCodes) {
-      const inner = qc.slice(1, -1);
-      if (!/\d/.test(inner)) continue;
-      const qcl = qc.toLowerCase();
-      if (!provedTextLower.includes(qcl)) {
-        candidatePhrases.push({ phrase: qc, sourceEvidenceId: doc.evidenceId });
-      }
-    }
-
-    // 3. Distinctive 3-word content phrases/quotes from unadmitted body/summary (e.g. "burn the harbour", "manifest before dawn")
-    const bodyText = `${doc.summary} ${doc.pages.map((p) => p.body).join(' ')}`
-      .toLowerCase()
-      .replace(/[^a-z0-9£\s]+/g, ' ');
-    const tokens = bodyText.split(/\s+/).filter((t) => t.length >= 2);
-    for (let i = 0; i + 2 < tokens.length; i++) {
-      const triTokens = [tokens[i]!, tokens[i + 1]!, tokens[i + 2]!];
-      const contentTokens = triTokens.filter(
-        (w) =>
-          w.length >= 4 &&
-          !COMMON_ENGLISH_STOPWORDS.has(w) &&
-          !GENERIC_DOC_TITLE_STOPWORDS.has(w) &&
-          !/^\d+$/.test(w)
-      );
-      if (contentTokens.length < 2) continue;
-      const novelContentCount = contentTokens.filter((w) => !provedWordsSet.has(w)).length;
-      if (novelContentCount < 2 && !(contentTokens.length === 3 && novelContentCount >= 1)) {
-        continue;
-      }
-      const tri = triTokens.join(' ');
-      if (!provedTextLower.includes(tri)) {
-        threeWordCandidates.push({ phrase: tri, sourceEvidenceId: doc.evidenceId });
+    // 3. Distinctive 3- and 4-word content phrases/quotes within individual unadmitted clauses
+    //    (never joining summary to page bodies or crossing sentence/line boundaries)
+    const proseFields = [doc.summary, ...doc.pages.map((p) => p.body)];
+    for (const pf of proseFields) {
+      if (!pf) continue;
+      for (const rawClause of pf.split(/[.!?;:\r\n]+/)) {
+        const cleanedClause = rawClause
+          .toLowerCase()
+          .replace(/[^a-z0-9£\s]+/g, ' ');
+        const tokens = cleanedClause.split(/\s+/).filter((t) => t.length >= 2);
+        for (const spanLen of [3, 4] as const) {
+          for (let i = 0; i + spanLen <= tokens.length; i++) {
+            const spanTokens = tokens.slice(i, i + spanLen);
+            const contentTokens = spanTokens.filter(
+              (w) =>
+                w.length >= 4 &&
+                !COMMON_ENGLISH_STOPWORDS.has(w) &&
+                !GENERIC_DOC_TITLE_STOPWORDS.has(w) &&
+                !/^\d+$/.test(w)
+            );
+            if (contentTokens.length < 2) continue;
+            const novelContentCount = contentTokens.filter((w) => !provedWordsSet.has(w)).length;
+            if (spanLen === 4) {
+              // Only emit 4-word windows when intermediary stopwords bridged two novel content words
+              if (novelContentCount < 2) continue;
+            } else if (
+              novelContentCount < 2 &&
+              !(contentTokens.length === 3 && novelContentCount >= 1)
+            ) {
+              continue;
+            }
+            const phrase = spanTokens.join(' ');
+            if (!provedTextLower.includes(phrase)) {
+              threeWordCandidates.push({ phrase, sourceEvidenceId: doc.evidenceId });
+            }
+          }
+        }
       }
     }
   }

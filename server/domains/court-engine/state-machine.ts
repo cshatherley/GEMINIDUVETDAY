@@ -170,10 +170,105 @@ export function isPermissibleSttCorrection(original: string, corrected: string):
 }
 
 /**
- * A7: Tight mishearing-only guard applied EXCLUSIVELY after Opposing Counsel has already
- * delivered their reply speech. Permits genuine ASR fixes (names, figures, homophones)
- * while rejecting added rebuttal sentences or substantive clause rewrites.
+ * A7 (with Round 3 fixed ceilings): Tight mishearing-only guard applied EXCLUSIVELY after
+ * Opposing Counsel has already delivered their reply speech. Permits genuine ASR fixes
+ * (names, figures, homophones — including several separate fixes across a long speech)
+ * while enforcing fixed ceilings that NEVER grow with speech length:
+ * - No added sentences (`corrSentenceCount <= origSentenceCount`)
+ * - Character delta `<= min(45, max(12, ceil(len * 0.12)))`
+ * - Net word-count delta `<= min(3, max(2, ceil(words * 0.08)))` (at most 3 extra/fewer words overall)
+ * - Consecutive changed-word run `<= 4` words in a row (bridging lone 1-word function-word coincidences)
+ * - Total word-level Levenshtein edit distance `<= min(12, max(2, floor(words * 0.15)))`
  */
+const POST_REPLY_FUNCTION_STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'as',
+  'at',
+  'by',
+  'for',
+  'from',
+  'in',
+  'into',
+  'is',
+  'it',
+  'of',
+  'on',
+  'or',
+  'that',
+  'the',
+  'to',
+  'was',
+  'were',
+  'with',
+]);
+
+function computeMaxConsecutiveChangedWordRun(origWords: string[], corrWords: string[]): number {
+  const m = origWords.length;
+  const n = corrWords.length;
+  const lcs: Int32Array[] = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (origWords[i] === corrWords[j]) {
+        lcs[i]![j] = lcs[i + 1]![j + 1]! + 1;
+      } else {
+        const down = lcs[i + 1]![j]!;
+        const right = lcs[i]![j + 1]!;
+        lcs[i]![j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  // Collect matched (origIdx, corrIdx) pairs along the LCS alignment
+  const anchors: Array<{ i: number; j: number; word: string }> = [];
+  let ci = 0;
+  let cj = 0;
+  while (ci < m && cj < n) {
+    if (origWords[ci] === corrWords[cj]) {
+      anchors.push({ i: ci, j: cj, word: origWords[ci]! });
+      ci += 1;
+      cj += 1;
+    } else if (lcs[ci + 1]![cj]! >= lcs[ci]![cj + 1]!) {
+      ci += 1;
+    } else {
+      cj += 1;
+    }
+  }
+
+  // Drop isolated single function-word anchors ("the", "to", "that", etc.) when flanked by
+  // mismatch gaps on BOTH sides so a swapped sentence cannot split a rewrite across "the"/"that".
+  const filteredAnchors: Array<{ i: number; j: number }> = [];
+  for (let k = 0; k < anchors.length; k++) {
+    const curr = anchors[k]!;
+    if (POST_REPLY_FUNCTION_STOPWORDS.has(curr.word)) {
+      const prevI = k === 0 ? -1 : anchors[k - 1]!.i;
+      const prevJ = k === 0 ? -1 : anchors[k - 1]!.j;
+      const nextI = k === anchors.length - 1 ? m : anchors[k + 1]!.i;
+      const nextJ = k === anchors.length - 1 ? n : anchors[k + 1]!.j;
+      const gapBefore = Math.max(curr.i - prevI - 1, curr.j - prevJ - 1);
+      const gapAfter = Math.max(nextI - curr.i - 1, nextJ - curr.j - 1);
+      if (gapBefore > 0 && gapAfter > 0) {
+        continue;
+      }
+    }
+    filteredAnchors.push({ i: curr.i, j: curr.j });
+  }
+
+  let maxRun = 0;
+  let prevOrig = -1;
+  let prevCorr = -1;
+  for (const a of filteredAnchors) {
+    const run = Math.max(a.i - prevOrig - 1, a.j - prevCorr - 1);
+    if (run > maxRun) maxRun = run;
+    prevOrig = a.i;
+    prevCorr = a.j;
+  }
+  const tailRun = Math.max(m - prevOrig - 1, n - prevCorr - 1);
+  if (tailRun > maxRun) maxRun = tailRun;
+  return maxRun;
+}
+
 function isPermissiblePostReplyMishearingCorrection(
   original: string,
   corrected: string
@@ -186,13 +281,15 @@ function isPermissiblePostReplyMishearingCorrection(
   if (origClean === corrClean) return { allowed: true };
 
   // 1. Block appending new sentences after hearing opposing counsel's reply
-  const countSentences = (s: string) =>
+  const splitSentences = (s: string) =>
     s
       .split(/(?<=[.!?])\s+/)
       .map((part) => part.trim())
-      .filter((part) => /[a-zA-Z0-9]/.test(part)).length;
-  const origSentenceCount = Math.max(1, countSentences(origClean));
-  const corrSentenceCount = countSentences(corrClean);
+      .filter((part) => /[a-zA-Z0-9]/.test(part));
+  const origSentences = splitSentences(origClean);
+  const corrSentences = splitSentences(corrClean);
+  const origSentenceCount = Math.max(1, origSentences.length);
+  const corrSentenceCount = corrSentences.length;
   if (corrSentenceCount > origSentenceCount) {
     return {
       allowed: false,
@@ -201,8 +298,8 @@ function isPermissiblePostReplyMishearingCorrection(
     };
   }
 
-  // 2. Tight character & word-count delta guard (<=12% chars / 12 chars, <=8% word count / 2 words)
-  const maxCharDelta = Math.max(12, Math.ceil(origClean.length * 0.12));
+  // 2. Fixed-ceiling character & net word-count delta guard (never grows unboundedly with speech length)
+  const maxCharDelta = Math.min(45, Math.max(12, Math.ceil(origClean.length * 0.12)));
   if (Math.abs(corrClean.length - origClean.length) > maxCharDelta) {
     return {
       allowed: false,
@@ -222,16 +319,26 @@ function isPermissiblePostReplyMishearingCorrection(
   const corrWords = tokenize(corrClean);
   if (origWords.length === 0) return { allowed: false };
 
-  const maxWordCountDelta = Math.max(2, Math.ceil(origWords.length * 0.08));
+  const maxWordCountDelta = Math.min(3, Math.max(2, Math.ceil(origWords.length * 0.08)));
   if (Math.abs(corrWords.length - origWords.length) > maxWordCountDelta) {
     return {
       allowed: false,
       reason:
-        'Post-reply edit adds or removes too many words. Only speech-recognition mishearing corrections are permitted.',
+        'Post-reply edit adds or removes more than 3 words. Only speech-recognition mishearing corrections are permitted.',
     };
   }
 
-  // 3. Word-level Levenshtein edit distance (in-order): <=15% of words (minimum 2 tokens) may change
+  // 3. Consecutive changed-word ceiling: at most 4 changed words in a row
+  const maxConsecutiveChanged = computeMaxConsecutiveChangedWordRun(origWords, corrWords);
+  if (maxConsecutiveChanged > 4) {
+    return {
+      allowed: false,
+      reason:
+        'Post-reply edit rewrites more than 4 consecutive words. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  // 4. Word-level Levenshtein edit distance (in-order) with fixed ceiling of 12 total word edits
   const m = origWords.length;
   const n = corrWords.length;
   const dp = new Array<number>(n + 1);
@@ -247,7 +354,7 @@ function isPermissiblePostReplyMishearingCorrection(
     }
   }
   const wordEditDistance = dp[n]!;
-  const maxAllowedWordEdits = Math.max(2, Math.floor(origWords.length * 0.15));
+  const maxAllowedWordEdits = Math.min(12, Math.max(2, Math.floor(origWords.length * 0.15)));
   if (wordEditDistance > maxAllowedWordEdits) {
     return {
       allowed: false,
