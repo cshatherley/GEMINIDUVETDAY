@@ -616,91 +616,9 @@ export function attachLiveVoiceWebSocketServer(params: {
       }, 1700);
     };
 
-    // Start TalkingAvatar asynchronously if requested & configured
+    // Section C1 (#22): Talking-face video has been removed completely — never start or bill TalkingAvatar.
     async function startAvatarIfConfigured(): Promise<void> {
-      const avatarKey = getProviderKey('TALKINGAVATAR_API_KEY');
-      if (!wantAvatarVideo || !avatarKey) {
-        sendClient({
-          type: 'avatar_fallback',
-          reason: !wantAvatarVideo ? 'video_disabled_by_user' : 'avatar_key_unconfigured',
-          fallbackPortraitUrl: profile!.avatarConfig.fallbackPortraitUrl,
-        });
-        return;
-      }
-
-      const avStart = Date.now();
-      try {
-        const av = await LiveAvatar.start({
-          apiKey: avatarKey,
-          avatar: profile!.avatarConfig.avatarId,
-          sampleRate: 24000,
-          timeoutMs: 18_000,
-        });
-
-        if (closed) {
-          av.close();
-          return;
-        }
-
-        liveAvatar = av;
-        sessionRecord.liveAvatar = av;
-        sessionRecord.avatarStartedAtMs = Date.now();
-
-        av.on('speechStarted', () => {
-          sendClient({
-            type: 'avatar_speech_started',
-            latencyFromInputMs: Math.max(0, Date.now() - lastSpeechInputAtMs),
-          });
-        });
-
-        av.on('speechEnded', () => {
-          modelCurrentlySpeaking = false;
-          sendClient({ type: 'avatar_speech_ended' });
-        });
-
-        av.on('close', (code, reason) => {
-          liveAvatar = null;
-          sessionRecord.liveAvatar = null;
-          sessionRecord.avatarViewConnected = false;
-          if (!closed) {
-            sendClient({
-              type: 'avatar_fallback',
-              reason: `avatar_closed_${code}:${reason || 'fallback_to_portrait'}`,
-              fallbackPortraitUrl: profile!.avatarConfig.fallbackPortraitUrl,
-            });
-          }
-        });
-
-        maxAvatarTimer = setTimeout(() => {
-          if (liveAvatar && !liveAvatar.closed) {
-            liveAvatar.close();
-            liveAvatar = null;
-            sessionRecord.liveAvatar = null;
-            sessionRecord.avatarViewConnected = false;
-            sendClient({
-              type: 'avatar_fallback',
-              reason: 'avatar_session_budget_cap_reached',
-              fallbackPortraitUrl: profile!.avatarConfig.fallbackPortraitUrl,
-            });
-          }
-        }, SERVER_CONFIG.limits.maxAvatarMinutesPerSession * 60_000);
-
-        sendClient({
-          type: 'avatar_ready',
-          voiceSessionId,
-          avatarId: profile!.avatarConfig.avatarId,
-          width: av.width,
-          height: av.height,
-          startupLatencyMs: Date.now() - avStart,
-          endpoint: `/api/avatar/${voiceSessionId}`,
-        });
-      } catch (err) {
-        sendClient({
-          type: 'avatar_fallback',
-          reason: err instanceof Error ? err.message : 'avatar_start_failed',
-          fallbackPortraitUrl: profile!.avatarConfig.fallbackPortraitUrl,
-        });
-      }
+      return;
     }
 
     // Route to Fish Live 3 + Claude Full-Duplex Bridge when selectedEngine === 'FISH_CLAUDE'

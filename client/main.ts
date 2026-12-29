@@ -2384,26 +2384,13 @@ function renderSpeakTab(c: CasePublic): string {
                   }</span>`
                 : ''
             }
-            ${avatarStatusBadgeHtml}
             ${
               state.devAuthorized && state.lastAudioLatencyMs !== null
                 ? `<span class="badge" title="Measured turnaround from speech end to first witness audio packet">Reply ${state.lastAudioLatencyMs}ms</span>`
                 : ''
             }
           </div>
-          <label style="font-size:0.8rem;display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;">
-            <input id="chk-avatar-video" type="checkbox" ${audioCtrl.avatarVideoEnabled ? 'checked' : ''} />
-            <span>Enable Face Video</span>
-          </label>
         </div>
-
-        ${
-          audioCtrl.liveCallOpen && state.avatarVideoState === 'FALLBACK' && state.avatarFallbackReason
-            ? `<div style="font-size:0.75rem;color:var(--text-muted);margin-top:0.25rem;">
-                Portrait mode active (${esc(state.avatarFallbackReason)}) — two-way voice is live.
-               </div>`
-            : ''
-        }
 
         ${
           state.devAuthorized
@@ -3390,13 +3377,6 @@ function renderWorkspaceView(): string {
               />
             </div>
 
-            <div
-              id="talking-avatar-mount"
-              data-avatar-char="${esc(char.characterId)}"
-              class="avatar-video-mount"
-              style="display:${state.avatarVideoState === 'LIVE' || state.avatarVideoState === 'MUTED' ? 'block' : 'none'};"
-            ></div>
-
             <div class="live-caption-strip">
               ${(() => {
                 const isPrepStage =
@@ -3450,7 +3430,7 @@ function renderWorkspaceView(): string {
 
           <div class="theater-mini-bar">
             <span style="font-size:0.8rem;color:var(--text-secondary);">
-              ${esc(char.fullName)} ${state.avatarVideoState === 'LIVE' ? '· Live Video' : '· Portrait View'}
+              ${esc(char.fullName)} · ${esc(char.titleOrOccupation)}
             </span>
             <div style="display:flex;gap:0.4rem;">
               ${

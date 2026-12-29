@@ -13,7 +13,6 @@
  *   and obeys individual Voice, Ambience, and Quiet Mode controls.
  */
 
-import { LiveAvatarView } from '@talkingavatar/sdk/live';
 import {
   getSavedEngineMode,
   getSavedPasscode,
@@ -194,7 +193,7 @@ export class CourtAudioAndAvatarController {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micProcessor: ScriptProcessorNode | null = null;
   private micZeroGain: GainNode | null = null;
-  private avatarView: LiveAvatarView | null = null;
+  private avatarView: { disconnect: () => void; unmute: () => void } | null = null;
   private activeAvatarContainerEl: HTMLElement | null = null;
   private activeStatusCallback: ((state: string, detail?: string) => void) | null = null;
   private activeLevelCallback: ((level: number) => void) | null = null;
@@ -224,7 +223,7 @@ export class CourtAudioAndAvatarController {
   public pushToTalkMode = false;
   public pushToTalkHeld = false;
   public liveCallOpen = false;
-  public avatarVideoEnabled = true;
+  public avatarVideoEnabled = false;
 
   public ensureAudioUnlocked(): AudioContext {
     if (!this.audioCtx) {
@@ -983,103 +982,8 @@ export class CourtAudioAndAvatarController {
               : 'Listening — live two-way voice active'
           );
         } else if (type === 'avatar_ready') {
-          const endpoint = String(msg.endpoint || '');
-          if (endpoint && this.avatarVideoEnabled) {
-            params.onAvatarVideoState('CONNECTING', 'Connecting live witness video…');
-            const liveMountEl =
-              params.getAvatarContainerEl?.() ||
-              document.getElementById('talking-avatar-mount') ||
-              params.avatarContainerEl;
-            if (!liveMountEl) {
-              params.onAvatarVideoState(
-                'FALLBACK',
-                'Portrait + Live Voice (Video viewport collapsed)'
-              );
-              return;
-            }
-            this.activeAvatarContainerEl = liveMountEl;
-            liveMountEl.innerHTML = '';
-
-            if (this.avatarConnectWatchdog) clearTimeout(this.avatarConnectWatchdog);
-            this.avatarConnectWatchdog = setTimeout(() => {
-              this.avatarConnectWatchdog = null;
-              if (this.ws !== socket) return;
-              if (this.avatarView) {
-                try {
-                  this.avatarView.disconnect();
-                } catch {
-                  // ignore
-                }
-                this.avatarView = null;
-              }
-              params.onAvatarVideoState(
-                'FALLBACK',
-                'Live face video timed out on this network — using Portrait + Live Voice'
-              );
-            }, 12_000);
-
-            this.avatarView = new LiveAvatarView({
-              container: liveMountEl,
-              endpoint: async (body) => {
-                const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-                if (tok) headers['X-Court-Session'] = tok;
-                if (pc) headers['X-Court-Passcode'] = pc;
-                const r = await fetch(endpoint, {
-                  method: 'POST',
-                  headers,
-                  body: JSON.stringify(body),
-                });
-                if (!r.ok) throw new Error(`Avatar signaling HTTP ${r.status}`);
-                return await r.json();
-              },
-              onStatus: (st) => {
-                if (this.ws !== socket) return;
-                if (st === 'live') {
-                  if (this.avatarConnectWatchdog) {
-                    clearTimeout(this.avatarConnectWatchdog);
-                    this.avatarConnectWatchdog = null;
-                  }
-                  this.notifyServerPlaybackState(false);
-                  if (socket.readyState === WebSocket.OPEN) {
-                    socket.send(JSON.stringify({ type: 'avatar_view_connected' }));
-                  }
-                  params.onAvatarVideoState('LIVE');
-                } else if (st === 'muted') {
-                  if (this.avatarConnectWatchdog) {
-                    clearTimeout(this.avatarConnectWatchdog);
-                    this.avatarConnectWatchdog = null;
-                  }
-                  params.onAvatarVideoState('MUTED', 'Tap Unmute Video Sound');
-                } else if (st === 'closed') {
-                  if (this.avatarConnectWatchdog) {
-                    clearTimeout(this.avatarConnectWatchdog);
-                    this.avatarConnectWatchdog = null;
-                  }
-                  params.onAvatarVideoState(
-                    'FALLBACK',
-                    'Portrait + Live Voice (Avatar video closed)'
-                  );
-                }
-              },
-              onError: (err) => {
-                if (this.ws !== socket) return;
-                if (this.avatarConnectWatchdog) {
-                  clearTimeout(this.avatarConnectWatchdog);
-                  this.avatarConnectWatchdog = null;
-                }
-                params.onAvatarVideoState(
-                  'FALLBACK',
-                  err instanceof Error
-                    ? `Portrait + Live Voice (${err.message})`
-                    : 'Portrait + Live Voice'
-                );
-              },
-            });
-            if (typeof msg.startupLatencyMs === 'number') {
-              params.onLatencyMeasured('AVATAR', msg.startupLatencyMs);
-            }
-            this.avatarView.connect();
-          }
+          // Section C1 (#22): Talking-face video has been removed completely — always use crisp portraits + live voice.
+          params.onAvatarVideoState('FALLBACK');
         } else if (type === 'avatar_fallback') {
           if (this.avatarConnectWatchdog) {
             clearTimeout(this.avatarConnectWatchdog);
