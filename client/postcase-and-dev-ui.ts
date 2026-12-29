@@ -10,11 +10,16 @@
  */
 
 import type {
+  AdminRuntimeSettingsPublic,
   DeveloperCaseInspectionBundle,
   TestimonyAuditClassification,
   UsageBucketBreakdown,
 } from '../src/shared/dev-types.js';
-import type { CasePublic, PostVerdictRevealPublic } from '../src/shared/types.js';
+import type {
+  CasePublic,
+  PostVerdictRevealPublic,
+  ThinkingProvider,
+} from '../src/shared/types.js';
 import type { SessionUsageSummaryPublic, VaultRotationStatusPublic } from './api-client.js';
 
 function esc(s: string | number | undefined | null): string {
@@ -535,6 +540,28 @@ export function renderPersistentDeveloperDebugPanel(params: {
                       )
                       .join('')}
                   </div>
+
+                  ${
+                    inspection.savedJudgeDeliberationInput
+                      ? `<div style="margin-top:0.7rem;padding:0.6rem;background:hsla(220,24%,14%,0.92);border:1px solid hsla(156,55%,48%,0.45);border-radius:var(--radius-sm);" data-testid="dev-saved-judge-input">
+                          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.35rem;margin-bottom:0.35rem;">
+                            <div style="font-family:var(--font-mono);font-size:0.72rem;color:hsl(156,65%,75%);">
+                              EXACT SAVED JUDGE DELIBERATION INPUT (#42 · ${esc(inspection.savedJudgeDeliberationInput.model)})
+                            </div>
+                            <span class="badge ${inspection.savedJudgeDeliberationInput.verificationPassed ? 'badge-admitted' : 'badge-dev-bug'}">
+                              ${inspection.savedJudgeDeliberationInput.verificationPassed ? 'CLOSED RECORD VERIFIED ✓' : 'VERIFICATION FAILED ✗'}
+                            </span>
+                          </div>
+                          <div style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-secondary);margin-bottom:0.4rem;">
+                            SHA-256: ${esc(inspection.savedJudgeDeliberationInput.inputRecordHash)} · Captured: ${esc(inspection.savedJudgeDeliberationInput.capturedAt)}
+                          </div>
+                          <details>
+                            <summary style="cursor:pointer;font-family:var(--font-mono);font-size:0.74rem;color:hsl(202,88%,76%);">Inspect Exact User Payload &amp; System Prompt Sent to Blind Judge</summary>
+                            <pre style="margin-top:0.4rem;max-height:240px;overflow:auto;padding:0.5rem;background:rgba(0,0,0,0.45);border-radius:4px;font-size:0.7rem;white-space:pre-wrap;">${esc(inspection.savedJudgeDeliberationInput.exactUserPayloadJson)}</pre>
+                          </details>
+                        </div>`
+                      : ''
+                  }
                 `
                 : activeSubTab === 'WITNESSES'
                   ? (() => {
@@ -548,7 +575,13 @@ export function renderPersistentDeveloperDebugPanel(params: {
                             .map(
                               (w) => `
                             <button type="button" class="dev-subtab-btn ${w.characterId === activeW.characterId ? 'active' : ''}" data-dev-witness="${esc(w.characterId)}">
-                              ${esc(w.fullName)} (${esc(w.courtRole.replace('_WITNESS', ''))})
+                              ${esc(w.fullName)} (${esc(
+                                w.courtRole === 'NEUTRAL_EXPERT_OR_WITNESS'
+                                  ? 'Expert'
+                                  : w.courtRole === 'CLIENT_ACCUSED'
+                                    ? 'Accused'
+                                    : w.courtRole.replace('_WITNESS', '')
+                              )})
                             </button>
                           `
                             )
@@ -808,92 +841,168 @@ export function renderVaultAndDevSettingsBlock(params: {
   vaultStatus: VaultRotationStatusPublic | null;
   usage: SessionUsageSummaryPublic | null;
   lastKeyVerifyReport: Record<string, { ok: boolean; detail: string }> | null;
+  adminSettings?: AdminRuntimeSettingsPublic | null;
+  currentCaseProvider?: ThinkingProvider | null;
 }): string {
-  const { devAuthorized, devPanelVisible, vaultStatus, usage, lastKeyVerifyReport } = params;
+  const {
+    devAuthorized,
+    devPanelVisible,
+    vaultStatus,
+    usage,
+    lastKeyVerifyReport,
+    adminSettings,
+    currentCaseProvider,
+  } = params;
   const sinceCost = usage?.sinceBaselineCostUsd ?? usage?.totalEstimatedCostUsd ?? 0;
   const sinceCalls = usage?.sinceBaselineCallCount ?? usage?.callCount ?? 0;
+  const activeDefaultProvider: ThinkingProvider =
+    adminSettings?.defaultThinkingProvider || 'CLAUDE';
+  const dailyLimitUsd = adminSettings?.dailySpendLimitUsd ?? 12;
+  const todaySpendUsd = adminSettings?.todaySpendUsd ?? 0;
 
   return `
-    <!-- 1. API Key Rotation & Accurate Spend Tracking Vault -->
-    <div style="margin-top:0.9rem;padding-top:0.85rem;border-top:1px solid var(--border-subtle);">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.35rem;margin-bottom:0.35rem;">
-        <h3 style="font-size:1.12rem;">Rotate API Keys &amp; Spend Counter</h3>
-        <span class="badge badge-brass">$${sinceCost.toFixed(4)} (${sinceCalls} calls)</span>
+    ${
+      devAuthorized
+        ? `
+      <!-- 0. Admin-Only Thinking Provider (CLAUDE vs GPT) & Daily Spending Limit -->
+      <div style="margin-top:0.9rem;padding-top:0.85rem;border-top:1px solid var(--border-subtle);" data-testid="admin-thinking-provider-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.35rem;margin-bottom:0.35rem;">
+          <h3 style="font-size:1.12rem;">Admin AI Thinking Provider &amp; Daily Limit</h3>
+          <span class="badge badge-admitted">ADMIN · ${esc(activeDefaultProvider)}</span>
+        </div>
+        <p style="font-size:0.8rem;color:var(--text-secondary);margin:0 0 0.5rem;">
+          Controls all thinking (witnesses, opposing counsel, blind judge, mentor, referee, case creation &amp; debrief) for newly started briefs. Fish Live 3 voices stay unchanged. Every case stays permanently on the provider it started with${
+            currentCaseProvider
+              ? ` (current brief locked to <strong>${esc(currentCaseProvider)}</strong>)`
+              : ''
+          }.
+        </p>
+
+        <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-bottom:0.65rem;" role="group" aria-label="Admin Thinking Provider">
+          <button
+            type="button"
+            class="role-chip ${activeDefaultProvider === 'GPT' ? 'active' : ''}"
+            data-admin-provider-pick="GPT"
+            style="flex:1;justify-content:center;"
+          >
+            GPT (${esc(adminSettings?.modelsByProvider.GPT.strongModel || 'gpt-6.2-sol')} + ${esc(adminSettings?.modelsByProvider.GPT.fastWitnessModel || 'gpt-6.1-terra')})
+          </button>
+          <button
+            type="button"
+            class="role-chip ${activeDefaultProvider === 'CLAUDE' ? 'active' : ''}"
+            data-admin-provider-pick="CLAUDE"
+            style="flex:1;justify-content:center;"
+          >
+            Claude (${esc(adminSettings?.modelsByProvider.CLAUDE.strongModel || 'claude-sonnet-5-6')} + ${esc(adminSettings?.modelsByProvider.CLAUDE.fastWitnessModel || 'claude-haiku-5-5')})
+          </button>
+        </div>
+
+        <form id="form-admin-daily-limit" style="display:flex;align-items:flex-end;gap:0.45rem;flex-wrap:wrap;padding:0.55rem;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
+          <div style="flex:1;min-width:160px;">
+            <label for="input-admin-daily-limit" style="display:block;font-family:var(--font-mono);font-size:0.72rem;margin-bottom:0.2rem;">
+              DAILY SPEND LIMIT (USD/DAY UTC) · Today: $${todaySpendUsd.toFixed(4)} / $${dailyLimitUsd.toFixed(2)}
+            </label>
+            <input
+              id="input-admin-daily-limit"
+              type="number"
+              step="0.5"
+              min="0.5"
+              max="500"
+              value="${dailyLimitUsd.toFixed(2)}"
+              class="input-field"
+            />
+          </div>
+          <button class="btn btn-brass btn-compact" type="submit">Save Daily Cap</button>
+        </form>
       </div>
-      <p style="font-size:0.8rem;color:var(--text-secondary);margin:0 0 0.55rem;">
-        Encrypted at rest with AES-256-GCM in Firestore (never logged or returned to browsers). Leave any field blank to keep its existing key unchanged.
-      </p>
 
-      ${
-        vaultStatus?.spendBaselineStartedAt
-          ? `<div style="font-family:var(--font-mono);font-size:0.72rem;color:var(--accent-brass-strong);margin-bottom:0.5rem;">
-              Active spend baseline since: ${esc(new Date(vaultStatus.spendBaselineStartedAt).toLocaleString())}
-             </div>`
-          : ''
-      }
+      <!-- 1. API Key Rotation & Accurate Spend Tracking Vault (Admin Only) -->
+      <div style="margin-top:0.9rem;padding-top:0.85rem;border-top:1px solid var(--border-subtle);">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.35rem;margin-bottom:0.35rem;">
+          <h3 style="font-size:1.12rem;">Rotate Dedicated Game API Keys &amp; Spend Counter</h3>
+          <span class="badge badge-brass">$${sinceCost.toFixed(4)} (${sinceCalls} calls)</span>
+        </div>
+        <p style="font-size:0.8rem;color:var(--text-secondary);margin:0 0 0.55rem;">
+          Encrypted at rest with AES-256-GCM in Firestore (never logged or returned to browsers). Leave any field blank to keep its existing key unchanged.
+        </p>
 
-      ${
-        lastKeyVerifyReport && Object.keys(lastKeyVerifyReport).length > 0
-          ? `<div style="margin-bottom:0.6rem;padding:0.5rem;background:var(--bg-elevated);border:1px solid var(--border-strong);border-radius:var(--radius-sm);font-size:0.8rem;">
-              ${Object.entries(lastKeyVerifyReport)
-                .map(
-                  ([k, r]) =>
-                    `<div style="display:flex;justify-content:space-between;gap:0.4rem;"><strong>${esc(k)}</strong><span style="color:${r.ok ? 'hsl(156,58%,72%)' : 'hsl(356,85%,78%)'};">${esc(r.detail)}</span></div>`
-                )
-                .join('')}
-             </div>`
-          : ''
-      }
+        ${
+          vaultStatus?.spendBaselineStartedAt
+            ? `<div style="font-family:var(--font-mono);font-size:0.72rem;color:var(--accent-brass-strong);margin-bottom:0.5rem;">
+                Active spend baseline since: ${esc(new Date(vaultStatus.spendBaselineStartedAt).toLocaleString())}
+               </div>`
+            : ''
+        }
 
-      <form id="form-vault-rotate-keys" style="display:flex;flex-direction:column;gap:0.48rem;">
-        <div>
-          <label for="input-key-fish" style="display:block;font-family:var(--font-mono);font-size:0.73rem;margin-bottom:0.15rem;">
-            FISH_API_KEY ${vaultStatus?.rotatedProviders?.FISH_API_KEY ? `<span style="color:var(--accent-brass);">· rotated</span>` : ''}
+        ${
+          lastKeyVerifyReport && Object.keys(lastKeyVerifyReport).length > 0
+            ? `<div style="margin-bottom:0.6rem;padding:0.5rem;background:var(--bg-elevated);border:1px solid var(--border-strong);border-radius:var(--radius-sm);font-size:0.8rem;">
+                ${Object.entries(lastKeyVerifyReport)
+                  .map(
+                    ([k, r]) =>
+                      `<div style="display:flex;justify-content:space-between;gap:0.4rem;"><strong>${esc(k)}</strong><span style="color:${r.ok ? 'hsl(156,58%,72%)' : 'hsl(356,85%,78%)'};">${esc(r.detail)}</span></div>`
+                  )
+                  .join('')}
+               </div>`
+            : ''
+        }
+
+        <form id="form-vault-rotate-keys" style="display:flex;flex-direction:column;gap:0.48rem;">
+          <div>
+            <label for="input-key-fish" style="display:block;font-family:var(--font-mono);font-size:0.73rem;margin-bottom:0.15rem;">
+              FISH_API_KEY ${vaultStatus?.rotatedProviders?.FISH_API_KEY ? `<span style="color:var(--accent-brass);">· rotated</span>` : ''}
+            </label>
+            <input id="input-key-fish" type="password" autocomplete="off" class="input-field" placeholder="Paste dedicated Fish Audio API key…" />
+          </div>
+          <div>
+            <label for="input-key-openai" style="display:block;font-family:var(--font-mono);font-size:0.73rem;margin-bottom:0.15rem;">
+              OPENAI_API_KEY ${vaultStatus?.rotatedProviders?.OPENAI_API_KEY ? `<span style="color:var(--accent-brass);">· rotated</span>` : ''}
+            </label>
+            <input id="input-key-openai" type="password" autocomplete="off" class="input-field" placeholder="Paste dedicated OpenAI API key…" />
+          </div>
+          <div>
+            <label for="input-key-anthropic" style="display:block;font-family:var(--font-mono);font-size:0.73rem;margin-bottom:0.15rem;">
+              ANTHROPIC_API_KEY ${vaultStatus?.rotatedProviders?.ANTHROPIC_API_KEY ? `<span style="color:var(--accent-brass);">· rotated</span>` : ''}
+            </label>
+            <input id="input-key-anthropic" type="password" autocomplete="off" class="input-field" placeholder="Paste dedicated Anthropic API key…" />
+          </div>
+
+          <details style="margin-top:0.15rem;">
+            <summary style="cursor:pointer;font-size:0.78rem;color:var(--text-muted);">Or paste multi-line .env block (optional)</summary>
+            <textarea id="textarea-vault-env" class="textarea-field" rows="3" style="margin-top:0.35rem;" placeholder="TRS_FISH_API_KEY=...\nTRS_OPENAI_API_KEY=...\nTRS_ANTHROPIC_API_KEY=..."></textarea>
+          </details>
+
+          <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;margin-top:0.15rem;">
+            <input id="chk-reset-spend-on-save" type="checkbox" checked />
+            <span>Reset tracked spend counter baseline to <code>$0.00</code> on save</span>
           </label>
-          <input id="input-key-fish" type="password" autocomplete="off" class="input-field" placeholder="Paste new Fish Audio API key…" />
-        </div>
-        <div>
-          <label for="input-key-openai" style="display:block;font-family:var(--font-mono);font-size:0.73rem;margin-bottom:0.15rem;">
-            OPENAI_API_KEY ${vaultStatus?.rotatedProviders?.OPENAI_API_KEY ? `<span style="color:var(--accent-brass);">· rotated</span>` : ''}
-          </label>
-          <input id="input-key-openai" type="password" autocomplete="off" class="input-field" placeholder="Paste new OpenAI API key…" />
-        </div>
-        <div>
-          <label for="input-key-anthropic" style="display:block;font-family:var(--font-mono);font-size:0.73rem;margin-bottom:0.15rem;">
-            ANTHROPIC_API_KEY ${vaultStatus?.rotatedProviders?.ANTHROPIC_API_KEY ? `<span style="color:var(--accent-brass);">· rotated</span>` : ''}
-          </label>
-          <input id="input-key-anthropic" type="password" autocomplete="off" class="input-field" placeholder="Paste new Anthropic API key…" />
-        </div>
 
-        <details style="margin-top:0.15rem;">
-          <summary style="cursor:pointer;font-size:0.78rem;color:var(--text-muted);">Or paste multi-line .env block (optional)</summary>
-          <textarea id="textarea-vault-env" class="textarea-field" rows="3" style="margin-top:0.35rem;" placeholder="FISH_API_KEY=...\nOPENAI_API_KEY=...\nANTHROPIC_API_KEY=..."></textarea>
-        </details>
-
-        <label style="display:flex;align-items:center;gap:0.45rem;font-size:0.82rem;margin-top:0.15rem;">
-          <input id="chk-reset-spend-on-save" type="checkbox" checked />
-          <span>Reset tracked spend counter baseline to <code>$0.00</code> on save</span>
-        </label>
-
-        <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.2rem;">
-          <button class="btn btn-brass btn-compact" style="flex:1;" type="submit">
-            Encrypt, Verify &amp; Save Keys
-          </button>
-          <button id="btn-reset-spend-only" class="btn btn-compact" type="button">
-            Zero Spend Counter
-          </button>
-        </div>
-      </form>
-    </div>
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;margin-top:0.2rem;">
+            <button class="btn btn-brass btn-compact" style="flex:1;" type="submit">
+              Encrypt, Verify &amp; Save Keys
+            </button>
+            <button id="btn-reset-spend-only" class="btn btn-compact" type="button">
+              Zero Spend Counter
+            </button>
+          </div>
+        </form>
+      </div>
+    `
+        : ''
+    }
 
     <!-- 2. Developer Debug Mode Gate (Sealed From Ordinary Players!) -->
     <div style="margin-top:1rem;padding-top:0.85rem;border-top:1px solid var(--border-subtle);">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.35rem;margin-bottom:0.35rem;">
-        <h3 style="font-size:1.12rem;">Developer Debug Mode</h3>
+        <h3 style="font-size:1.12rem;">Developer &amp; Admin Bench</h3>
         <span class="badge ${devAuthorized ? 'badge-admitted' : ''}">${devAuthorized ? 'AUTHORIZED' : 'SEALED'}</span>
       </div>
       <p style="font-size:0.8rem;color:var(--text-secondary);margin:0 0 0.55rem;">
-        Displays pre-verdict sealed ground truth, raw witness system prompts, epistemic blind spots, live hallucination vs. gameplay-lie audit flags, and per-agent API spend without altering Judge or witness behavior.
+        ${
+          devAuthorized
+            ? 'Pre-verdict ground truth, witness prompts, live testimony audit, thinking provider switcher, and spend cap controls are active.'
+            : 'Restricted chambers access for game administrators.'
+        }
       </p>
 
       ${

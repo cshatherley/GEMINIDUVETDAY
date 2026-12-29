@@ -16,8 +16,18 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { FishAudioClient } from 'fish-audio';
 import OpenAI from 'openai';
+import {
+  extractCleanMpegFrames,
+  isSpeechSegmentAudioComplete,
+  splitTextIntoSpeechSegments,
+  stripAllStageDirections,
+  unwrapJudgmentMarkdownPreservingAllWords,
+} from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+import {
+  assertWithinDailySpendLimit,
+  recordProviderUsage,
+} from '../../security/session-auth.js';
 import { persistGeneratedMediaBlob, rehydrateGeneratedMediaBlob } from '../../storage/store.js';
 import {
   isTextCriticalDocumentaryExhibit,
@@ -131,6 +141,7 @@ export async function generateScopedVisualAsset(params: {
 
   const openAiKey = getProviderKey('OPENAI_API_KEY');
   if (!params.skipExternalForUnitTest && openAiKey) {
+    await assertWithinDailySpendLimit();
     const startMs = Date.now();
     try {
       const client = new OpenAI({ apiKey: openAiKey, timeout: 90_000, maxRetries: 1 });
@@ -198,8 +209,15 @@ export async function generateScopedVisualAsset(params: {
 /**
  * Synthesizes distinct spoken audio via Fish Audio `s3-pro` (`FishAudioClient`)
  * with clean fallback to OpenAI `tts-1-hd` if Fish Audio rejects or times out.
- * Never logs keys. Caches static announcements (like the Umpire greeting) by hash
- * across both local disk and Firestore!
+ *
+ * Item #1 & #40 (Completion Integrity):
+ * - ZERO character truncation limit (removed `.slice(0, 3800)` completely).
+ * - Splits long speeches & Written Judgments along natural paragraph/sentence boundaries.
+ * - Verifies every synthesized segment's MPEG Layer III frames and expected minimum duration
+ *   relative to spoken word count; retries any incomplete/missing segment individually
+ *   without duplicating already-completed segments.
+ * - Strips ID3v1/ID3v2 and Xing/Info metadata headers when stitching multi-segment MP3 frames
+ *   so HTML5 `<audio>` and Web Audio play seamlessly through the final verdict line.
  */
 export async function synthesizeSpokenClip(params: {
   caseId?: string;
@@ -209,12 +227,17 @@ export async function synthesizeSpokenClip(params: {
   fishVoiceReferenceId?: string;
   cacheKey?: string;
   skipExternalForUnitTest?: boolean;
-}): Promise<{ publicUrl?: string; providerUsed?: 'fish' | 'openai' }> {
-  const spokenText = params.text
-    .replace(/\*[^*\n]{1,280}\*/g, ' ')
-    .replace(/\*/g, '')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim();
+  requireCompleteAudio?: boolean;
+}): Promise<{
+  publicUrl?: string;
+  providerUsed?: 'fish' | 'openai';
+  segmentCount?: number;
+  totalDurationSec?: number;
+}> {
+  const isJudicialSpeech = params.voiceRole === 'PRESIDING_JUDGE';
+  const spokenText = isJudicialSpeech
+    ? unwrapJudgmentMarkdownPreservingAllWords(params.text)
+    : stripAllStageDirections(params.text);
   if (params.skipExternalForUnitTest || !spokenText) {
     return {};
   }
@@ -230,108 +253,270 @@ export async function synthesizeSpokenClip(params: {
   if (params.cacheKey) {
     try {
       if (fsSync.existsSync(fullPath) && fsSync.statSync(fullPath).size > 1024) {
-        return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
+        const cachedBuf = await fs.readFile(fullPath);
+        const parsed = extractCleanMpegFrames(cachedBuf);
+        if (
+          isSpeechSegmentAudioComplete({
+            segmentText: spokenText,
+            durationSec: parsed.durationSec,
+            byteLength: cachedBuf.length,
+          })
+        ) {
+          return {
+            publicUrl: `/generated-assets/${deterministicName}`,
+            providerUsed: 'fish',
+            totalDurationSec: Number(parsed.durationSec.toFixed(2)),
+          };
+        }
       }
       const rehydrated = await rehydrateGeneratedMediaBlob(deterministicName, outDir);
       if (rehydrated) {
-        return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
+        const rehydratedBuf = await fs.readFile(fullPath);
+        const parsed = extractCleanMpegFrames(rehydratedBuf);
+        if (
+          isSpeechSegmentAudioComplete({
+            segmentText: spokenText,
+            durationSec: parsed.durationSec,
+            byteLength: rehydratedBuf.length,
+          })
+        ) {
+          return {
+            publicUrl: `/generated-assets/${deterministicName}`,
+            providerUsed: 'fish',
+            totalDurationSec: Number(parsed.durationSec.toFixed(2)),
+          };
+        }
       }
     } catch {
       // Proceed to fresh synthesis below
     }
   }
 
-  // 1. Primary: Fish Audio S3-Pro Neural TTS via official FishAudioClient
+  const segments = splitTextIntoSpeechSegments(spokenText, 1450, {
+    preserveAllWords: isJudicialSpeech,
+  });
+  if (segments.length === 0) {
+    return {};
+  }
+
   const fishKey = getProviderKey('FISH_API_KEY');
-  if (fishKey) {
-    const startMs = Date.now();
-    try {
-      // Verified Fish Audio Live 3 / S3-Pro English preset voice reference IDs
-      const fishVoiceByRole: Record<typeof params.voiceRole, string> = {
-        UMPIRE_CLERK: '283c705d24334216964ff9ec67c6b987', // Ethan (measured Chief Clerk)
-        PRESIDING_JUDGE: 'c4e84d4cd97b4153bcd78560460f1c61', // Patricia (judicial gravitas)
-        OPPOSING_COUNSEL: 'b905eff67d954eb7bbe0754e6e62b3ea', // Marco (courtroom advocate)
-        AUDIO_EXHIBIT: 'a47bfeff3bc1493cb92a04c8fe4eb762', // Owen (recorded exhibit voice)
-        WITNESS: '1c8ce946e6c847e6a3b32a88cce2a1e4', // Clara (default witness if unspecified)
-      };
-
-      const fishClient = new FishAudioClient({
-        apiKey: fishKey,
-        timeoutInSeconds: 35,
-        maxRetries: 1,
-      });
-      const stream = await fishClient.textToSpeech.convert(
-        {
-          text: spokenText.slice(0, 3800),
-          reference_id: params.fishVoiceReferenceId || fishVoiceByRole[params.voiceRole],
-          format: 'mp3',
-          mp3_bitrate: 128,
-        },
-        SERVER_CONFIG.models.fishTtsModel
-      );
-      const buf = Buffer.from(await new Response(stream).arrayBuffer());
-      if (isValidMp3Buffer(buf)) {
-        await writeBufferAtomically(fullPath, buf);
-        await persistGeneratedMediaBlob(deterministicName, 'audio/mpeg', buf);
-        await recordProviderUsage({
-          caseId: params.caseId,
-          jobId: params.jobId,
-          provider: 'fish',
-          operation: `tts_${params.voiceRole.toLowerCase()}`,
-          model: SERVER_CONFIG.models.fishTtsModel,
-          mediaCount: 1,
-          estimatedCostUsd: Number(((spokenText.length / 1_000_000) * 15).toFixed(5)),
-          latencyMs: Date.now() - startMs,
-        });
-        return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'fish' };
-      }
-    } catch (err) {
-      console.warn(
-        '[MediaPipeline] Fish Audio s3-pro TTS fallback triggered:',
-        err instanceof Error ? err.message : 'error'
-      );
-    }
-  }
-
-  // 2. Backup: OpenAI TTS (`tts-1-hd`)
   const openAiKey = getProviderKey('OPENAI_API_KEY');
-  if (openAiKey) {
-    const startMs = Date.now();
-    try {
-      const client = new OpenAI({ apiKey: openAiKey, timeout: 45_000 });
-      const voiceMap: Record<typeof params.voiceRole, 'onyx' | 'nova' | 'echo' | 'fable' | 'shimmer'> = {
-        UMPIRE_CLERK: 'fable',
-        PRESIDING_JUDGE: 'nova',
-        OPPOSING_COUNSEL: 'onyx',
-        AUDIO_EXHIBIT: 'echo',
-        WITNESS: 'shimmer',
-      };
-      const mp3 = await client.audio.speech.create({
-        model: 'tts-1-hd',
-        voice: voiceMap[params.voiceRole],
-        input: spokenText.slice(0, 3800),
-      });
-      const buf = Buffer.from(await mp3.arrayBuffer());
-      if (isValidMp3Buffer(buf)) {
-        await writeBufferAtomically(fullPath, buf);
-        await persistGeneratedMediaBlob(deterministicName, 'audio/mpeg', buf);
-        await recordProviderUsage({
-          caseId: params.caseId,
-          jobId: params.jobId,
-          provider: 'openai',
-          operation: `tts_backup_${params.voiceRole.toLowerCase()}`,
-          model: 'tts-1-hd',
-          mediaCount: 1,
-          estimatedCostUsd: Number(((params.text.length / 1000) * 0.03).toFixed(5)),
-          latencyMs: Date.now() - startMs,
-        });
-        return { publicUrl: `/generated-assets/${deterministicName}`, providerUsed: 'openai' };
-      }
-    } catch {
-      // Non-fatal; written transcript remains available
-    }
+
+  if (!fishKey && !openAiKey) {
+    return {};
   }
 
-  return {};
+  await assertWithinDailySpendLimit();
+
+  const fishVoiceByRole: Record<typeof params.voiceRole, string> = {
+    UMPIRE_CLERK: '283c705d24334216964ff9ec67c6b987', // Ethan (measured Chief Clerk)
+    PRESIDING_JUDGE: 'c4e84d4cd97b4153bcd78560460f1c61', // Patricia (judicial gravitas)
+    OPPOSING_COUNSEL: 'b905eff67d954eb7bbe0754e6e62b3ea', // Marco (courtroom advocate)
+    AUDIO_EXHIBIT: 'a47bfeff3bc1493cb92a04c8fe4eb762', // Owen (recorded exhibit voice)
+    WITNESS: '1c8ce946e6c847e6a3b32a88cce2a1e4', // Clara (default witness if unspecified)
+  };
+  const openAiVoiceMap: Record<typeof params.voiceRole, 'onyx' | 'nova' | 'echo' | 'fable' | 'shimmer'> = {
+    UMPIRE_CLERK: 'fable',
+    PRESIDING_JUDGE: 'nova',
+    OPPOSING_COUNSEL: 'onyx',
+    AUDIO_EXHIBIT: 'echo',
+    WITNESS: 'shimmer',
+  };
+
+  const fishClient = fishKey
+    ? new FishAudioClient({
+        apiKey: fishKey,
+        timeoutInSeconds: 45,
+        maxRetries: 1,
+      })
+    : null;
+  const openAiClient = openAiKey ? new OpenAI({ apiKey: openAiKey, timeout: 55_000 }) : null;
+
+  const synthesizeValidatedSegment = async (
+    segmentText: string,
+    segIdx: number
+  ): Promise<{
+    rawMp3: Buffer;
+    cleanFrames: Buffer;
+    durationSec: number;
+    provider: 'fish' | 'openai';
+    latencyMs: number;
+  }> => {
+    let lastError = 'No TTS provider completed segment';
+
+    if (fishClient) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const segStart = Date.now();
+        try {
+          const stream = await fishClient.textToSpeech.convert(
+            {
+              text: segmentText,
+              reference_id: params.fishVoiceReferenceId || fishVoiceByRole[params.voiceRole],
+              format: 'mp3',
+              mp3_bitrate: 128,
+            },
+            SERVER_CONFIG.models.fishTtsModel
+          );
+          const buf = Buffer.from(await new Response(stream).arrayBuffer());
+          const extracted = extractCleanMpegFrames(buf);
+          if (
+            isValidMp3Buffer(buf) &&
+            extracted.frameCount > 0 &&
+            isSpeechSegmentAudioComplete({
+              segmentText,
+              durationSec: extracted.durationSec,
+              byteLength: buf.length,
+            })
+          ) {
+            return {
+              rawMp3: buf,
+              cleanFrames: extracted.frames,
+              durationSec: extracted.durationSec,
+              provider: 'fish',
+              latencyMs: Date.now() - segStart,
+            };
+          }
+          lastError = `Fish segment ${segIdx + 1}/${segments.length} incomplete (${extracted.durationSec.toFixed(2)}s, ${buf.length}B)`;
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : 'Fish segment error';
+        }
+      }
+      console.warn(
+        `[MediaPipeline] Fish s3-pro segment ${segIdx + 1}/${segments.length} fallback triggered: ${lastError}`
+      );
+    }
+
+    if (openAiClient) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const segStart = Date.now();
+        try {
+          const mp3 = await openAiClient.audio.speech.create({
+            model: 'tts-1-hd',
+            voice: openAiVoiceMap[params.voiceRole],
+            input: segmentText,
+          });
+          const buf = Buffer.from(await mp3.arrayBuffer());
+          const extracted = extractCleanMpegFrames(buf);
+          if (
+            isValidMp3Buffer(buf) &&
+            extracted.frameCount > 0 &&
+            isSpeechSegmentAudioComplete({
+              segmentText,
+              durationSec: extracted.durationSec,
+              byteLength: buf.length,
+            })
+          ) {
+            return {
+              rawMp3: buf,
+              cleanFrames: extracted.frames,
+              durationSec: extracted.durationSec,
+              provider: 'openai',
+              latencyMs: Date.now() - segStart,
+            };
+          }
+          lastError = `OpenAI TTS segment ${segIdx + 1}/${segments.length} incomplete (${extracted.durationSec.toFixed(2)}s, ${buf.length}B)`;
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : 'OpenAI TTS segment error';
+        }
+      }
+    }
+
+    throw new Error(
+      `INCOMPLETE_AUDIO_SEGMENT_${segIdx + 1}_OF_${segments.length}: ${lastError}`
+    );
+  };
+
+  try {
+    const completedSegments: Array<{
+      rawMp3: Buffer;
+      cleanFrames: Buffer;
+      durationSec: number;
+      provider: 'fish' | 'openai';
+      latencyMs: number;
+      charLen: number;
+    }> = [];
+
+    for (let i = 0; i < segments.length; i += 1) {
+      const segText = segments[i]!;
+      const res = await synthesizeValidatedSegment(segText, i);
+      completedSegments.push({ ...res, charLen: segText.length });
+    }
+
+    const finalMp3Buf =
+      completedSegments.length === 1
+        ? completedSegments[0]!.rawMp3
+        : Buffer.concat(completedSegments.map((s) => s.cleanFrames));
+
+    const totalDurationSec = completedSegments.reduce((acc, s) => acc + s.durationSec, 0);
+
+    if (
+      !isValidMp3Buffer(finalMp3Buf) ||
+      !isSpeechSegmentAudioComplete({
+        segmentText: spokenText,
+        durationSec: totalDurationSec,
+        byteLength: finalMp3Buf.length,
+      })
+    ) {
+      throw new Error(
+        `INCOMPLETE_STITCHED_AUDIO: duration ${totalDurationSec.toFixed(2)}s for ${spokenText.length} chars`
+      );
+    }
+
+    await writeBufferAtomically(fullPath, finalMp3Buf);
+    await persistGeneratedMediaBlob(deterministicName, 'audio/mpeg', finalMp3Buf);
+
+    const fishChars = completedSegments
+      .filter((s) => s.provider === 'fish')
+      .reduce((a, s) => a + s.charLen, 0);
+    const openAiChars = completedSegments
+      .filter((s) => s.provider === 'openai')
+      .reduce((a, s) => a + s.charLen, 0);
+    const totalLatencyMs = completedSegments.reduce((a, s) => a + s.latencyMs, 0);
+
+    if (fishChars > 0) {
+      await recordProviderUsage({
+        caseId: params.caseId,
+        jobId: params.jobId,
+        provider: 'fish',
+        operation: `tts_${params.voiceRole.toLowerCase()}`,
+        model: SERVER_CONFIG.models.fishTtsModel,
+        mediaCount: completedSegments.filter((s) => s.provider === 'fish').length,
+        durationSec: Math.round(totalDurationSec),
+        estimatedCostUsd: Number(((fishChars / 1_000_000) * 15).toFixed(5)),
+        latencyMs: totalLatencyMs,
+      });
+    }
+    if (openAiChars > 0) {
+      await recordProviderUsage({
+        caseId: params.caseId,
+        jobId: params.jobId,
+        provider: 'openai',
+        operation: `tts_backup_${params.voiceRole.toLowerCase()}`,
+        model: 'tts-1-hd',
+        mediaCount: completedSegments.filter((s) => s.provider === 'openai').length,
+        durationSec: Math.round(totalDurationSec),
+        estimatedCostUsd: Number(((openAiChars / 1000) * 0.03).toFixed(5)),
+        latencyMs: totalLatencyMs,
+      });
+    }
+
+    const dominantProvider: 'fish' | 'openai' = fishChars >= openAiChars ? 'fish' : 'openai';
+    return {
+      publicUrl: `/generated-assets/${deterministicName}`,
+      providerUsed: dominantProvider,
+      segmentCount: completedSegments.length,
+      totalDurationSec: Number(totalDurationSec.toFixed(2)),
+    };
+  } catch (err) {
+    console.warn(
+      '[MediaPipeline] Full spoken clip synthesis failed completion integrity:',
+      err instanceof Error ? err.message : 'error'
+    );
+    if (params.requireCompleteAudio) {
+      throw err;
+    }
+    return {};
+  }
 }
+
 

@@ -11,13 +11,14 @@
  *   3. Live Notes — rapid admission/contradiction jotter + auto-saving per-witness pad.
  */
 
-import type {
-  CasePublic,
-  CharacterPublicProfile,
-  EvidenceItemPublic,
-  LiveWitnessNoteEntry,
-  WitnessPrepQuestion,
-  WitnessQuestionScope,
+import {
+  deriveEffectiveTrialState,
+  type CasePublic,
+  type CharacterPublicProfile,
+  type EvidenceItemPublic,
+  type LiveWitnessNoteEntry,
+  type WitnessPrepQuestion,
+  type WitnessQuestionScope,
 } from '../src/shared/types.js';
 
 export type ScratchpadSubTab = 'QUESTIONS' | 'PINNED' | 'LIVE_NOTES';
@@ -39,24 +40,59 @@ export function describeExhibitCourtStatus(
   shortLabel: string;
   badgeClass: string;
   isShownToWitness: boolean;
+  hasActiveWitnessSeenIt: boolean;
+  activeWitnessSeenNote: string;
   isAdmitted: boolean;
   isExcluded: boolean;
 } {
-  const shownSet = new Set<string>(c.trialState?.shownInCourtEvidenceIds || []);
+  const eff = deriveEffectiveTrialState(c);
+  const shownSet = new Set<string>(eff.state.shownInCourtEvidenceIds || []);
   for (const u of c.courtTranscript) {
     if (!u.struckFromRecord) {
       for (const eid of u.referencedEvidenceIds || []) shownSet.add(eid);
     }
   }
-  const isShownToWitness =
-    shownExhibitInCall === doc.evidenceId || shownSet.has(doc.evidenceId);
+
+  const activeWitness = c.activeWitnessId
+    ? c.cast.find((m) => m.characterId === c.activeWitnessId) || null
+    : null;
+  const activeWitnessSurname = activeWitness
+    ? activeWitness.fullName.trim().split(/\s+/).slice(-1)[0] || activeWitness.fullName
+    : null;
+
+  const activeWitnessSeenList = c.activeWitnessId
+    ? eff.state.witnessSeenEvidenceIdsByChar?.[c.activeWitnessId] || []
+    : [];
+  const hasActiveWitnessSeenIt = activeWitness
+    ? shownExhibitInCall === doc.evidenceId || activeWitnessSeenList.includes(doc.evidenceId)
+    : false;
+  const activeWitnessSeenNote = activeWitness
+    ? hasActiveWitnessSeenIt
+      ? `Seen by ${activeWitnessSurname} ✓`
+      : `Not shown to ${activeWitnessSurname}`
+    : '';
+
+  const isShownToWitness = activeWitness
+    ? hasActiveWitnessSeenIt
+    : shownExhibitInCall === doc.evidenceId || shownSet.has(doc.evidenceId);
 
   if (doc.exhibitStatus === 'ADMITTED') {
+    const witnessSuffix = activeWitness
+      ? hasActiveWitnessSeenIt
+        ? ` · SEEN BY ${activeWitnessSurname!.toUpperCase()}`
+        : ` · ${activeWitnessSurname!.toUpperCase()} HAS NOT SEEN`
+      : '';
     return {
-      label: '✓ ADMITTED COURT EVIDENCE',
-      shortLabel: '✓ ADMITTED',
+      label: `✓ ADMITTED COURT EVIDENCE${witnessSuffix}`,
+      shortLabel: activeWitness
+        ? hasActiveWitnessSeenIt
+          ? `✓ ADMITTED · SEEN`
+          : `✓ ADMITTED · UNSEEN BY WITNESS`
+        : '✓ ADMITTED',
       badgeClass: 'badge-admitted',
       isShownToWitness,
+      hasActiveWitnessSeenIt,
+      activeWitnessSeenNote,
       isAdmitted: true,
       isExcluded: false,
     };
@@ -67,17 +103,21 @@ export function describeExhibitCourtStatus(
       shortLabel: '✕ EXCLUDED',
       badgeClass: 'badge-excluded',
       isShownToWitness,
+      hasActiveWitnessSeenIt,
+      activeWitnessSeenNote,
       isAdmitted: false,
       isExcluded: true,
     };
   }
   if (doc.receivedStage === 'PRE_TRIAL_INTERVIEW' || doc.category === 'INTERVIEW_TRANSCRIPTS') {
-    if (isShownToWitness) {
+    if (shownSet.has(doc.evidenceId) || hasActiveWitnessSeenIt) {
       return {
         label: '👁 SHOWN IN COURT (NOT ADMITTED)',
         shortLabel: '👁 SHOWN (UNADMITTED)',
         badgeClass: 'badge-brass',
         isShownToWitness: true,
+        hasActiveWitnessSeenIt,
+        activeWitnessSeenNote,
         isAdmitted: false,
         isExcluded: false,
       };
@@ -87,25 +127,35 @@ export function describeExhibitCourtStatus(
       shortLabel: '🔒 PRIVATE CHAMBERS',
       badgeClass: '',
       isShownToWitness: false,
+      hasActiveWitnessSeenIt: false,
+      activeWitnessSeenNote,
       isAdmitted: false,
       isExcluded: false,
     };
   }
   if (isShownToWitness) {
     return {
-      label: '👁 SHOWN TO WITNESS (NOT ADMITTED)',
+      label: activeWitness
+        ? `👁 SHOWN TO ${activeWitnessSurname!.toUpperCase()} (NOT ADMITTED)`
+        : '👁 SHOWN TO WITNESS (NOT ADMITTED)',
       shortLabel: '👁 SHOWN (UNADMITTED)',
       badgeClass: 'badge-brass',
       isShownToWitness: true,
+      hasActiveWitnessSeenIt,
+      activeWitnessSeenNote,
       isAdmitted: false,
       isExcluded: false,
     };
   }
   return {
-    label: 'IN DOSSIER (NOT ADMITTED)',
+    label: activeWitness
+      ? `IN DOSSIER (NOT ADMITTED · NOT SHOWN TO ${activeWitnessSurname!.toUpperCase()})`
+      : 'IN DOSSIER (NOT ADMITTED)',
     shortLabel: 'NOT ADMITTED',
     badgeClass: '',
     isShownToWitness: false,
+    hasActiveWitnessSeenIt: false,
+    activeWitnessSeenNote,
     isAdmitted: false,
     isExcluded: false,
   };

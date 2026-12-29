@@ -143,6 +143,8 @@ export interface DetailedUsageTelemetry {
     operation: string;
     model: string;
     inputTokens?: number;
+    cachedInputTokens?: number;
+    cacheWriteInputTokens?: number;
     outputTokens?: number;
     durationSec?: number;
     mediaCount?: number;
@@ -151,9 +153,22 @@ export interface DetailedUsageTelemetry {
   }>;
 }
 
+export interface AdminRuntimeSettingsPublic {
+  defaultThinkingProvider: 'CLAUDE' | 'GPT';
+  dailySpendLimitUsd: number;
+  todaySpendUsd: number;
+  remainingDailyBudgetUsd: number;
+  updatedAt: string | null;
+  modelsByProvider: {
+    CLAUDE: { strongModel: string; fastWitnessModel: string; voiceLayer: string };
+    GPT: { strongModel: string; fastWitnessModel: string; voiceLayer: string };
+  };
+}
+
 export interface DeveloperCaseInspectionBundle {
   caseId: string;
   caseTitle: string;
+  thinkingProvider?: 'CLAUDE' | 'GPT';
   playerRole: AdvocateRole;
   currentStage: ProceduralStage;
   truthIntegrityVerified: boolean;
@@ -221,6 +236,7 @@ export interface DeveloperCaseInspectionBundle {
     struckTurnsHiddenFromJudge: number;
     truthLeakCanaryCheckPassed: boolean;
   };
+  savedJudgeDeliberationInput?: SavedJudgeDeliberationInputAudit | null;
   testimonyAudit: {
     summaryCounts: {
       totalWitnessTurns: number;
@@ -236,3 +252,27 @@ export interface DeveloperCaseInspectionBundle {
   };
   usageTelemetry: DetailedUsageTelemetry;
 }
+
+export interface SavedJudgeDeliberationInputAudit {
+  caseId: string;
+  capturedAt: string;
+  provider?: 'anthropic' | 'openai';
+  model: string;
+  inputRecordHash: string;
+  verificationPassed: boolean;
+  verificationChecks: {
+    finalCorrectedPlayerClosingIncluded: boolean;
+    singleSpeechPerSidePerStage: boolean;
+    allAdmittedExhibitsIncluded: boolean;
+    allEligibleSwornTestimonyIncluded: boolean;
+    zeroStruckTestimony: boolean;
+    zeroPrivateNotesLeaked: boolean;
+    zeroUntenderedInterviewsLeaked: boolean;
+    zeroTruthVaultLeaked: boolean;
+  };
+  exactSystemPrompt: string;
+  exactUserPayloadJson: string;
+}
+
+
+

@@ -8,6 +8,11 @@
  */
 
 import crypto from 'node:crypto';
+import {
+  getJudicialFormsOfAddress,
+  sanitizePlayerSubmittedText,
+  stripAllStageDirections,
+} from '../../../src/shared/completion-utils.js';
 import type {
   AdvocateRole,
   ObjectionGround,
@@ -161,6 +166,203 @@ export function isPermissibleSttCorrection(original: string, corrected: string):
         'Over 48% of the words changed. Please correct only speech-recognition mishearings while preserving your spoken statement.',
     };
   }
+  return { allowed: true };
+}
+
+/**
+ * A7 (with Round 3 fixed ceilings): Tight mishearing-only guard applied EXCLUSIVELY after
+ * Opposing Counsel has already delivered their reply speech. Permits genuine ASR fixes
+ * (names, figures, homophones — including several separate fixes across a long speech)
+ * while enforcing fixed ceilings that NEVER grow with speech length:
+ * - No added sentences (`corrSentenceCount <= origSentenceCount`)
+ * - Character delta `<= min(45, max(12, ceil(len * 0.12)))`
+ * - Net word-count delta `<= min(3, max(2, ceil(words * 0.08)))` (at most 3 extra/fewer words overall)
+ * - Consecutive changed-word run `<= 4` words in a row (bridging lone 1-word function-word coincidences)
+ * - Total word-level Levenshtein edit distance `<= min(12, max(2, floor(words * 0.15)))`
+ */
+const POST_REPLY_FUNCTION_STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'as',
+  'at',
+  'by',
+  'for',
+  'from',
+  'in',
+  'into',
+  'is',
+  'it',
+  'of',
+  'on',
+  'or',
+  'that',
+  'the',
+  'to',
+  'was',
+  'were',
+  'with',
+]);
+
+function computeMaxConsecutiveChangedWordRun(origWords: string[], corrWords: string[]): number {
+  const m = origWords.length;
+  const n = corrWords.length;
+  const lcs: Int32Array[] = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (origWords[i] === corrWords[j]) {
+        lcs[i]![j] = lcs[i + 1]![j + 1]! + 1;
+      } else {
+        const down = lcs[i + 1]![j]!;
+        const right = lcs[i]![j + 1]!;
+        lcs[i]![j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  // Collect matched (origIdx, corrIdx) pairs along the LCS alignment
+  const anchors: Array<{ i: number; j: number; word: string }> = [];
+  let ci = 0;
+  let cj = 0;
+  while (ci < m && cj < n) {
+    if (origWords[ci] === corrWords[cj]) {
+      anchors.push({ i: ci, j: cj, word: origWords[ci]! });
+      ci += 1;
+      cj += 1;
+    } else if (lcs[ci + 1]![cj]! >= lcs[ci]![cj + 1]!) {
+      ci += 1;
+    } else {
+      cj += 1;
+    }
+  }
+
+  // Drop isolated single function-word anchors ("the", "to", "that", etc.) when flanked by
+  // mismatch gaps on BOTH sides so a swapped sentence cannot split a rewrite across "the"/"that".
+  const filteredAnchors: Array<{ i: number; j: number }> = [];
+  for (let k = 0; k < anchors.length; k++) {
+    const curr = anchors[k]!;
+    if (POST_REPLY_FUNCTION_STOPWORDS.has(curr.word)) {
+      const prevI = k === 0 ? -1 : anchors[k - 1]!.i;
+      const prevJ = k === 0 ? -1 : anchors[k - 1]!.j;
+      const nextI = k === anchors.length - 1 ? m : anchors[k + 1]!.i;
+      const nextJ = k === anchors.length - 1 ? n : anchors[k + 1]!.j;
+      const gapBefore = Math.max(curr.i - prevI - 1, curr.j - prevJ - 1);
+      const gapAfter = Math.max(nextI - curr.i - 1, nextJ - curr.j - 1);
+      if (gapBefore > 0 && gapAfter > 0) {
+        continue;
+      }
+    }
+    filteredAnchors.push({ i: curr.i, j: curr.j });
+  }
+
+  let maxRun = 0;
+  let prevOrig = -1;
+  let prevCorr = -1;
+  for (const a of filteredAnchors) {
+    const run = Math.max(a.i - prevOrig - 1, a.j - prevCorr - 1);
+    if (run > maxRun) maxRun = run;
+    prevOrig = a.i;
+    prevCorr = a.j;
+  }
+  const tailRun = Math.max(m - prevOrig - 1, n - prevCorr - 1);
+  if (tailRun > maxRun) maxRun = tailRun;
+  return maxRun;
+}
+
+function isPermissiblePostReplyMishearingCorrection(
+  original: string,
+  corrected: string
+): { allowed: boolean; reason?: string } {
+  const origClean = original.trim();
+  const corrClean = corrected.trim();
+  if (!corrClean) {
+    return { allowed: false, reason: 'Corrected transcript cannot be empty.' };
+  }
+  if (origClean === corrClean) return { allowed: true };
+
+  // 1. Block appending new sentences after hearing opposing counsel's reply
+  const splitSentences = (s: string) =>
+    s
+      .split(/(?<=[.!?])\s+/)
+      .map((part) => part.trim())
+      .filter((part) => /[a-zA-Z0-9]/.test(part));
+  const origSentences = splitSentences(origClean);
+  const corrSentences = splitSentences(corrClean);
+  const origSentenceCount = Math.max(1, origSentences.length);
+  const corrSentenceCount = corrSentences.length;
+  if (corrSentenceCount > origSentenceCount) {
+    return {
+      allowed: false,
+      reason:
+        'Cannot add new sentences after opposing counsel has replied. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  // 2. Fixed-ceiling character & net word-count delta guard (never grows unboundedly with speech length)
+  const maxCharDelta = Math.min(45, Math.max(12, Math.ceil(origClean.length * 0.12)));
+  if (Math.abs(corrClean.length - origClean.length) > maxCharDelta) {
+    return {
+      allowed: false,
+      reason:
+        'Post-reply edit changes speech length beyond mishearing bounds. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  const tokenize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9£.-]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+  const origWords = tokenize(origClean);
+  const corrWords = tokenize(corrClean);
+  if (origWords.length === 0) return { allowed: false };
+
+  const maxWordCountDelta = Math.min(3, Math.max(2, Math.ceil(origWords.length * 0.08)));
+  if (Math.abs(corrWords.length - origWords.length) > maxWordCountDelta) {
+    return {
+      allowed: false,
+      reason:
+        'Post-reply edit adds or removes more than 3 words. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  // 3. Consecutive changed-word ceiling: at most 4 changed words in a row
+  const maxConsecutiveChanged = computeMaxConsecutiveChangedWordRun(origWords, corrWords);
+  if (maxConsecutiveChanged > 4) {
+    return {
+      allowed: false,
+      reason:
+        'Post-reply edit rewrites more than 4 consecutive words. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
+  // 4. Word-level Levenshtein edit distance (in-order) with fixed ceiling of 12 total word edits
+  const m = origWords.length;
+  const n = corrWords.length;
+  const dp = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) dp[j] = j;
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j]!;
+      const cost = origWords[i - 1] === corrWords[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  const wordEditDistance = dp[n]!;
+  const maxAllowedWordEdits = Math.min(12, Math.max(2, Math.floor(origWords.length * 0.15)));
+  if (wordEditDistance > maxAllowedWordEdits) {
+    return {
+      allowed: false,
+      reason:
+        'Post-reply edit alters too many words. Only speech-recognition mishearing corrections are permitted.',
+    };
+  }
+
   return { allowed: true };
 }
 
@@ -439,6 +641,7 @@ export function createCourtEngine(baseDir?: string) {
           curr.dossier.some((d) => d.evidenceId === eid)
         );
 
+        const isPlayer = params.speakerRole === 'PLAYER_COUNSEL';
         const utterance: TranscriptUtterance = {
           utteranceId: `utt_${crypto.randomBytes(6).toString('hex')}`,
           sequenceNumber: nextSeq(interview.utterances),
@@ -447,7 +650,10 @@ export function createCourtEngine(baseDir?: string) {
           speakerId: params.speakerId,
           speakerName: params.speakerName,
           speakerRole: params.speakerRole,
-          text: params.text.trim(),
+          text: isPlayer
+            ? sanitizePlayerSubmittedText(params.text)
+            : stripAllStageDirections(params.text),
+          ...(isPlayer ? { rawSubmittedText: params.text.trim() } : {}),
           referencedEvidenceIds: validRefs,
           struckFromRecord: false,
           isAdvocacyOnly: false,
@@ -599,6 +805,32 @@ export function createCourtEngine(baseDir?: string) {
         }
 
         const eff = deriveEffectiveTrialState(curr).state;
+        const callerTitle = callingParty === 'PROSECUTION' ? 'Crown Counsel' : 'Defence Counsel';
+        curr.courtEvents.push(
+          createCourtEvent(
+            curr.currentStage,
+            nextSeq(curr.courtEvents),
+            'WITNESS_CALLED',
+            callerTitle,
+            `${callerTitle} calls ${witness.fullName} (${witness.titleOrOccupation}) to the Witness Box for Examination-in-Chief.`,
+            { relatedCharacterId: characterId }
+          )
+        );
+        const callSeq = nextSeq(curr.courtTranscript);
+        curr.courtTranscript.push({
+          utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
+          sequenceNumber: callSeq,
+          timestamp: new Date().toISOString(),
+          stage: curr.currentStage,
+          speakerId: 'clerk_of_assize',
+          speakerName: 'Clerk of Assize',
+          speakerRole: 'REFEREE_CLERK',
+          text: `${callerTitle} calls ${witness.fullName} (${witness.titleOrOccupation}). Witness sworn into the Witness Box for Examination-in-Chief.`,
+          referencedEvidenceIds: [],
+          struckFromRecord: false,
+          isAdvocacyOnly: true,
+        });
+
         const nextTrial: TrialProceedingsState = {
           ...eff,
           crownOpeningPresented: true,
@@ -614,6 +846,13 @@ export function createCourtEngine(baseDir?: string) {
           directQuestionsAskedForActiveWitness: 0,
           crossQuestionsAskedForActiveWitness: 0,
           reExamQuestionsAskedForActiveWitness: 0,
+          rawDirectAttemptsForActiveWitness: 0,
+          rawCrossAttemptsForActiveWitness: 0,
+          rawReExamAttemptsForActiveWitness: 0,
+          currentPhaseStartSeq: callSeq,
+          lastHandoverAnnouncementText: undefined,
+          lastHandoverSpeakerName: undefined,
+          lastHandoverAudioUrl: undefined,
         };
 
         curr.trialState = nextTrial;
@@ -621,31 +860,6 @@ export function createCourtEngine(baseDir?: string) {
         curr.activeExaminationMode = 'DIRECT';
         curr.activeTurnOwner = callingParty === curr.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
         curr.pendingObjection = null;
-
-        const callerTitle = callingParty === 'PROSECUTION' ? 'Crown Counsel' : 'Defence Counsel';
-        curr.courtEvents.push(
-          createCourtEvent(
-            curr.currentStage,
-            nextSeq(curr.courtEvents),
-            'WITNESS_CALLED',
-            callerTitle,
-            `${callerTitle} calls ${witness.fullName} (${witness.titleOrOccupation}) to the Witness Box for Examination-in-Chief.`,
-            { relatedCharacterId: characterId }
-          )
-        );
-        curr.courtTranscript.push({
-          utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
-          sequenceNumber: nextSeq(curr.courtTranscript),
-          timestamp: new Date().toISOString(),
-          stage: curr.currentStage,
-          speakerId: 'clerk_of_assize',
-          speakerName: 'Clerk of Assize',
-          speakerRole: 'REFEREE_CLERK',
-          text: `${callerTitle} calls ${witness.fullName} (${witness.titleOrOccupation}). Witness sworn into the Witness Box for Examination-in-Chief.`,
-          referencedEvidenceIds: [],
-          struckFromRecord: false,
-          isAdvocacyOnly: true,
-        });
 
         if (curr.isGuidedTutorial && !curr.hints.completedTutorialCheckpoints.includes('CALLED_WITNESS')) {
           curr.hints.completedTutorialCheckpoints.push('CALLED_WITNESS');
@@ -665,6 +879,9 @@ export function createCourtEngine(baseDir?: string) {
       actingSide: AdvocateRole;
       confirmed?: boolean;
       spokenTransitionNote?: string;
+      wrapUpAnnouncementText?: string;
+      wrapUpSpeakerName?: string;
+      wrapUpAudioUrl?: string;
     }): Promise<CasePublic> {
       return casesRepo.transact(params.caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
@@ -703,13 +920,13 @@ export function createCourtEngine(baseDir?: string) {
           curr.activeExaminationMode = 'CROSS';
           curr.activeTurnOwner =
             opposingToCaller === curr.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
-          curr.trialState = { ...eff };
           const handText =
             params.spokenTransitionNote ||
             `${callingParty === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel concludes Examination-in-Chief of ${witnessName}. Floor handed to ${opposingToCaller === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel for Cross-Examination.`;
+          const handSeq = nextSeq(curr.courtTranscript);
           curr.courtTranscript.push({
             utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
-            sequenceNumber: nextSeq(curr.courtTranscript),
+            sequenceNumber: handSeq,
             timestamp: new Date().toISOString(),
             stage: curr.currentStage,
             speakerId: 'clerk_of_assize',
@@ -720,17 +937,24 @@ export function createCourtEngine(baseDir?: string) {
             struckFromRecord: false,
             isAdvocacyOnly: true,
           });
+          curr.trialState = {
+            ...eff,
+            currentPhaseStartSeq: handSeq,
+            lastHandoverAnnouncementText: params.wrapUpAnnouncementText,
+            lastHandoverSpeakerName: params.wrapUpSpeakerName,
+            lastHandoverAudioUrl: params.wrapUpAudioUrl,
+          };
         } else if (mode === 'CROSS') {
           curr.activeExaminationMode = 'RE_EXAMINATION';
           curr.activeTurnOwner =
             callingParty === curr.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
-          curr.trialState = { ...eff };
           const handText =
             params.spokenTransitionNote ||
             `${opposingToCaller === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel concludes Cross-Examination of ${witnessName}. Floor returned to ${callingParty === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel for Re-Examination.`;
+          const handSeq = nextSeq(curr.courtTranscript);
           curr.courtTranscript.push({
             utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
-            sequenceNumber: nextSeq(curr.courtTranscript),
+            sequenceNumber: handSeq,
             timestamp: new Date().toISOString(),
             stage: curr.currentStage,
             speakerId: 'clerk_of_assize',
@@ -741,6 +965,13 @@ export function createCourtEngine(baseDir?: string) {
             struckFromRecord: false,
             isAdvocacyOnly: true,
           });
+          curr.trialState = {
+            ...eff,
+            currentPhaseStartSeq: handSeq,
+            lastHandoverAnnouncementText: params.wrapUpAnnouncementText,
+            lastHandoverSpeakerName: params.wrapUpSpeakerName,
+            lastHandoverAudioUrl: params.wrapUpAudioUrl,
+          };
         } else {
           // RE_EXAMINATION complete -> Release witness from the stand
           const releasedId = curr.activeWitnessId;
@@ -749,13 +980,6 @@ export function createCourtEngine(baseDir?: string) {
           const caseSide: AdvocateRole =
             curr.currentStage === 'TRIAL_PROSECUTION_CASE' ? 'PROSECUTION' : 'DEFENCE';
           curr.activeTurnOwner = caseSide === curr.playerRole ? 'PLAYER' : 'OPPOSING_COUNSEL';
-          curr.trialState = {
-            ...eff,
-            witnessCallingParty: null,
-            directQuestionsAskedForActiveWitness: 0,
-            crossQuestionsAskedForActiveWitness: 0,
-            reExamQuestionsAskedForActiveWitness: 0,
-          };
           const relText =
             params.spokenTransitionNote ||
             `Re-examination concluded. ${witnessName} is released from the Witness Box.`;
@@ -769,9 +993,10 @@ export function createCourtEngine(baseDir?: string) {
               { relatedCharacterId: releasedId }
             )
           );
+          const relSeq = nextSeq(curr.courtTranscript);
           curr.courtTranscript.push({
             utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
-            sequenceNumber: nextSeq(curr.courtTranscript),
+            sequenceNumber: relSeq,
             timestamp: new Date().toISOString(),
             stage: curr.currentStage,
             speakerId: 'clerk_of_assize',
@@ -782,6 +1007,20 @@ export function createCourtEngine(baseDir?: string) {
             struckFromRecord: false,
             isAdvocacyOnly: true,
           });
+          curr.trialState = {
+            ...eff,
+            witnessCallingParty: null,
+            directQuestionsAskedForActiveWitness: 0,
+            crossQuestionsAskedForActiveWitness: 0,
+            reExamQuestionsAskedForActiveWitness: 0,
+            rawDirectAttemptsForActiveWitness: 0,
+            rawCrossAttemptsForActiveWitness: 0,
+            rawReExamAttemptsForActiveWitness: 0,
+            currentPhaseStartSeq: relSeq,
+            lastHandoverAnnouncementText: params.wrapUpAnnouncementText,
+            lastHandoverSpeakerName: params.wrapUpSpeakerName,
+            lastHandoverAudioUrl: params.wrapUpAudioUrl,
+          };
         }
 
         curr.updatedAt = new Date().toISOString();
@@ -791,13 +1030,16 @@ export function createCourtEngine(baseDir?: string) {
 
     /**
      * Formally rests the Crown Case or Defence Case and hands over to the next trial stage.
-     * Requires explicit `confirmed: true` when resting the Player's case or confirming handover.
+     * Requires explicit `confirmed: true` when resting the Player's case or confirming handover,
+     * AND requires `confirmZeroWitnesses: true` if the Player rests without calling a single witness (#9).
      */
     async restCaseInChief(params: {
       caseId: string;
       side: AdvocateRole;
       confirmed?: boolean;
+      confirmZeroWitnesses?: boolean;
       spokenRestAnnouncement?: string;
+      spokenAudioUrl?: string;
       autoAdvanceStage?: boolean;
     }): Promise<CasePublic> {
       return casesRepo.transact(params.caseId, (curr) => {
@@ -817,13 +1059,29 @@ export function createCourtEngine(baseDir?: string) {
         }
 
         const eff = deriveEffectiveTrialState(curr).state;
+        if (params.side === curr.playerRole) {
+          const calledByPlayerCount =
+            params.side === 'PROSECUTION'
+              ? eff.prosecutionWitnessIdsCalled.length
+              : eff.defenceWitnessIdsCalled.length;
+          if (calledByPlayerCount === 0 && params.confirmZeroWitnesses !== true) {
+            throw new LegalRuleError(
+              'ZERO_WITNESS_REST_CONFIRMATION_REQUIRED',
+              "Rest without calling a witness? You can't call anyone after this."
+            );
+          }
+        }
+
         const judgeProfile = curr.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
-        const judgeHonorific = judgeProfile?.fullName.startsWith('Mr ') ? 'My Lord' : 'My Lady';
+        const judgeHonorific = getJudicialFormsOfAddress(judgeProfile?.fullName).directHonorific;
 
         if (params.side === 'PROSECUTION') {
           if (curr.currentStage !== 'TRIAL_PROSECUTION_CASE') {
             throw new LegalRuleError('INVALID_STAGE_TO_REST', 'The Crown Case is not currently open.');
           }
+          let restSeq = curr.courtTranscript[curr.courtTranscript.length - 1]?.sequenceNumber || 0;
+          let restText = '';
+          let restSpeaker = '';
           if (!eff.prosecutionCaseRested) {
             const counselProfile = curr.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
             const speakerName =
@@ -832,17 +1090,21 @@ export function createCourtEngine(baseDir?: string) {
                 : counselProfile?.fullName || 'Crown Counsel';
             const speakerRole =
               curr.playerRole === 'PROSECUTION' ? 'PLAYER_COUNSEL' : 'OPPOSING_COUNSEL';
+            restSeq = nextSeq(curr.courtTranscript);
+            restText =
+              params.spokenRestAnnouncement ||
+              `${judgeHonorific}, that is the case for the Crown.`;
+            restSpeaker = speakerName;
             curr.courtTranscript.push({
               utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
-              sequenceNumber: nextSeq(curr.courtTranscript),
+              sequenceNumber: restSeq,
               timestamp: new Date().toISOString(),
               stage: curr.currentStage,
               speakerId: curr.playerRole === 'PROSECUTION' ? 'player_crown' : counselProfile?.characterId || 'char_opponent',
               speakerName,
               speakerRole,
-              text:
-                params.spokenRestAnnouncement ||
-                `${judgeHonorific}, that is the case for the Crown.`,
+              text: restText,
+              ...(params.spokenAudioUrl ? { spokenAudioUrl: params.spokenAudioUrl } : {}),
               referencedEvidenceIds: [],
               struckFromRecord: false,
               isAdvocacyOnly: true,
@@ -853,6 +1115,14 @@ export function createCourtEngine(baseDir?: string) {
             ...eff,
             crownOpeningPresented: true,
             prosecutionCaseRested: true,
+            currentPhaseStartSeq: restSeq,
+            ...(restText
+              ? {
+                  lastHandoverAnnouncementText: restText,
+                  lastHandoverSpeakerName: restSpeaker,
+                  lastHandoverAudioUrl: params.spokenAudioUrl,
+                }
+              : {}),
           };
           curr.trialState = nextTrial;
 
@@ -876,6 +1146,9 @@ export function createCourtEngine(baseDir?: string) {
           if (curr.currentStage !== 'TRIAL_DEFENCE_CASE') {
             throw new LegalRuleError('INVALID_STAGE_TO_REST', 'The Defence Case is not currently open.');
           }
+          let restSeq = curr.courtTranscript[curr.courtTranscript.length - 1]?.sequenceNumber || 0;
+          let restText = '';
+          let restSpeaker = '';
           if (!eff.defenceCaseRested) {
             const counselProfile = curr.cast.find((m) => m.courtRole === 'OPPOSING_COUNSEL');
             const speakerName =
@@ -884,17 +1157,21 @@ export function createCourtEngine(baseDir?: string) {
                 : counselProfile?.fullName || 'Defence Counsel';
             const speakerRole =
               curr.playerRole === 'DEFENCE' ? 'PLAYER_COUNSEL' : 'OPPOSING_COUNSEL';
+            restSeq = nextSeq(curr.courtTranscript);
+            restText =
+              params.spokenRestAnnouncement ||
+              `${judgeHonorific}, that is the case for the Defence.`;
+            restSpeaker = speakerName;
             curr.courtTranscript.push({
               utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
-              sequenceNumber: nextSeq(curr.courtTranscript),
+              sequenceNumber: restSeq,
               timestamp: new Date().toISOString(),
               stage: curr.currentStage,
               speakerId: curr.playerRole === 'DEFENCE' ? 'player_defence' : counselProfile?.characterId || 'char_opponent',
               speakerName,
               speakerRole,
-              text:
-                params.spokenRestAnnouncement ||
-                `${judgeHonorific}, that is the case for the Defence.`,
+              text: restText,
+              ...(params.spokenAudioUrl ? { spokenAudioUrl: params.spokenAudioUrl } : {}),
               referencedEvidenceIds: [],
               struckFromRecord: false,
               isAdvocacyOnly: true,
@@ -904,6 +1181,14 @@ export function createCourtEngine(baseDir?: string) {
           const nextTrial: TrialProceedingsState = {
             ...eff,
             defenceCaseRested: true,
+            currentPhaseStartSeq: restSeq,
+            ...(restText
+              ? {
+                  lastHandoverAnnouncementText: restText,
+                  lastHandoverSpeakerName: restSpeaker,
+                  lastHandoverAudioUrl: params.spokenAudioUrl,
+                }
+              : {}),
           };
           curr.trialState = nextTrial;
 
@@ -930,8 +1215,7 @@ export function createCourtEngine(baseDir?: string) {
     /**
      * Records that an exhibit was placed on the witness lectern in open court (`Show Witness`),
      * WITHOUT automatically tendering or admitting it into the Court Record!
-     * Per Stage 1B, if a pre-trial interview (`INT-10X`) is shown in open court, it becomes
-     * visible to Opposing Counsel in open court while remaining un-admitted to the Judge until tendered & admitted.
+     * Per Stage 1B & Item #11, tracks both open-court visibility AND per-witness seen state.
      */
     async recordExhibitShownToWitnessInCourt(params: {
       caseId: string;
@@ -947,11 +1231,19 @@ export function createCourtEngine(baseDir?: string) {
           throw new LegalRuleError('EXHIBIT_DOES_NOT_EXIST', `Exhibit ${params.evidenceId} does not exist.`);
         }
         const eff = deriveEffectiveTrialState(curr).state;
+        const prevSeenByChar = eff.witnessSeenEvidenceIdsByChar || {};
+        const nextSeenForWitness = Array.from(
+          new Set([...(prevSeenByChar[params.witnessId] || []), exhibit.evidenceId])
+        );
         curr.trialState = {
           ...eff,
           shownInCourtEvidenceIds: Array.from(
             new Set([...eff.shownInCourtEvidenceIds, exhibit.evidenceId])
           ),
+          witnessSeenEvidenceIdsByChar: {
+            ...prevSeenByChar,
+            [params.witnessId]: nextSeenForWitness,
+          },
         };
         const witness = curr.cast.find((m) => m.characterId === params.witnessId);
         const actorLabel =
@@ -973,6 +1265,8 @@ export function createCourtEngine(baseDir?: string) {
 
     /**
      * Append a courtroom utterance (testimony, question, opening, or closing speech).
+     * Item #2 & #42: For `PLAYER_COUNSEL` Opening/Closing speeches before Verdict, updates any
+     * existing speech for that stage in-place so the corrected speech is the ONLY one on record.
      */
     async appendCourtUtterance(params: {
       caseId: string;
@@ -980,8 +1274,11 @@ export function createCourtEngine(baseDir?: string) {
       speakerName: string;
       speakerRole: TranscriptUtterance['speakerRole'];
       text: string;
+      originalSttText?: string;
+      spokenAudioUrl?: string;
       referencedEvidenceIds?: string[];
       isAdvocacyOnly: boolean;
+      isProceduralWrapUp?: boolean;
     }): Promise<{ caseState: CasePublic; utterance: TranscriptUtterance }> {
       return casesRepo.transact(params.caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
@@ -992,6 +1289,77 @@ export function createCourtEngine(baseDir?: string) {
         const validRefs = (params.referencedEvidenceIds || []).filter((eid) =>
           curr.dossier.some((d) => d.evidenceId === eid)
         );
+        const isPlayer = params.speakerRole === 'PLAYER_COUNSEL';
+        const rawTrimmed = params.text.trim();
+        const cleanedText = isPlayer
+          ? sanitizePlayerSubmittedText(params.text)
+          : stripAllStageDirections(params.text);
+
+        // Item #2, #42 & Review Point 7: Upsert in-place if Player Counsel is updating their Opening or Closing speech before Verdict.
+        // Once Opposing Counsel has ALREADY delivered a subsequent reply in this stage, allow mishearing corrections ONLY!
+        if (
+          params.isAdvocacyOnly &&
+          !params.isProceduralWrapUp &&
+          isPlayer &&
+          (curr.currentStage === 'TRIAL_OPENING' || curr.currentStage === 'TRIAL_CLOSING')
+        ) {
+          const existingSpeech = [...curr.courtTranscript]
+            .reverse()
+            .find(
+              (u) =>
+                u.stage === curr.currentStage &&
+                u.speakerRole === 'PLAYER_COUNSEL' &&
+                u.isAdvocacyOnly &&
+                !u.struckFromRecord
+            );
+          if (existingSpeech) {
+            const opponentHasRepliedAfter = curr.courtTranscript.some(
+              (u) =>
+                u.stage === curr.currentStage &&
+                u.speakerRole === 'OPPOSING_COUNSEL' &&
+                u.isAdvocacyOnly &&
+                !u.struckFromRecord &&
+                u.sequenceNumber > existingSpeech.sequenceNumber
+            );
+            if (opponentHasRepliedAfter) {
+              const baseline = existingSpeech.originalSttText || existingSpeech.text;
+              const check = isPermissiblePostReplyMishearingCorrection(baseline, cleanedText);
+              if (!check.allowed) {
+                throw new LegalRuleError(
+                  'CLOSING_LOCKED_AFTER_OPPONENT_REPLY',
+                  check.reason ||
+                    'Opposing counsel has already delivered their reply speech. Only speech-recognition mishearing corrections are permitted now.',
+                  409
+                );
+              }
+            }
+
+            if (!existingSpeech.originalSttText) {
+              if (params.originalSttText?.trim()) {
+                existingSpeech.originalSttText = params.originalSttText.trim();
+              } else if (existingSpeech.text !== cleanedText) {
+                existingSpeech.originalSttText = existingSpeech.text;
+              }
+            }
+            if (existingSpeech.text !== cleanedText) {
+              existingSpeech.sttCorrected = true;
+            }
+            existingSpeech.text = cleanedText;
+            existingSpeech.rawSubmittedText = rawTrimmed;
+            if (params.spokenAudioUrl) {
+              existingSpeech.spokenAudioUrl = params.spokenAudioUrl;
+            }
+            if (curr.currentStage === 'TRIAL_CLOSING') {
+              curr.closingDeliveredByPlayer = true;
+              curr.playerClosingTranscript = cleanedText;
+              curr.rawPlayerClosingSubmitted = rawTrimmed;
+            } else {
+              curr.openingDeliveredByPlayer = true;
+            }
+            curr.updatedAt = new Date().toISOString();
+            return { next: curr, result: { caseState: curr, utterance: existingSpeech } };
+          }
+        }
 
         const utterance: TranscriptUtterance = {
           utteranceId: `ct_${crypto.randomBytes(6).toString('hex')}`,
@@ -1001,7 +1369,12 @@ export function createCourtEngine(baseDir?: string) {
           speakerId: params.speakerId,
           speakerName: params.speakerName,
           speakerRole: params.speakerRole,
-          text: params.text.trim(),
+          text: cleanedText,
+          ...(isPlayer ? { rawSubmittedText: rawTrimmed } : {}),
+          ...(params.originalSttText?.trim()
+            ? { originalSttText: params.originalSttText.trim() }
+            : {}),
+          ...(params.spokenAudioUrl ? { spokenAudioUrl: params.spokenAudioUrl } : {}),
           referencedEvidenceIds: validRefs,
           struckFromRecord: false,
           isAdvocacyOnly: params.isAdvocacyOnly,
@@ -1017,11 +1390,24 @@ export function createCourtEngine(baseDir?: string) {
           const nextShown = Array.from(
             new Set([...eff.shownInCourtEvidenceIds, ...validRefs])
           );
+          const prevSeenByChar = eff.witnessSeenEvidenceIdsByChar || {};
+          const activeWid = curr.activeWitnessId;
+          const nextSeenByChar =
+            activeWid && validRefs.length > 0
+              ? {
+                  ...prevSeenByChar,
+                  [activeWid]: Array.from(
+                    new Set([...(prevSeenByChar[activeWid] || []), ...validRefs])
+                  ),
+                }
+              : prevSeenByChar;
+
           const isCounselQuestion =
             params.speakerRole === 'PLAYER_COUNSEL' || params.speakerRole === 'OPPOSING_COUNSEL';
           curr.trialState = {
             ...eff,
             shownInCourtEvidenceIds: nextShown,
+            witnessSeenEvidenceIdsByChar: nextSeenByChar,
             directQuestionsAskedForActiveWitness:
               isCounselQuestion && curr.activeExaminationMode === 'DIRECT'
                 ? eff.directQuestionsAskedForActiveWitness + 1
@@ -1034,6 +1420,18 @@ export function createCourtEngine(baseDir?: string) {
               isCounselQuestion && curr.activeExaminationMode === 'RE_EXAMINATION'
                 ? eff.reExamQuestionsAskedForActiveWitness + 1
                 : eff.reExamQuestionsAskedForActiveWitness,
+            rawDirectAttemptsForActiveWitness:
+              isCounselQuestion && curr.activeExaminationMode === 'DIRECT'
+                ? (eff.rawDirectAttemptsForActiveWitness ?? eff.directQuestionsAskedForActiveWitness) + 1
+                : (eff.rawDirectAttemptsForActiveWitness ?? eff.directQuestionsAskedForActiveWitness),
+            rawCrossAttemptsForActiveWitness:
+              isCounselQuestion && curr.activeExaminationMode === 'CROSS'
+                ? (eff.rawCrossAttemptsForActiveWitness ?? eff.crossQuestionsAskedForActiveWitness) + 1
+                : (eff.rawCrossAttemptsForActiveWitness ?? eff.crossQuestionsAskedForActiveWitness),
+            rawReExamAttemptsForActiveWitness:
+              isCounselQuestion && curr.activeExaminationMode === 'RE_EXAMINATION'
+                ? (eff.rawReExamAttemptsForActiveWitness ?? eff.reExamQuestionsAskedForActiveWitness) + 1
+                : (eff.rawReExamAttemptsForActiveWitness ?? eff.reExamQuestionsAskedForActiveWitness),
           };
         }
 
@@ -1053,6 +1451,7 @@ export function createCourtEngine(baseDir?: string) {
           if (params.speakerRole === 'PLAYER_COUNSEL') {
             curr.closingDeliveredByPlayer = true;
             curr.playerClosingTranscript = utterance.text;
+            curr.rawPlayerClosingSubmitted = rawTrimmed;
           }
           if (params.speakerRole === 'OPPOSING_COUNSEL') {
             curr.closingDeliveredByOpponent = true;
@@ -1075,7 +1474,29 @@ export function createCourtEngine(baseDir?: string) {
     },
 
     /**
-     * Correct material STT mishearings without altering substantive speech content.
+     * Item #43: Associates a synthesized spoken audio clip URL with a recorded courtroom utterance
+     * so audio and transcript associations persist across refreshes and reconnections.
+     */
+    async attachSpokenAudioToUtterance(params: {
+      caseId: string;
+      utteranceId: string;
+      spokenAudioUrl: string;
+    }): Promise<CasePublic> {
+      return casesRepo.transact(params.caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
+        const utt = curr.courtTranscript.find((u) => u.utteranceId === params.utteranceId);
+        if (utt) {
+          utt.spokenAudioUrl = params.spokenAudioUrl;
+        }
+        curr.updatedAt = new Date().toISOString();
+        return { next: curr, result: curr };
+      });
+    },
+
+    /**
+     * Correct material STT mishearings without altering substantive witness-examination content.
+     * Review Point 7: Once Opposing Counsel has replied to an Opening or Closing speech,
+     * enforce strict mishearing bounds (no wholesale replacement after hearing the reply!).
      */
     async correctTranscriptSttError(params: {
       caseId: string;
@@ -1102,20 +1523,83 @@ export function createCourtEngine(baseDir?: string) {
           );
         }
 
+        const rawTrimmed = params.correctedText.trim();
+        const nextCleaned = sanitizePlayerSubmittedText(params.correctedText);
+        if (!nextCleaned) {
+          throw new LegalRuleError('EMPTY_CORRECTION', 'Corrected speech text cannot be empty.');
+        }
+
+        const isAdvocacyMonologue =
+          utt.isAdvocacyOnly &&
+          (utt.stage === 'TRIAL_OPENING' || utt.stage === 'TRIAL_CLOSING');
+
+        const opponentHasRepliedAfter =
+          isAdvocacyMonologue &&
+          curr.courtTranscript.some(
+            (u) =>
+              u.stage === utt.stage &&
+              u.speakerRole === 'OPPOSING_COUNSEL' &&
+              u.isAdvocacyOnly &&
+              !u.struckFromRecord &&
+              u.sequenceNumber > utt.sequenceNumber
+          );
+
         const baseline = utt.originalSttText || utt.text;
-        const check = isPermissibleSttCorrection(baseline, params.correctedText);
-        if (!check.allowed) {
-          throw new LegalRuleError('STT_EDIT_EXCEEDS_BOUNDS', check.reason || 'Correction rejected.');
+        if (opponentHasRepliedAfter) {
+          const check = isPermissiblePostReplyMishearingCorrection(baseline, nextCleaned);
+          if (!check.allowed) {
+            throw new LegalRuleError(
+              'CLOSING_LOCKED_AFTER_OPPONENT_REPLY',
+              check.reason ||
+                'Opposing counsel has already delivered their reply speech. Only speech-recognition mishearing corrections are permitted now.',
+              409
+            );
+          }
+        } else if (!isAdvocacyMonologue) {
+          const check = isPermissibleSttCorrection(baseline, nextCleaned);
+          if (!check.allowed) {
+            throw new LegalRuleError(
+              'STT_EDIT_EXCEEDS_BOUNDS',
+              check.reason || 'Correction rejected.',
+              400
+            );
+          }
+        } else {
+          // Before opponent reply, allow restoring dropped STT sentences while rejecting unrelated rewrites (M1.5).
+          const strictCheck = isPermissibleSttCorrection(baseline, nextCleaned);
+          if (!strictCheck.allowed) {
+            const baseWords = new Set(
+              (baseline.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(
+                (w) => !['the', 'and', 'for', 'that', 'with', 'this', 'from'].includes(w)
+              )
+            );
+            const nextWords = (nextCleaned.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(
+              (w) => !['the', 'and', 'for', 'that', 'with', 'this', 'from'].includes(w)
+            );
+            let shared = 0;
+            for (const w of nextWords) {
+              if (baseWords.has(w)) shared += 1;
+            }
+            const overlapRatio = baseWords.size > 0 ? shared / baseWords.size : 1;
+            if (overlapRatio < 0.2) {
+              throw new LegalRuleError(
+                'STT_EDIT_EXCEEDS_BOUNDS',
+                'Wholesale replacement exceeds STT mishearing bounds; use Save Corrected Speech on the speech draft box before requesting Verdict.'
+              );
+            }
+          }
         }
 
         if (!utt.originalSttText) {
           utt.originalSttText = utt.text;
         }
-        utt.text = params.correctedText.trim();
+        utt.text = nextCleaned;
+        utt.rawSubmittedText = rawTrimmed;
         utt.sttCorrected = true;
 
-        if (curr.currentStage === 'TRIAL_CLOSING' && utt.isAdvocacyOnly) {
+        if (utt.stage === 'TRIAL_CLOSING' && utt.isAdvocacyOnly) {
           curr.playerClosingTranscript = utt.text;
+          curr.rawPlayerClosingSubmitted = rawTrimmed;
         }
         curr.updatedAt = new Date().toISOString();
         return { next: curr, result: curr };
@@ -1364,6 +1848,7 @@ export function createCourtEngine(baseDir?: string) {
           );
           if (targetIdx >= 0) {
             const target = curr.courtTranscript[targetIdx]!;
+            const wasAlreadyStruck = target.struckFromRecord;
             target.struckFromRecord = true;
             target.strikeReason = `${params.ground}: ${params.rulingExplanation}`;
 
@@ -1382,6 +1867,27 @@ export function createCourtEngine(baseDir?: string) {
               ) {
                 nextUtt.struckFromRecord = true;
                 nextUtt.strikeReason = `Answer struck following sustained ${params.ground} objection.`;
+              }
+
+              // Item #8 & #41: A sustained objection MUST NOT consume an examination question allowance
+              // (while raw*AttemptsForActiveWitness remains incremented as a loop safety ceiling).
+              if (!wasAlreadyStruck && !target.isAdvocacyOnly) {
+                const eff = deriveEffectiveTrialState(curr).state;
+                curr.trialState = {
+                  ...eff,
+                  directQuestionsAskedForActiveWitness:
+                    curr.activeExaminationMode === 'DIRECT'
+                      ? Math.max(0, eff.directQuestionsAskedForActiveWitness - 1)
+                      : eff.directQuestionsAskedForActiveWitness,
+                  crossQuestionsAskedForActiveWitness:
+                    curr.activeExaminationMode === 'CROSS'
+                      ? Math.max(0, eff.crossQuestionsAskedForActiveWitness - 1)
+                      : eff.crossQuestionsAskedForActiveWitness,
+                  reExamQuestionsAskedForActiveWitness:
+                    curr.activeExaminationMode === 'RE_EXAMINATION'
+                      ? Math.max(0, eff.reExamQuestionsAskedForActiveWitness - 1)
+                      : eff.reExamQuestionsAskedForActiveWitness,
+                };
               }
             }
           }
@@ -1583,7 +2089,11 @@ export function createCourtEngine(baseDir?: string) {
       const existingLocked = await lockedVerdictRepo.get(caseId);
       if (existingLocked) {
         const currCase = await requireOwnedCase(caseId);
-        return { caseState: currCase, lockedVerdict: existingLocked };
+        // Preserve any spokenAudioUrl already synthesized onto currCase.verdict
+        const effectiveVerdict: VerdictLockedPublic = currCase.verdict?.spokenAudioUrl
+          ? { ...existingLocked, spokenAudioUrl: currCase.verdict.spokenAudioUrl }
+          : existingLocked;
+        return { caseState: currCase, lockedVerdict: effectiveVerdict };
       }
 
       await lockedVerdictRepo.put(caseId, verdict);
@@ -1609,6 +2119,33 @@ export function createCourtEngine(baseDir?: string) {
       });
 
       return { caseState: updatedCase, lockedVerdict: verdict };
+    },
+
+    /**
+     * Review Point 3: Attaches synthesized narration audio URL onto an already-locked Verdict
+     * WITHOUT touching `verdicts_locked` or altering a single character of the written judgment,
+     * outcome, reasons, or record hash.
+     */
+    async attachVerdictSpokenAudio(
+      caseId: string,
+      spokenAudioUrl: string
+    ): Promise<{ caseState: CasePublic; lockedVerdict: VerdictLockedPublic }> {
+      const updatedCase = await casesRepo.transact(caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${caseId} not found.`);
+        if (!curr.verdict || !curr.verdict.immutableLock) {
+          throw new LegalRuleError('VERDICT_NOT_LOCKED', 'Cannot attach verdict audio before verdict is locked.');
+        }
+        curr.verdict = {
+          ...curr.verdict,
+          spokenAudioUrl,
+        };
+        curr.updatedAt = new Date().toISOString();
+        return { next: curr, result: curr };
+      });
+      return {
+        caseState: updatedCase,
+        lockedVerdict: updatedCase.verdict!,
+      };
     },
   };
 }

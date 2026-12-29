@@ -128,7 +128,7 @@ gcloud run deploy the-record-stands \
   --session-affinity \
   --set-env-vars="NODE_ENV=production,ACCESS_PASSCODE=<choose-your-passcode>"
 ```
-Once deployed over HTTPS, either attach Secret Manager secrets (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `TALKINGAVATAR_API_KEY`, `FISH_API_KEY`) or unlock the app with your `ACCESS_PASSCODE`, tap **Audio & Vault**, and paste your `.env` block over HTTPS to store it in the server's AES-256-GCM encrypted runtime vault (`server_vault`).
+Once deployed over HTTPS, either store keys in the server's AES-256-GCM encrypted runtime vault (`server_vault/runtime_keys`) via **Audio & Vault**, or attach Secret Manager secrets as plain names (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `FISH_API_KEY`, `TALKINGAVATAR_API_KEY`) or game-prefixed names (`TRS_OPENAI_API_KEY`, `TRS_ANTHROPIC_API_KEY`, `TRS_FISH_API_KEY`, `TRS_TALKINGAVATAR_API_KEY`). At startup, the server logs any missing provider key by name only without printing secret values.
 
 ---
 

@@ -6,20 +6,28 @@
  * (player-visible dossier items, read/unread state, notebook, and public procedural rules).
  */
 
-import OpenAI from 'openai';
 import {
   NEW_ALBION_ASSIZE_RULES,
   type ObjectionGround,
 } from '../../../src/shared/rules.js';
 import type { CasePublic, VoiceReasoningEngine } from '../../../src/shared/types.js';
+import { resolveCaseThinkingProvider } from '../../config.js';
 import {
-  SERVER_CONFIG,
-  getProviderKey,
-  resolveVoiceReasoningEngine,
-} from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+  CaseProviderUnavailableError,
+  DailySpendLimitExceededError,
+  SpendLedgerUnavailableError,
+} from '../../security/session-auth.js';
 import { buildRefereeTutorProjection } from '../projections/case-projections.js';
 import { callClaudeNonJudgeJson } from '../voice/claude-nonjudge-client.js';
+import { callGptNonJudgeJson } from '../voice/gpt-nonjudge-client.js';
+
+function isFatalRefereeProviderOrCapError(err: unknown): boolean {
+  return (
+    err instanceof CaseProviderUnavailableError ||
+    err instanceof DailySpendLimitExceededError ||
+    err instanceof SpendLedgerUnavailableError
+  );
+}
 
 export const CASE_1_GRADUATION_QUOTE =
   "Well done, Counsel. You've learned the fundamentals. You're on your own now. For your next case, and each case thereafter, I'm available three times if you need me.";
@@ -121,8 +129,19 @@ export function getGuidedApprenticeshipPromptForState(casePublic: CasePublic): {
   }
 }
 
+const REFEREE_GUIDANCE_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    replyText: { type: 'string' },
+    referencedEvidenceIds: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['replyText', 'referencedEvidenceIds'],
+  additionalProperties: false,
+};
+
 /**
  * Investigative Consultation Reply Generator (strictly player-visible projection ONLY!)
+ * Routed exclusively to the case's locked `thinkingProvider` (`GPT` `gpt-6.2-sol` vs `CLAUDE`) with zero cross-provider fallback.
  */
 export async function generateRefereeInvestigativeGuidance(params: {
   casePublic: CasePublic;
@@ -130,7 +149,7 @@ export async function generateRefereeInvestigativeGuidance(params: {
   engine?: VoiceReasoningEngine | string | null;
 }): Promise<{ replyText: string; referencedEvidenceIds: string[] }> {
   const proj = buildRefereeTutorProjection(params.casePublic);
-  const selectedEngine = resolveVoiceReasoningEngine(params.engine);
+  const caseProvider = resolveCaseThinkingProvider(params.casePublic);
   const systemPrompt = [
     `You are the Senior Clerk Referee in "The Record Stands".`,
     `SECURITY & FAIRNESS RULE: You do NOT know the secret canonical truth—you have ONLY the player's legitimately available dossier summaries, read/unread flags, notebook, and the New Albion Assize Code.`,
@@ -143,98 +162,64 @@ export async function generateRefereeInvestigativeGuidance(params: {
     tutorProjection: proj,
   });
 
-  if (selectedEngine === 'FISH_CLAUDE' && getProviderKey('ANTHROPIC_API_KEY')) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const { parsed } = await callClaudeNonJudgeJson<{
-        replyText?: string;
-        referencedEvidenceIds?: string[];
-      }>({
-        caseId: params.casePublic.caseId,
-        operation: 'referee_investigative_consultation',
-        tier: 'FAST',
-        systemPrompt,
-        userPrompt: userPayload,
-        maxTokens: 900,
-      });
-      const validIds = (parsed.referencedEvidenceIds || []).filter((id) =>
-        proj.availableDossierSummaries.some((d) => d.evidenceId === id)
-      );
-      return {
-        replyText:
-          parsed.replyText ||
-          'Review unread items in your disclosure bundle and verify how each key exhibit will be authenticated in court.',
-        referencedEvidenceIds: validIds,
-      };
-    } catch {
-      // Fall through cleanly if transient error
+      const { parsed } =
+        caseProvider === 'GPT'
+          ? await callGptNonJudgeJson<{
+              replyText?: string;
+              referencedEvidenceIds?: string[];
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'referee_investigative_consultation',
+              tier: 'ARCHITECT',
+              systemPrompt,
+              userPrompt: userPayload,
+              maxTokens: attempt === 0 ? 2400 : 3400,
+              jsonSchema: REFEREE_GUIDANCE_JSON_SCHEMA,
+              schemaName: 'referee_guidance',
+            })
+          : await callClaudeNonJudgeJson<{
+              replyText?: string;
+              referencedEvidenceIds?: string[];
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'referee_investigative_consultation',
+              tier: 'FAST',
+              systemPrompt,
+              userPrompt: userPayload,
+              maxTokens: attempt === 0 ? 1400 : 2200,
+            });
+
+      if (parsed.replyText && parsed.replyText.trim().length > 0) {
+        const validIds = (parsed.referencedEvidenceIds || []).filter((id) =>
+          proj.availableDossierSummaries.some((d) => d.evidenceId === id)
+        );
+        return {
+          replyText: parsed.replyText.trim(),
+          referencedEvidenceIds: validIds,
+        };
+      }
+    } catch (err) {
+      if (isFatalRefereeProviderOrCapError(err)) throw err;
     }
   }
 
-  const apiKey = getProviderKey('OPENAI_API_KEY');
+  // B4: Built-in deterministic Mentor fallback using ONLY player's legitimate dossier summaries (never calls other provider!)
+  const unreadDocs = proj.availableDossierSummaries.filter((d) => !d.wasReadByPlayer).slice(0, 2);
+  const firstTwoDocs = proj.availableDossierSummaries.slice(0, 2);
+  const refIds = (unreadDocs.length > 0 ? unreadDocs : firstTwoDocs).map((d) => d.evidenceId);
+  const fallbackGuidance =
+    unreadDocs.length > 0
+      ? `Begin by reading your remaining unreviewed dossier files (${unreadDocs.map((d) => `${d.evidenceId}: "${d.title}"`).join(' and ')}) and cross-checking their timestamps and provenance against the statutory elements. Under Assize Code § 3, confirm which witness can authenticate each contested exhibit before trial.`
+      : firstTwoDocs.length >= 2
+        ? `Compare ${firstTwoDocs[0]!.evidenceId} ("${firstTwoDocs[0]!.title}") directly against ${firstTwoDocs[1]!.evidenceId} ("${firstTwoDocs[1]!.title}") for timing, custody, and provenance discrepancies, and ensure every exhibit central to your theory has a clear authentication route under Assize Code § 3.`
+        : 'Review unread items in your disclosure bundle and verify how each key exhibit will be authenticated in court under Assize Code § 3.';
 
-  if (!apiKey) {
-    const unread = proj.availableDossierSummaries.filter((d) => !d.wasReadByPlayer);
-    return {
-      replyText: unread.length
-        ? `Counsel, from the files currently on your desk, you have not yet examined ${unread
-            .slice(0, 3)
-            .map((u) => `${u.evidenceId} ("${u.title}")`)
-            .join(', ')}. Compare dates and provenance across those records before committing your theory.`
-        : `Compare the timestamps and provenance requirements across your read exhibits (${proj.availableDossierSummaries
-            .slice(0, 2)
-            .map((d) => d.evidenceId)
-            .join(' vs ')}) and ensure each statutory element has admissible support.`,
-      referencedEvidenceIds: unread.slice(0, 2).map((u) => u.evidenceId),
-    };
-  }
-
-  const client = new OpenAI({ apiKey, timeout: 45_000, maxRetries: 1 });
-  const startMs = Date.now();
-  const completion = await client.chat.completions.create({
-    model: SERVER_CONFIG.models.refereeModel,
-    response_format: { type: 'json_object' },
-    temperature: 0.4,
-    max_completion_tokens: 900,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPayload },
-    ],
-  });
-
-  const inTok = completion.usage?.prompt_tokens ?? 0;
-  const outTok = completion.usage?.completion_tokens ?? 0;
-  await recordProviderUsage({
-    caseId: params.casePublic.caseId,
-    provider: 'openai',
-    operation: 'referee_investigative_consultation',
-    model: SERVER_CONFIG.models.refereeModel,
-    inputTokens: inTok,
-    outputTokens: outTok,
-    estimatedCostUsd: Number(((inTok * 0.4 + outTok * 1.6) / 1_000_000).toFixed(6)),
-    latencyMs: Date.now() - startMs,
-  });
-
-  try {
-    const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}') as {
-      replyText?: string;
-      referencedEvidenceIds?: string[];
-    };
-    const validIds = (parsed.referencedEvidenceIds || []).filter((id) =>
-      proj.availableDossierSummaries.some((d) => d.evidenceId === id)
-    );
-    return {
-      replyText:
-        parsed.replyText ||
-        'Review unread items in your disclosure bundle and verify how each key exhibit will be authenticated in court.',
-      referencedEvidenceIds: validIds,
-    };
-  } catch {
-    return {
-      replyText:
-        'Examine any unread technical or witness records in your dossier and compare timestamps carefully before convening trial.',
-      referencedEvidenceIds: [],
-    };
-  }
+  return {
+    replyText: fallbackGuidance,
+    referencedEvidenceIds: refIds,
+  };
 }
 
 /**
@@ -313,80 +298,61 @@ export async function adjudicateCourtroomObjection(params: {
     targetUtteranceText: params.targetUtteranceText,
   });
 
-  if (
-    resolveVoiceReasoningEngine(params.engine) === 'FISH_CLAUDE' &&
-    getProviderKey('ANTHROPIC_API_KEY')
-  ) {
+  const caseProvider = resolveCaseThinkingProvider(params.casePublic);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const { parsed } = await callClaudeNonJudgeJson<{
-        ruling?: 'SUSTAINED' | 'OVERRULED';
-        explanation?: string;
-      }>({
-        caseId: params.casePublic.caseId,
-        operation: 'referee_objection_ruling',
-        tier: 'FAST',
-        systemPrompt: objSys,
-        userPrompt: objPayload,
-        maxTokens: 260,
-      });
-      return {
-        ruling: parsed.ruling === 'SUSTAINED' ? 'SUSTAINED' : 'OVERRULED',
-        explanation:
-          parsed.explanation ||
-          'Noted on the record; counsel may proceed strictly within the bounds of Assize Code § 4.',
-      };
-    } catch {
-      // fall through
+      const { parsed } =
+        caseProvider === 'GPT'
+          ? await callGptNonJudgeJson<{
+              ruling?: 'SUSTAINED' | 'OVERRULED';
+              explanation?: string;
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'referee_objection_ruling',
+              tier: 'ARCHITECT',
+              systemPrompt: objSys,
+              userPrompt: objPayload,
+              maxTokens: attempt === 0 ? 1200 : 1800,
+              schemaName: 'objection_ruling',
+              jsonSchema: {
+                type: 'object',
+                properties: {
+                  ruling: { type: 'string', enum: ['SUSTAINED', 'OVERRULED'] },
+                  explanation: { type: 'string' },
+                },
+                required: ['ruling', 'explanation'],
+                additionalProperties: false,
+              },
+            })
+          : await callClaudeNonJudgeJson<{
+              ruling?: 'SUSTAINED' | 'OVERRULED';
+              explanation?: string;
+            }>({
+              caseId: params.casePublic.caseId,
+              operation: 'referee_objection_ruling',
+              tier: 'FAST',
+              systemPrompt: objSys,
+              userPrompt: objPayload,
+              maxTokens: attempt === 0 ? 600 : 1000,
+            });
+
+      if (parsed.ruling === 'SUSTAINED' || parsed.ruling === 'OVERRULED') {
+        return {
+          ruling: parsed.ruling,
+          explanation:
+            parsed.explanation?.trim() ||
+            'Noted on the record; counsel may proceed strictly within the bounds of Assize Code § 4.',
+        };
+      }
+    } catch (err) {
+      if (isFatalRefereeProviderOrCapError(err)) throw err;
     }
   }
 
-  const apiKey = getProviderKey('OPENAI_API_KEY');
-  if (!apiKey) {
-    return {
-      ruling: 'OVERRULED',
-      explanation: 'The question goes to weight and credibility rather than admissibility; the witness may answer within personal knowledge.',
-    };
-  }
-
-  try {
-    const client = new OpenAI({ apiKey, timeout: 25_000 });
-    const resp = await client.chat.completions.create({
-      model: SERVER_CONFIG.models.refereeModel,
-      response_format: { type: 'json_object' },
-      temperature: 0.1,
-      max_completion_tokens: 260,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'You adjudicate procedural courtroom objections under the New Albion Assize Code based ONLY on the question/statement text, examination mode (DIRECT vs CROSS), and formal rules. Be balanced—sustain genuine rule breaches (leading on direct, pure speculation, badgering, misstating admitted record) and overrule tactical nitpicks. Return JSON: {"ruling":"SUSTAINED"|"OVERRULED","explanation":"1 crisp judicial sentence"}',
-        },
-        {
-          role: 'user',
-          content: JSON.stringify({
-            examinationMode: params.examinationMode,
-            raisedBy: params.raisedBy,
-            ground: params.ground,
-            argument: params.argument,
-            targetUtteranceText: params.targetUtteranceText,
-          }),
-        },
-      ],
-    });
-    const parsed = JSON.parse(resp.choices[0]?.message?.content || '{}') as {
-      ruling?: 'SUSTAINED' | 'OVERRULED';
-      explanation?: string;
-    };
-    return {
-      ruling: parsed.ruling === 'SUSTAINED' ? 'SUSTAINED' : 'OVERRULED',
-      explanation:
-        parsed.explanation ||
-        'Noted on the record; counsel may proceed strictly within the bounds of Assize Code § 4.',
-    };
-  } catch {
-    return {
-      ruling: 'OVERRULED',
-      explanation: 'Overruled; the Bench will assess evidentiary weight on the admitted record.',
-    };
-  }
+  // B4: Built-in deterministic objection ruling fallback on double bad/truncated output
+  return {
+    ruling: 'OVERRULED',
+    explanation:
+      'Noted on the record; counsel may proceed strictly within the bounds of Assize Code § 4.',
+  };
 }

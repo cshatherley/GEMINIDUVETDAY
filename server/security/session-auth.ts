@@ -11,9 +11,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
-import type { DetailedUsageTelemetry, UsageBucketBreakdown } from '../../src/shared/dev-types.js';
+import type {
+  AdminRuntimeSettingsPublic,
+  DetailedUsageTelemetry,
+  UsageBucketBreakdown,
+} from '../../src/shared/dev-types.js';
 import type { PlayerAccountSummaryPublic } from '../../src/shared/types.js';
-import { SERVER_CONFIG, setRuntimeVaultKeys, type ProviderRuntimeOverrides } from '../config.js';
+import {
+  SERVER_CONFIG,
+  getAdminThinkingProvider,
+  getDailySpendLimitUsd,
+  setAdminThinkingProvider,
+  setDailySpendLimitUsd,
+  setRuntimeVaultKeys,
+  type ProviderRuntimeOverrides,
+} from '../config.js';
 import { DomainRepository } from '../storage/store.js';
 
 const SESSION_SECRET =
@@ -557,6 +569,8 @@ export interface UsageLedgerRecord {
     operation: string;
     model: string;
     inputTokens?: number;
+    cachedInputTokens?: number;
+    cacheWriteInputTokens?: number;
     outputTokens?: number;
     durationSec?: number;
     mediaCount?: number;
@@ -637,6 +651,8 @@ export async function recordProviderUsage(entry: {
   operation: string;
   model: string;
   inputTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
   outputTokens?: number;
   durationSec?: number;
   mediaCount?: number;
@@ -644,11 +660,37 @@ export async function recordProviderUsage(entry: {
   latencyMs: number;
 }): Promise<void> {
   const bucketId = entry.caseId || entry.jobId || 'global_runtime';
+  const nowIso = new Date().toISOString();
+  const utcDate = nowIso.slice(0, 10);
   const { agent, stage } = classifyUsageAgentAndStage(
     entry.operation,
     entry.agent,
     entry.stage
   );
+  const countsTowardDailyCap =
+    entry.estimatedCostUsd > 0 &&
+    !isTestOrQaUsageBucket(bucketId) &&
+    !isTestOrQaUsageBucket(entry.caseId);
+
+  // Item 4: If today's atomic counter document does not exist yet (e.g. first paid call after deploy),
+  // read today's pre-existing ledger total BEFORE writing the current call so earlier-day spend is
+  // preserved and the current call is never counted twice.
+  let preExistingTodayLedgerSpendUsd = 0;
+  if (countsTowardDailyCap) {
+    const existingCounter = await dailySpendCounterRepo.get(`daily_spend_${utcDate}`);
+    if (!existingCounter || typeof existingCounter.totalSpendUsd !== 'number') {
+      const all = await usageRepo.listAll();
+      for (const rec of all) {
+        if (isTestOrQaUsageBucket(rec.id)) continue;
+        for (const e of rec.entries) {
+          if (isTestOrQaUsageBucket(e.caseId)) continue;
+          if (!e.timestamp || !e.timestamp.startsWith(utcDate)) continue;
+          preExistingTodayLedgerSpendUsd += e.estimatedCostUsd || 0;
+        }
+      }
+    }
+  }
+
   await usageRepo.transact(bucketId, (curr) => {
     const base: UsageLedgerRecord = curr || {
       id: bucketId,
@@ -656,7 +698,7 @@ export async function recordProviderUsage(entry: {
       totalEstimatedCostUsd: 0,
     };
     base.entries.push({
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
       ...entry,
       agent,
       stage,
@@ -666,6 +708,17 @@ export async function recordProviderUsage(entry: {
     );
     return { next: base, result: undefined };
   });
+
+  // B5(3), B5(4) & Item 4: Maintain an O(1) atomic per-UTC-day running total for the daily spend cap,
+  // seeded on creation from any earlier-day usage_ledger spend without double-counting the current call.
+  if (countsTowardDailyCap) {
+    await updateAtomicDailySpendCounter(
+      utcDate,
+      entry.estimatedCostUsd,
+      nowIso,
+      preExistingTodayLedgerSpendUsd
+    );
+  }
 }
 
 export function isTestOrQaUsageBucket(id?: string): boolean {
@@ -819,19 +872,114 @@ export async function getDetailedUsageTelemetry(
 }
 
 // ============================================================================
-// Encrypted Server-Only Provider Vault & Spend Baseline Metadata
+// Encrypted Server-Only Provider Vault, Admin Thinking Provider & Daily Spend Cap
 // ============================================================================
+/**
+ * B7: Scrubs API keys, Bearer tokens, and organization/project identifiers before logging
+ * any upstream error string on the server.
+ */
+export function scrubSecretsFromLogText(raw: string): string {
+  if (!raw) return '';
+  return String(raw)
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/\borg-[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_ORG]')
+    .replace(/\bproj_[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_PROJECT]');
+}
+
+export class DailySpendLimitExceededError extends Error {
+  public readonly statusCode = 429;
+  public readonly code = 'DAILY_SPEND_LIMIT_REACHED';
+  public readonly todaySpendUsd: number;
+  public readonly dailyLimitUsd: number;
+  constructor(todayUsd: number, limitUsd: number) {
+    super(
+      `Daily AI spending limit ($${limitUsd.toFixed(2)}/day) has been reached for today ($${todayUsd.toFixed(2)} spent). Your case progress is safely saved; an administrator can raise the daily limit in Developer / Admin Settings.`
+    );
+    this.name = 'DailySpendLimitExceededError';
+    this.todaySpendUsd = todayUsd;
+    this.dailyLimitUsd = limitUsd;
+  }
+}
+
+export class SpendLedgerUnavailableError extends Error {
+  public readonly statusCode = 503;
+  public readonly code = 'SPEND_LEDGER_UNAVAILABLE';
+  constructor(reason?: string) {
+    if (reason) {
+      console.error('[SpendLedgerUnavailable]', scrubSecretsFromLogText(reason));
+    }
+    super(
+      'The daily spending ledger is temporarily unreadable, so new paid courtroom calls are paused safely. Your progress is saved — please retry in a moment.'
+    );
+    this.name = 'SpendLedgerUnavailableError';
+  }
+}
+
+export class CaseProviderUnavailableError extends Error {
+  public readonly statusCode = 503;
+  public readonly code = 'CASE_THINKING_PROVIDER_UNAVAILABLE';
+  public readonly provider: 'CLAUDE' | 'GPT';
+  public readonly sanitizedLogDetail?: string;
+  constructor(provider: 'CLAUDE' | 'GPT', reason?: string) {
+    const scrubbed = reason ? scrubSecretsFromLogText(reason) : undefined;
+    if (scrubbed) {
+      console.warn(`[CaseProviderUnavailable] provider=${provider} detail=${scrubbed}`);
+    }
+    // B7: Player-facing message contains ZERO provider names and ZERO raw upstream error strings
+    super(
+      'The courtroom reasoning service for this brief is temporarily unavailable. To preserve case consistency, your brief never switches reasoning engines mid-case. Your progress is safely saved — please retry in a moment.'
+    );
+    this.name = 'CaseProviderUnavailableError';
+    this.provider = provider;
+    this.sanitizedLogDetail = scrubbed;
+  }
+}
+
 interface EncryptedVaultDoc {
-  id: 'runtime_keys' | 'vault_meta';
+  id: 'runtime_keys' | 'vault_meta' | 'admin_settings';
   ivHex?: string;
   tagHex?: string;
   cipherHex?: string;
   updatedAt: string;
   rotatedProviders?: Record<string, string>;
   spendBaselineStartedAt?: string | null;
+  defaultThinkingProvider?: 'CLAUDE' | 'GPT';
+  dailySpendLimitUsd?: number;
+}
+
+interface DailySpendCounterDoc {
+  id: string; // `daily_spend_YYYY-MM-DD`
+  utcDate: string;
+  totalSpendUsd: number;
+  callCount: number;
+  updatedAt: string;
 }
 
 const serverVaultRepo = new DomainRepository<EncryptedVaultDoc>('server_vault');
+const dailySpendCounterRepo = new DomainRepository<DailySpendCounterDoc>('server_vault');
+
+async function updateAtomicDailySpendCounter(
+  utcDate: string,
+  addedCostUsd: number,
+  nowIso: string,
+  seedIfMissingUsd = 0
+): Promise<void> {
+  const docId = `daily_spend_${utcDate}`;
+  await dailySpendCounterRepo.transact(docId, (curr) => {
+    const prevTotal =
+      curr && typeof curr.totalSpendUsd === 'number' ? curr.totalSpendUsd : seedIfMissingUsd;
+    const prevCalls = curr && typeof curr.callCount === 'number' ? curr.callCount : 0;
+    const next: DailySpendCounterDoc = {
+      id: docId,
+      utcDate,
+      totalSpendUsd: Number((prevTotal + addedCostUsd).toFixed(6)),
+      callCount: prevCalls + 1,
+      updatedAt: nowIso,
+    };
+    return { next, result: undefined };
+  });
+}
 
 function getVaultKey(): Buffer {
   return crypto.createHash('sha256').update(`vault:${SESSION_SECRET}`).digest();
@@ -962,10 +1110,154 @@ export async function getVaultRotationStatus(): Promise<{
   }
 }
 
+// B5(1): <= 30s (15s) multi-instance TTL cache so admin_settings updates propagate across Cloud Run instances
+const ADMIN_SETTINGS_CACHE_TTL_MS = 15_000;
+let adminSettingsLastSyncedAtMs = 0;
+let adminSettingsSyncedDataDir = '';
+
+export function expireAdminSettingsCacheForTest(): void {
+  adminSettingsLastSyncedAtMs = 0;
+}
+
+export async function refreshAdminRuntimeSettingsIfStale(force = false): Promise<string | null> {
+  const now = Date.now();
+  if (
+    !force &&
+    adminSettingsSyncedDataDir === SERVER_CONFIG.dataDir &&
+    adminSettingsLastSyncedAtMs > 0 &&
+    now - adminSettingsLastSyncedAtMs < ADMIN_SETTINGS_CACHE_TTL_MS
+  ) {
+    return null;
+  }
+  let updatedAt: string | null = null;
+  try {
+    const doc = await serverVaultRepo.get('admin_settings');
+    if (doc) {
+      updatedAt = doc.updatedAt || null;
+      if (doc.defaultThinkingProvider === 'CLAUDE' || doc.defaultThinkingProvider === 'GPT') {
+        setAdminThinkingProvider(doc.defaultThinkingProvider);
+      }
+      if (typeof doc.dailySpendLimitUsd === 'number' && doc.dailySpendLimitUsd >= 0.1) {
+        setDailySpendLimitUsd(doc.dailySpendLimitUsd);
+      }
+    }
+    adminSettingsLastSyncedAtMs = now;
+    adminSettingsSyncedDataDir = SERVER_CONFIG.dataDir;
+  } catch {
+    // keep current in-memory defaults if admin_settings cannot be read
+  }
+  return updatedAt;
+}
+
+let spendReadFaultForTest = false;
+
+export function setSpendReadFaultForTest(fault: boolean): void {
+  spendReadFaultForTest = fault;
+}
+
+/**
+ * B5(2), B5(3), B5(4):
+ * - Reads the O(1) atomic `daily_spend_YYYY-MM-DD` counter first (unaffected by >200 usage_ledger
+ *   documents and NEVER zeroed by `spendBaselineStartedAt` resets).
+ * - Falls back to summing today's non-test `usage_ledger` entries (ignoring `spendBaselineStartedAt`)
+ *   only when no atomic counter document exists yet for today.
+ * - When `opts.throwOnReadError` is true (used by `assertWithinDailySpendLimit`), fails CLOSED with
+ *   `SpendLedgerUnavailableError` (HTTP 503) instead of silently returning `$0`.
+ */
+export async function getTodaySpendUsd(opts?: { throwOnReadError?: boolean }): Promise<number> {
+  const todayPrefix = new Date().toISOString().slice(0, 10); // YYYY-MM-DD UTC
+  try {
+    if (spendReadFaultForTest) {
+      throw new Error('Injected spend ledger read fault');
+    }
+    const atomicCounter = await dailySpendCounterRepo.get(`daily_spend_${todayPrefix}`);
+    if (atomicCounter && typeof atomicCounter.totalSpendUsd === 'number') {
+      return Number(atomicCounter.totalSpendUsd.toFixed(5));
+    }
+
+    const all = await usageRepo.listAll();
+    let total = 0;
+    for (const rec of all) {
+      if (isTestOrQaUsageBucket(rec.id)) continue;
+      for (const e of rec.entries) {
+        if (isTestOrQaUsageBucket(e.caseId)) continue;
+        if (!e.timestamp || !e.timestamp.startsWith(todayPrefix)) continue;
+        total += e.estimatedCostUsd || 0;
+      }
+    }
+    return Number(total.toFixed(5));
+  } catch (err) {
+    if (opts?.throwOnReadError) {
+      throw new SpendLedgerUnavailableError(
+        err instanceof Error ? err.message : 'Unable to read daily spend counter'
+      );
+    }
+    return 0;
+  }
+}
+
+export async function assertWithinDailySpendLimit(): Promise<void> {
+  await refreshAdminRuntimeSettingsIfStale();
+  const limitUsd = getDailySpendLimitUsd();
+  if (!Number.isFinite(limitUsd) || limitUsd <= 0) return;
+  const todayUsd = await getTodaySpendUsd({ throwOnReadError: true });
+  if (todayUsd >= limitUsd) {
+    throw new DailySpendLimitExceededError(todayUsd, limitUsd);
+  }
+}
+
+export async function getAdminRuntimeSettingsPublic(): Promise<AdminRuntimeSettingsPublic> {
+  const updatedAt = await refreshAdminRuntimeSettingsIfStale(true);
+  const todaySpendUsd = await getTodaySpendUsd();
+  const dailySpendLimitUsd = getDailySpendLimitUsd();
+  return {
+    defaultThinkingProvider: getAdminThinkingProvider(),
+    dailySpendLimitUsd,
+    todaySpendUsd,
+    remainingDailyBudgetUsd: Number(Math.max(0, dailySpendLimitUsd - todaySpendUsd).toFixed(4)),
+    updatedAt,
+    modelsByProvider: {
+      CLAUDE: {
+        strongModel: SERVER_CONFIG.models.claudeUmpireArchitectModel,
+        fastWitnessModel: SERVER_CONFIG.models.claudeCharacterFastModel,
+        voiceLayer: `Fish Live 3 (${SERVER_CONFIG.models.fishLiveModel}) + ${SERVER_CONFIG.models.fishTtsModel}`,
+      },
+      GPT: {
+        strongModel: SERVER_CONFIG.models.gptStrongModel,
+        fastWitnessModel: SERVER_CONFIG.models.gptFastWitnessModel,
+        voiceLayer: `Fish Live 3 (${SERVER_CONFIG.models.fishLiveModel}) + ${SERVER_CONFIG.models.fishTtsModel}`,
+      },
+    },
+  };
+}
+
+export async function saveAdminRuntimeSettings(params: {
+  defaultThinkingProvider?: 'CLAUDE' | 'GPT';
+  dailySpendLimitUsd?: number;
+}): Promise<AdminRuntimeSettingsPublic> {
+  if (params.defaultThinkingProvider === 'CLAUDE' || params.defaultThinkingProvider === 'GPT') {
+    setAdminThinkingProvider(params.defaultThinkingProvider);
+  }
+  if (typeof params.dailySpendLimitUsd === 'number' && params.dailySpendLimitUsd >= 0.1) {
+    setDailySpendLimitUsd(params.dailySpendLimitUsd);
+  }
+  const nowIso = new Date().toISOString();
+  await serverVaultRepo.put('admin_settings', {
+    id: 'admin_settings',
+    updatedAt: nowIso,
+    defaultThinkingProvider: getAdminThinkingProvider(),
+    dailySpendLimitUsd: getDailySpendLimitUsd(),
+  });
+  adminSettingsLastSyncedAtMs = Date.now();
+  adminSettingsSyncedDataDir = SERVER_CONFIG.dataDir;
+  return getAdminRuntimeSettingsPublic();
+}
+
 export async function loadEncryptedRuntimeKeysOnBoot(): Promise<void> {
   const parsed = await readDecryptedVaultPayload();
   if (parsed.DEVELOPER_ACCESS_CODE) {
     customVaultDeveloperCode = parsed.DEVELOPER_ACCESS_CODE;
   }
   setRuntimeVaultKeys(parsed);
+  await refreshAdminRuntimeSettingsIfStale(true);
 }

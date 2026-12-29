@@ -13,7 +13,6 @@
  */
 
 import crypto from 'node:crypto';
-import OpenAI from 'openai';
 import type { AdvocateRole } from '../../../src/shared/rules.js';
 import type {
   CaseHistoryEntryPublic,
@@ -27,7 +26,8 @@ import type {
 } from '../../../src/shared/types.js';
 import {
   SERVER_CONFIG,
-  getProviderKey,
+  getAdminThinkingProvider,
+  resolveCaseThinkingProvider,
   resolveFishLive3VoiceForCharacter,
   resolveVoiceReasoningEngine,
 } from '../../config.js';
@@ -38,7 +38,7 @@ import {
   isPrimaryChambersPlayerId,
   linkCaseIdsToPlayerAccount,
   normalizeCaseReferenceCode,
-  recordProviderUsage,
+  refreshAdminRuntimeSettingsIfStale,
 } from '../../security/session-auth.js';
 import { DomainRepository } from '../../storage/store.js';
 import {
@@ -48,10 +48,8 @@ import {
   type PersonaScopedKnowledge,
 } from '../truth-vault/schema.js';
 import { createTruthVaultRepositories } from '../truth-vault/vault-repo.js';
-import {
-  LlmOutputTruncatedError,
-  callClaudeNonJudgeJson,
-} from '../voice/claude-nonjudge-client.js';
+import { callClaudeNonJudgeJson } from '../voice/claude-nonjudge-client.js';
+import { callGptNonJudgeJson } from '../voice/gpt-nonjudge-client.js';
 import {
   VERIFIED_TALKING_AVATARS,
   createDiversityManager,
@@ -180,77 +178,36 @@ function createSelectableJsonCaller(
   return {
     async callJson<T>(params: Parameters<LlmJsonCaller['callJson']>[0]) {
       const jobRecord = await jobsRepo.get(params.jobId).catch(() => null);
-      const selectedEngine = resolveVoiceReasoningEngine(jobRecord?.preferredEngine);
+      const jobProvider = jobRecord
+        ? resolveCaseThinkingProvider(jobRecord)
+        : getAdminThinkingProvider();
+      const isFast = params.model === SERVER_CONFIG.models.umpireFastModel;
 
-      if (selectedEngine === 'FISH_CLAUDE' && getProviderKey('ANTHROPIC_API_KEY')) {
-        const isFast = params.model === SERVER_CONFIG.models.umpireFastModel;
-        return callClaudeNonJudgeJson<T>({
+      if (jobProvider === 'GPT') {
+        // Request #44: Strong GPT model (gpt-6.2-sol) powers ALL Umpire case creation stages
+        return callGptNonJudgeJson<T>({
           jobId: params.jobId,
           caseId: params.caseId,
           operation: params.operation,
-          tier: isFast ? 'FAST' : 'ARCHITECT',
+          tier: 'ARCHITECT',
           systemPrompt: params.systemPrompt,
           userPrompt: params.userPrompt,
-          maxTokens: isFast ? 6_000 : Math.max(params.maxTokens || 16_000, 22_000),
+          maxTokens: isFast ? 8_000 : Math.max(params.maxTokens || 16_000, 22_000),
           jsonSchema: params.jsonSchema,
+          schemaName: params.schemaName || 'umpire_stage',
         });
       }
 
-      const apiKey = getProviderKey('OPENAI_API_KEY');
-      if (!apiKey) {
-        throw new Error(
-          'OPENAI_API_KEY is not configured on this server. Switch engine to Fish Live 3 + Claude or configure your OpenAI key.'
-        );
-      }
-      const client = new OpenAI({ apiKey, timeout: 180_000, maxRetries: 2 });
-      const startMs = Date.now();
-      const completion = await client.chat.completions.create({
-        model: params.model,
-        response_format: params.jsonSchema
-          ? {
-              type: 'json_schema',
-              json_schema: {
-                name: params.schemaName || 'umpire_stage',
-                strict: true,
-                schema: params.jsonSchema,
-              },
-            }
-          : { type: 'json_object' },
-        temperature: 0.8,
-        max_completion_tokens: params.maxTokens || 12_000,
-        messages: [
-          {
-            role: 'system',
-            content: `${params.systemPrompt}\n\nIMPORTANT: Return ONLY a valid JSON object matching the requested schema.`,
-          },
-          { role: 'user', content: params.userPrompt },
-        ],
-      });
-
-      const choice = completion.choices[0];
-      const content = choice?.message?.content || '{}';
-      const inTok = completion.usage?.prompt_tokens ?? 0;
-      const outTok = completion.usage?.completion_tokens ?? 0;
-      const costUsd = Number(((inTok * 2.5 + outTok * 10) / 1_000_000).toFixed(5));
-      await recordProviderUsage({
-        caseId: params.caseId,
+      return callClaudeNonJudgeJson<T>({
         jobId: params.jobId,
-        provider: 'openai',
+        caseId: params.caseId,
         operation: params.operation,
-        model: params.model,
-        inputTokens: inTok,
-        outputTokens: outTok,
-        estimatedCostUsd: costUsd,
-        latencyMs: Date.now() - startMs,
+        tier: isFast ? 'FAST' : 'ARCHITECT',
+        systemPrompt: params.systemPrompt,
+        userPrompt: params.userPrompt,
+        maxTokens: isFast ? 6_000 : Math.max(params.maxTokens || 16_000, 22_000),
+        jsonSchema: params.jsonSchema,
       });
-
-      if (choice?.finish_reason === 'length') {
-        throw new LlmOutputTruncatedError(
-          `OpenAI output truncated at max_completion_tokens (${outTok} tokens) during ${params.operation}.`
-        );
-      }
-
-      return { parsed: parseJsonResponse<T>(content), costUsd };
     },
   };
 }
@@ -281,6 +238,7 @@ export function createUmpireCompilationService(options?: {
     return {
       jobId: job.jobId,
       playerId: job.playerId,
+      thinkingProvider: resolveCaseThinkingProvider(job),
       caseNumberForPlayer: job.caseNumberForPlayer,
       isGuidedTutorial: job.isGuidedTutorial,
       requestedRole: job.requestedRole,
@@ -1151,6 +1109,7 @@ export function createUmpireCompilationService(options?: {
       const casePublic: CasePublic = {
         caseId,
         caseReferenceCode: computeCaseReferenceCode(caseId),
+        thinkingProvider: resolveCaseThinkingProvider(job),
         caseNumberForPlayer: job.caseNumberForPlayer,
         isGuidedTutorial: job.isGuidedTutorial,
         isReplayMode: false,
@@ -1317,6 +1276,7 @@ export function createUmpireCompilationService(options?: {
           ? params.forceGuidedTutorial
           : caseNumberForPlayer === 1;
 
+      await refreshAdminRuntimeSettingsIfStale();
       const jobId = `job_${crypto.randomBytes(8).toString('hex')}`;
       const generatedCaseId = `case_${crypto.randomBytes(8).toString('hex')}`;
       const now = new Date().toISOString();
@@ -1324,6 +1284,7 @@ export function createUmpireCompilationService(options?: {
       const initialRecord: InternalUmpireJobRecord = {
         jobId,
         playerId: params.playerId,
+        thinkingProvider: getAdminThinkingProvider(),
         preferredEngine: resolveVoiceReasoningEngine(params.engine),
         caseNumberForPlayer,
         isGuidedTutorial,
@@ -1472,6 +1433,7 @@ export function createUmpireCompilationService(options?: {
         ...structuredClone(source),
         caseId: replayCaseId,
         caseReferenceCode: computeCaseReferenceCode(replayCaseId),
+        thinkingProvider: resolveCaseThinkingProvider(source),
         isReplayMode: true,
         isGuidedTutorial: false,
         replaySourceLabel:

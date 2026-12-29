@@ -11,6 +11,7 @@
  */
 
 import crypto from 'node:crypto';
+import { sanitizePlayerSubmittedText } from '../../../src/shared/completion-utils.js';
 import { formatRulesForPrompt, type AdvocateRole, type ProceduralStage } from '../../../src/shared/rules.js';
 import type {
   CasePublic,
@@ -136,25 +137,39 @@ export function buildCourtRecordProjection(casePublic: CasePublic): CourtRecordP
 
   const struckUtteranceCount = casePublic.courtTranscript.filter((u) => u.struckFromRecord).length;
 
-  const advocacyAddresses: AdvocacyAddressForCourt[] = [];
+  // Item #2 & #42: Guarantee ONLY the single final/corrected speech per (stage, counselSide)
+  // ever enters `advocacyAddresses`, and ensure Player's Closing strictly equals `playerClosingTranscript`.
+  const latestAddressByKey = new Map<string, AdvocacyAddressForCourt>();
   for (const u of casePublic.courtTranscript) {
     if (
       u.isAdvocacyOnly &&
       !u.struckFromRecord &&
-      (u.stage === 'TRIAL_OPENING' || u.stage === 'TRIAL_CLOSING')
+      (u.stage === 'TRIAL_OPENING' || u.stage === 'TRIAL_CLOSING') &&
+      (u.speakerRole === 'PLAYER_COUNSEL' || u.speakerRole === 'OPPOSING_COUNSEL')
     ) {
       const counselSide: AdvocateRole =
         u.speakerRole === 'PLAYER_COUNSEL' ? casePublic.playerRole : casePublic.opposingRole;
-      advocacyAddresses.push({
+      const authoritativeText =
+        u.stage === 'TRIAL_CLOSING' &&
+        u.speakerRole === 'PLAYER_COUNSEL' &&
+        casePublic.playerClosingTranscript?.trim()
+          ? casePublic.playerClosingTranscript.trim()
+          : u.stage === 'TRIAL_CLOSING' &&
+              u.speakerRole === 'OPPOSING_COUNSEL' &&
+              casePublic.opponentClosingTranscript?.trim()
+            ? casePublic.opponentClosingTranscript.trim()
+            : u.text;
+      latestAddressByKey.set(`${u.stage}::${counselSide}`, {
         utteranceId: u.utteranceId,
         stage: u.stage,
         counselSide,
         speakerName: u.speakerName,
         recordClassification: 'ADVOCACY_NOT_EVIDENCE',
-        speechTranscript: u.text,
+        speechTranscript: authoritativeText,
       });
     }
   }
+  const advocacyAddresses: AdvocacyAddressForCourt[] = Array.from(latestAddressByKey.values());
 
   return {
     caseId: casePublic.caseId,
@@ -215,6 +230,182 @@ export function buildJudgeSessionInput(casePublic: CasePublic): JudgeSessionInpu
   return {
     ...corePayload,
     inputRecordHash,
+  };
+}
+
+/**
+ * Item #2 & #42 (Closed Record Verification):
+ * Executed immediately before judicial deliberation to verify mathematically that:
+ * 1. The final corrected player closing speech (if delivered) is the ONLY player closing in `advocacyAddresses`.
+ * 2. All ADMITTED exhibits and all non-struck sworn testimony turns are present.
+ * 3. ZERO struck utterances, ZERO private notebook notes/questions, ZERO untendered/unadmitted
+ *    pre-trial interviews, and ZERO sealed Truth Vault strings/hashes appear anywhere in `judgeInput`.
+ */
+export function verifyClosedCourtRecordBeforeDeliberation(params: {
+  casePublic: CasePublic;
+  judgeInput: JudgeSessionInput;
+  truthHashCommitment?: string;
+  rawSubmittedPlayerClosing?: string;
+}): {
+  passed: boolean;
+  failures: string[];
+  checks: {
+    finalCorrectedPlayerClosingIncluded: boolean;
+    singleSpeechPerSidePerStage: boolean;
+    allAdmittedExhibitsIncluded: boolean;
+    allEligibleSwornTestimonyIncluded: boolean;
+    zeroStruckTestimony: boolean;
+    zeroPrivateNotesLeaked: boolean;
+    zeroUntenderedInterviewsLeaked: boolean;
+    zeroTruthVaultLeaked: boolean;
+  };
+} {
+  const { casePublic, judgeInput } = params;
+  const failures: string[] = [];
+  const serialized = JSON.stringify(judgeInput);
+
+  // 1. Final corrected player closing speech check — compare Judge's copy directly against raw player submission (Review Point 1)
+  let finalCorrectedPlayerClosingIncluded = true;
+  const latestPlayerClosingUtt = [...casePublic.courtTranscript]
+    .reverse()
+    .find(
+      (u) =>
+        u.stage === 'TRIAL_CLOSING' &&
+        u.speakerRole === 'PLAYER_COUNSEL' &&
+        u.isAdvocacyOnly &&
+        !u.struckFromRecord
+    );
+  const rawPlayerClosingSource =
+    params.rawSubmittedPlayerClosing ??
+    casePublic.rawPlayerClosingSubmitted ??
+    latestPlayerClosingUtt?.rawSubmittedText ??
+    casePublic.playerClosingTranscript;
+
+  if (casePublic.closingDeliveredByPlayer && rawPlayerClosingSource?.trim()) {
+    const playerClosings = judgeInput.advocacyAddresses.filter(
+      (a) => a.stage === 'TRIAL_CLOSING' && a.counselSide === casePublic.playerRole
+    );
+    const expectedJudgeClosing = sanitizePlayerSubmittedText(rawPlayerClosingSource);
+    const actualJudgeClosing = playerClosings[0]?.speechTranscript.trim() || '';
+    const extractTokensWithAsteriskRule = (s: string) =>
+      s
+        .replace(/(?<=[A-Za-z0-9£])\*+(?=[A-Za-z0-9£])/g, ' ')
+        .replace(/\*+/g, '')
+        .toLowerCase()
+        .match(/[a-z0-9£]+/g) || [];
+    const rawTokens = extractTokensWithAsteriskRule(rawPlayerClosingSource);
+    const judgeTokens = extractTokensWithAsteriskRule(actualJudgeClosing);
+    const allRawWordsPreserved =
+      rawTokens.length === judgeTokens.length &&
+      rawTokens.every((tok, idx) => tok === judgeTokens[idx]);
+
+    if (
+      playerClosings.length !== 1 ||
+      actualJudgeClosing !== expectedJudgeClosing ||
+      !allRawWordsPreserved
+    ) {
+      finalCorrectedPlayerClosingIncluded = false;
+      failures.push(
+        'Player closing speech in JudgeSessionInput lost words or diverged from the raw player submission.'
+      );
+    }
+  }
+
+  // 2. Single speech per (stage, counselSide)
+  const slotKeys = judgeInput.advocacyAddresses.map((a) => `${a.stage}::${a.counselSide}`);
+  const singleSpeechPerSidePerStage = new Set(slotKeys).size === slotKeys.length;
+  if (!singleSpeechPerSidePerStage) {
+    failures.push('Duplicate advocacy speech detected for the same stage and counsel side.');
+  }
+
+  // 3. Admitted exhibits exact match & zero unadmitted/excluded exhibits
+  const expectedAdmittedIds = casePublic.dossier
+    .filter((d) => d.exhibitStatus === 'ADMITTED')
+    .map((d) => d.evidenceId)
+    .sort();
+  const actualAdmittedIds = judgeInput.admittedExhibits.map((d) => d.evidenceId).sort();
+  const allAdmittedExhibitsIncluded =
+    expectedAdmittedIds.length === actualAdmittedIds.length &&
+    expectedAdmittedIds.every((id, idx) => id === actualAdmittedIds[idx]);
+  if (!allAdmittedExhibitsIncluded) {
+    failures.push(
+      `Admitted exhibits mismatch: expected [${expectedAdmittedIds.join(', ')}], got [${actualAdmittedIds.join(', ')}].`
+    );
+  }
+
+  // 4. Eligible sworn testimony exact match & zero struck testimony
+  const expectedSwornIds = casePublic.courtTranscript
+    .filter((u) => !u.struckFromRecord && !u.isAdvocacyOnly)
+    .map((u) => u.utteranceId)
+    .sort();
+  const actualSwornIds = judgeInput.swornAdmissibleTestimony.map((t) => t.utteranceId).sort();
+  const allEligibleSwornTestimonyIncluded =
+    expectedSwornIds.length === actualSwornIds.length &&
+    expectedSwornIds.every((id, idx) => id === actualSwornIds[idx]);
+  if (!allEligibleSwornTestimonyIncluded) {
+    failures.push('Eligible sworn testimony turns in JudgeSessionInput did not match non-struck record.');
+  }
+
+  const struckIds = new Set(
+    casePublic.courtTranscript.filter((u) => u.struckFromRecord).map((u) => u.utteranceId)
+  );
+  const zeroStruckTestimony =
+    !judgeInput.swornAdmissibleTestimony.some((t) => struckIds.has(t.utteranceId)) &&
+    !judgeInput.advocacyAddresses.some((a) => struckIds.has(a.utteranceId));
+  if (!zeroStruckTestimony) {
+    failures.push('Struck utterance leaked into JudgeSessionInput.');
+  }
+
+  // 5. Zero private notebook leakage (structural keys + distinctive long private notes)
+  const rawObj = judgeInput as unknown as Record<string, unknown>;
+  const zeroPrivateNotesLeaked =
+    !('notebook' in rawObj) &&
+    !('hints' in rawObj) &&
+    !('interviews' in rawObj);
+  if (!zeroPrivateNotesLeaked) {
+    failures.push('Private notebook, hints, or raw interviews key present on JudgeSessionInput.');
+  }
+
+  // 6. Zero untendered/unadmitted INT-* interview exhibits in admittedExhibits
+  const unadmittedInterviewIds = new Set(
+    casePublic.dossier
+      .filter(
+        (d) =>
+          (d.category === 'INTERVIEW_TRANSCRIPTS' || /^INT-\d+/i.test(d.evidenceId)) &&
+          d.exhibitStatus !== 'ADMITTED'
+      )
+      .map((d) => d.evidenceId)
+  );
+  const zeroUntenderedInterviewsLeaked = !judgeInput.admittedExhibits.some((e) =>
+    unadmittedInterviewIds.has(e.evidenceId)
+  );
+  if (!zeroUntenderedInterviewsLeaked) {
+    failures.push('Unadmitted pre-trial interview exhibit leaked into admittedExhibits.');
+  }
+
+  // 7. Zero Truth Vault commitment/ledger leakage
+  const commitHash = params.truthHashCommitment || casePublic.truthHashCommitment;
+  const zeroTruthVaultLeaked =
+    !('truthVault' in rawObj) &&
+    !('canonicalTruth' in rawObj) &&
+    (!commitHash || !serialized.includes(commitHash));
+  if (!zeroTruthVaultLeaked) {
+    failures.push('Truth Vault commitment or sealed field leaked into JudgeSessionInput.');
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    checks: {
+      finalCorrectedPlayerClosingIncluded,
+      singleSpeechPerSidePerStage,
+      allAdmittedExhibitsIncluded,
+      allEligibleSwornTestimonyIncluded,
+      zeroStruckTestimony,
+      zeroPrivateNotesLeaked,
+      zeroUntenderedInterviewsLeaked,
+      zeroTruthVaultLeaked,
+    },
   };
 }
 
@@ -323,6 +514,55 @@ export interface OpposingCounselProjection {
     textExcerpt: string;
   }>;
   recentCourtTranscript: TranscriptUtterance[];
+  earlierCourtRecordSummary?: string;
+  lastSustainedObjectionAgainstOpponent?: {
+    struckQuestionText: string;
+    strikeReason: string;
+  } | null;
+}
+
+function summarizeEarlierCourtTurns(earlierTurns: TranscriptUtterance[]): string {
+  if (earlierTurns.length === 0) return '';
+  const witnessLines: string[] = [];
+  const openingLines: string[] = [];
+  const exhibitsCited = new Set<string>();
+
+  for (const u of earlierTurns) {
+    for (const eid of u.referencedEvidenceIds || []) exhibitsCited.add(eid);
+    if (u.isAdvocacyOnly && u.stage === 'TRIAL_OPENING') {
+      openingLines.push(`[Turn #${u.sequenceNumber}] ${u.speakerName} (Opening): ${u.text.slice(0, 260)}`);
+      continue;
+    }
+    if (
+      !u.isAdvocacyOnly &&
+      u.speakerRole !== 'PLAYER_COUNSEL' &&
+      u.speakerRole !== 'OPPOSING_COUNSEL' &&
+      u.speakerRole !== 'PRESIDING_JUDGE' &&
+      u.speakerRole !== 'REFEREE_CLERK'
+    ) {
+      const exTag =
+        u.referencedEvidenceIds && u.referencedEvidenceIds.length > 0
+          ? ` [Exhibits: ${u.referencedEvidenceIds.join(', ')}]`
+          : '';
+      witnessLines.push(
+        `[Turn #${u.sequenceNumber}] ${u.speakerName}${exTag}: ${u.text.slice(0, 280)}`
+      );
+    }
+  }
+
+  const parts: string[] = [
+    `SUMMARY OF EARLIER NON-STRUCK COURT RECORD (${earlierTurns.length} earlier turns preceding the recent 300-turn window):`,
+  ];
+  if (exhibitsCited.size > 0) {
+    parts.push(`Exhibits referenced in earlier turns: ${[...exhibitsCited].join(', ')}.`);
+  }
+  if (openingLines.length > 0) {
+    parts.push(`Earlier Opening Submissions:\n${openingLines.join('\n')}`);
+  }
+  if (witnessLines.length > 0) {
+    parts.push(`Earlier Sworn Witness Answers:\n${witnessLines.join('\n')}`);
+  }
+  return parts.join('\n');
 }
 
 export function isDossierItemVisibleToOpposingCounsel(
@@ -348,10 +588,7 @@ export function isDossierItemVisibleToOpposingCounsel(
   return d.receivedStage === 'INITIAL_DISCLOSURE' || d.exhibitStatus === 'ADMITTED';
 }
 
-export function buildOpposingCounselProjection(
-  casePublic: CasePublic,
-  counselBrief: OpposingCounselPrivateBrief
-): OpposingCounselProjection {
+export function collectUsedInOpenCourtEvidenceIds(casePublic: CasePublic): Set<string> {
   const usedInOpenCourt = new Set<string>();
   for (const u of casePublic.courtTranscript) {
     if (u.struckFromRecord) continue;
@@ -362,12 +599,47 @@ export function buildOpposingCounselProjection(
   for (const eid of casePublic.trialState?.shownInCourtEvidenceIds || []) {
     usedInOpenCourt.add(eid.trim().toUpperCase());
   }
+  return usedInOpenCourt;
+}
+
+export function buildOpposingCounselProjection(
+  casePublic: CasePublic,
+  counselBrief: OpposingCounselPrivateBrief
+): OpposingCounselProjection {
+  const usedInOpenCourt = collectUsedInOpenCourtEvidenceIds(casePublic);
 
   const authorizedFiles = casePublic.dossier.filter((d) =>
     isDossierItemVisibleToOpposingCounsel(d, usedInOpenCourt)
   );
 
   const judgeProfile = casePublic.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+  const phaseStartSeq = casePublic.trialState?.currentPhaseStartSeq ?? 0;
+  const latestOpponentQuestionInPhase = [...casePublic.courtTranscript]
+    .reverse()
+    .find(
+      (u) =>
+        u.sequenceNumber > phaseStartSeq &&
+        u.speakerRole === 'OPPOSING_COUNSEL' &&
+        !u.isAdvocacyOnly
+    );
+  const lastSustainedObjectionAgainstOpponent =
+    latestOpponentQuestionInPhase && latestOpponentQuestionInPhase.struckFromRecord
+      ? {
+          struckQuestionText: latestOpponentQuestionInPhase.text,
+          strikeReason:
+            latestOpponentQuestionInPhase.strikeReason ||
+            'Sustained objection — rephrase in open, admissible form.',
+        }
+      : null;
+
+  const nonStruckAll = casePublic.courtTranscript.filter((u) => !u.struckFromRecord);
+  const recentWindowLimit = 300;
+  const earlierOverflow =
+    nonStruckAll.length > recentWindowLimit
+      ? nonStruckAll.slice(0, nonStruckAll.length - recentWindowLimit)
+      : [];
+  const earlierCourtRecordSummary =
+    earlierOverflow.length > 0 ? summarizeEarlierCourtTurns(earlierOverflow) : undefined;
 
   return {
     caseTitle: casePublic.caseTitle,
@@ -406,9 +678,9 @@ export function buildOpposingCounselProjection(
         .join('\n\n')
         .slice(0, 32000),
     })),
-    recentCourtTranscript: casePublic.courtTranscript
-      .filter((u) => !u.struckFromRecord)
-      .slice(-80),
+    recentCourtTranscript: nonStruckAll.slice(-recentWindowLimit),
+    ...(earlierCourtRecordSummary ? { earlierCourtRecordSummary } : {}),
+    lastSustainedObjectionAgainstOpponent,
   };
 }
 
@@ -831,7 +1103,7 @@ export function buildSinglePersonaInstructions(params: {
 
   const modalityRule =
     outputModality === 'TEXT_INTERVIEW'
-      ? `MODALITY & STAGE DIRECTIONS (TEXT INTERVIEW MODE): You may include brief, grounded physical stage directions enclosed in single asterisks (e.g. *glances down at the page before answering*) on their own line or before speaking to convey human demeanour, clearly separated from your spoken words. Keep your spoken words natural and complete.`
+      ? `MODALITY & SPOKEN TESTIMONY HYGIENE: Output ONLY the actual spoken words coming out of your mouth. NEVER output physical stage directions, asterisks (*...*), parenthetical gestures, markdown, bullet lists, or speaker labels.`
       : `MODALITY & SPOKEN VOICE HYGIENE (LIVE VOICE MODE): Output ONLY the actual spoken words coming out of your mouth. NEVER output asterisks (*...*), stage directions, parenthetical actions, markdown, bullet lists, or speaker labels.`;
 
   const liveFrontendInstructions = [

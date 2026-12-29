@@ -7,6 +7,7 @@
  * (`GOOGLE_CLOUD_PROJECT=""`, `FIRESTORE_DATABASE_ID=""`). Zero spoilers logged.
  */
 
+process.env.TRS_DISABLE_FIRESTORE = '1';
 process.env.GOOGLE_CLOUD_PROJECT = '';
 process.env.GCLOUD_PROJECT = '';
 process.env.FIRESTORE_DATABASE_ID = '';
@@ -15,7 +16,6 @@ process.env.ACCESS_PASSCODE = '';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
-import path from 'node:path';
 import test from 'node:test';
 import WebSocket from 'ws';
 
@@ -37,79 +37,22 @@ import { createAppServer } from '../server/index.js';
 import {
   deriveEffectiveTrialState,
   getEligibleTrialWitnessesForSide,
-  type CanonicalCaseLedger,
   type CasePublic,
-  type OpposingCounselPrivateBrief,
-  type PersonaPrivateKnowledge,
 } from '../src/shared/types.js';
-
-const ISOLATED_SOURCE =
-  '/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/2859a2db-7ae7-4c3c-b332-b47ea2ea51de/scratch/marchbank-stage1-isolated-copy';
-const ORIG_CASE_ID = 'case_c7907639532f9b47';
-
-async function cloneIsolatedMarchbankToDir(targetDir: string, testCaseId: string): Promise<{
-  publicCase: CasePublic;
-  ledger: CanonicalCaseLedger;
-  oppBrief: OpposingCounselPrivateBrief;
-}> {
-  await fs.rm(targetDir, { recursive: true, force: true });
-  for (const ns of ['cases_public', 'truth_vault', 'persona_vault', 'opposing_vault']) {
-    await fs.mkdir(path.join(targetDir, ns), { recursive: true });
-  }
-
-  const pubRaw = JSON.parse(
-    await fs.readFile(path.join(ISOLATED_SOURCE, 'cases_public', `${ORIG_CASE_ID}.json`), 'utf8')
-  ) as CasePublic;
-  pubRaw.caseId = testCaseId;
-
-  const truthRaw = JSON.parse(
-    await fs.readFile(path.join(ISOLATED_SOURCE, 'truth_vault', `${ORIG_CASE_ID}.json`), 'utf8')
-  ) as CanonicalCaseLedger;
-  truthRaw.caseId = testCaseId;
-
-  const oppRaw = JSON.parse(
-    await fs.readFile(path.join(ISOLATED_SOURCE, 'opposing_vault', `${ORIG_CASE_ID}.json`), 'utf8')
-  ) as OpposingCounselPrivateBrief;
-  oppRaw.caseId = testCaseId;
-
-  await fs.writeFile(
-    path.join(targetDir, 'cases_public', `${testCaseId}.json`),
-    JSON.stringify(pubRaw, null, 2)
-  );
-  await fs.writeFile(
-    path.join(targetDir, 'truth_vault', `${testCaseId}.json`),
-    JSON.stringify(truthRaw, null, 2)
-  );
-  await fs.writeFile(
-    path.join(targetDir, 'opposing_vault', `${testCaseId}.json`),
-    JSON.stringify(oppRaw, null, 2)
-  );
-
-  const personaFiles = await fs.readdir(path.join(ISOLATED_SOURCE, 'persona_vault'));
-  for (const pf of personaFiles) {
-    if (!pf.startsWith(ORIG_CASE_ID)) continue;
-    const pk = JSON.parse(
-      await fs.readFile(path.join(ISOLATED_SOURCE, 'persona_vault', pf), 'utf8')
-    ) as PersonaPrivateKnowledge;
-    pk.caseId = testCaseId;
-    await fs.writeFile(
-      path.join(targetDir, 'persona_vault', pf.replace(ORIG_CASE_ID, testCaseId)),
-      JSON.stringify(pk, null, 2)
-    );
-  }
-
-  return { publicCase: pubRaw, ledger: truthRaw, oppBrief: oppRaw };
-}
+import { seedPortableFixtureToDir } from './fixtures/invented-trial-fixtures.js';
 
 test('M14.1 — Stage 1B & 1E Visibility Isolation Proof: Crown, Blind Judge, and Witness Continuity Boundaries', async () => {
   const tmpDir = `/tmp/m14_vis_${Date.now()}`;
   const caseId = 'm14_test_visibility_1b';
-  const { publicCase, oppBrief } = await cloneIsolatedMarchbankToDir(tmpDir, caseId);
+  const { casePublic: publicCase, opposingBrief: oppBrief } = await seedPortableFixtureToDir(
+    tmpDir,
+    caseId
+  );
 
   const engine = createCourtEngine(tmpDir);
   const vault = createTruthVaultRepositories(tmpDir);
 
-  // Confirm live snapshot baseline: INT-101..INT-104 are marked exhibitStatus='DISCLOSED_FILE' with receivedStage='PRE_TRIAL_INTERVIEW'
+  // Confirm baseline: INT-101..INT-104 are marked exhibitStatus='DISCLOSED_FILE' with receivedStage='PRE_TRIAL_INTERVIEW'
   const intDocs = publicCase.dossier.filter((d) => d.evidenceId.startsWith('INT-'));
   assert.equal(intDocs.length, 4);
   for (const doc of intDocs) {
@@ -121,20 +64,22 @@ test('M14.1 — Stage 1B & 1E Visibility Isolation Proof: Crown, Blind Judge, an
   const TRUTH_CANARY = 'CANARY_SEALED_TRUTH_9911';
   const NOTEBOOK_CANARY = 'CANARY_PRIVATE_NOTEBOOK_8822';
   const CLIENT_INT_CANARY = 'CANARY_CLIENT_INT101_7733';
-  const RAMAN_INT_CANARY = 'CANARY_RAMAN_INT103_6644';
+  const EXPERT_INT_CANARY = 'CANARY_EXPERT_INT103_6644';
 
   let c = await engine.casesRepo.transact(caseId, (curr) => {
     if (!curr) throw new Error('missing');
     curr.notebook.caseTheorySummary = `${curr.notebook.caseTheorySummary}\n${NOTEBOOK_CANARY}`;
-    curr.notebook.witnessQuestions.push({
-      questionId: 'wq_canary_court',
-      characterId: 'char_witness_2',
-      questionText: `Ask about ${NOTEBOOK_CANARY}`,
-      asked: false,
-      questionScope: 'COURT',
-      sortOrder: 999,
-      createdAt: new Date().toISOString(),
-    });
+    curr.notebook.witnessQuestions = [
+      ...(curr.notebook.witnessQuestions || []),
+      {
+        questionId: 'wq_canary_court',
+        characterId: 'char_witness_2',
+        questionText: `Ask about ${NOTEBOOK_CANARY}`,
+        asked: false,
+        questionScope: 'COURT',
+        createdAt: new Date().toISOString(),
+      },
+    ];
     const int101 = curr.dossier.find((d) => d.evidenceId === 'INT-101')!;
     int101.pages[0] = {
       ...int101.pages[0]!,
@@ -143,7 +88,7 @@ test('M14.1 — Stage 1B & 1E Visibility Isolation Proof: Crown, Blind Judge, an
     const int103 = curr.dossier.find((d) => d.evidenceId === 'INT-103')!;
     int103.pages[0] = {
       ...int103.pages[0]!,
-      body: `${int103.pages[0]!.body}\n${RAMAN_INT_CANARY}`,
+      body: `${int103.pages[0]!.body}\n${EXPERT_INT_CANARY}`,
     };
     return { next: curr, result: curr };
   });
@@ -160,7 +105,7 @@ test('M14.1 — Stage 1B & 1E Visibility Isolation Proof: Crown, Blind Judge, an
   assert.equal(crownJsonBefore.includes('INT-103'), false, 'Crown must NOT see INT-103 before open-court use');
   assert.equal(crownJsonBefore.includes('INT-104'), false, 'Crown must NOT see INT-104');
   assert.equal(crownJsonBefore.includes(CLIENT_INT_CANARY), false);
-  assert.equal(crownJsonBefore.includes(RAMAN_INT_CANARY), false);
+  assert.equal(crownJsonBefore.includes(EXPERT_INT_CANARY), false);
   assert.equal(crownJsonBefore.includes(NOTEBOOK_CANARY), false);
   assert.equal(crownJsonBefore.includes(TRUTH_CANARY), false);
 
@@ -174,7 +119,7 @@ test('M14.1 — Stage 1B & 1E Visibility Isolation Proof: Crown, Blind Judge, an
   const crownProjAfter = buildOpposingCounselProjection(c, oppBrief);
   const crownJsonAfter = JSON.stringify(crownProjAfter);
   assert.equal(crownProjAfter.disclosedDossier.some((d) => d.evidenceId === 'INT-103'), true);
-  assert.equal(crownJsonAfter.includes(RAMAN_INT_CANARY), true);
+  assert.equal(crownJsonAfter.includes(EXPERT_INT_CANARY), true);
   assert.equal(crownJsonAfter.includes('INT-101'), false, 'Client interview INT-101 must remain 100% private');
   assert.equal(crownJsonAfter.includes(CLIENT_INT_CANARY), false);
   assert.equal(crownJsonAfter.includes('INT-102'), false);
@@ -222,8 +167,8 @@ test('M14.1 — Stage 1B & 1E Visibility Isolation Proof: Crown, Blind Judge, an
   const swornTurn = await engine.appendCourtUtterance({
     caseId,
     speakerId: 'char_witness_2',
-    speakerName: 'Dr Priya Raman',
-    speakerRole: 'WITNESS',
+    speakerName: 'Dr. Priya Nair',
+    speakerRole: 'NEUTRAL_EXPERT_OR_WITNESS',
     text: 'I stand by my signed audit figures.',
     isAdvocacyOnly: false,
   });
@@ -239,33 +184,33 @@ test('M14.1 — Stage 1B & 1E Visibility Isolation Proof: Crown, Blind Judge, an
   assert.equal(judgeJson.includes(NOTEBOOK_CANARY), false);
   assert.equal(judgeInput.validSwornTestimonyIds.includes(swornTurn.utterance.utteranceId), true);
 
-  // 4. WITNESS PROJECTION & 1E CONTINUITY RETENTION (Pardew #16/#18 & Colebrook #50/#54 retained!)
-  const pardewKnowledge = (await vault.getSinglePersonaKnowledge(caseId, 'char_witness_3'))!;
-  const pardewProfile = c.cast.find((p) => p.characterId === 'char_witness_3')!;
-  const pardewHistory = buildChronologicalCharacterConversationHistory(c, 'char_witness_3');
-  assert.ok(pardewHistory.length >= 90, `Expected full Pardew history (>=90 turns), got ${pardewHistory.length}`);
+  // 4. WITNESS PROJECTION & 1E CONTINUITY RETENTION (90+/100+ turn pre-trial histories retained!)
+  const w3Knowledge = (await vault.getSinglePersonaKnowledge(caseId, 'char_witness_3'))!;
+  const w3Profile = c.cast.find((p) => p.characterId === 'char_witness_3')!;
+  const w3History = buildChronologicalCharacterConversationHistory(c, 'char_witness_3');
+  assert.ok(w3History.length >= 90, `Expected full witness_3 history (>=90 turns), got ${w3History.length}`);
 
-  const pardewShown = collectAllShownExhibitsForCharacter(c, 'char_witness_3', pardewKnowledge);
+  const w3Shown = collectAllShownExhibitsForCharacter(c, 'char_witness_3', w3Knowledge);
   assert.ok(
-    pardewShown.some((d) => d.evidenceId === 'DOC-103'),
-    'Pardew must always retain his own signed statement DOC-103'
+    w3Shown.some((d) => d.evidenceId === 'DOC-103'),
+    'Witness must always retain their own signed statement DOC-103'
   );
-  const pardewPrompt = buildSinglePersonaInstructions({
+  const w3Prompt = buildSinglePersonaInstructions({
     casePublic: c,
-    profile: pardewProfile,
-    knowledge: pardewKnowledge,
+    profile: w3Profile,
+    knowledge: w3Knowledge,
     contextMode: 'COURT_EXAMINATION',
     examinationType: 'DIRECT',
-    shownExhibits: pardewShown,
+    shownExhibits: w3Shown,
     ownPriorRecordedUtterances: [],
   }).liveFrontendInstructions;
-  assert.ok(pardewPrompt.includes('DOC-103'));
-  assert.equal(pardewPrompt.includes(CLIENT_INT_CANARY), false, 'Pardew must never see Helena INT-101');
-  assert.equal(pardewPrompt.includes(RAMAN_INT_CANARY), false, 'Pardew must never see Dr Raman INT-103');
-  assert.equal(pardewPrompt.includes(NOTEBOOK_CANARY), false);
+  assert.ok(w3Prompt.includes('DOC-103'));
+  assert.equal(w3Prompt.includes(CLIENT_INT_CANARY), false, 'Witness must never see client INT-101');
+  assert.equal(w3Prompt.includes(EXPERT_INT_CANARY), false, 'Witness must never see expert INT-103');
+  assert.equal(w3Prompt.includes(NOTEBOOK_CANARY), false);
 
-  const colebrookHistory = buildChronologicalCharacterConversationHistory(c, 'char_witness_1');
-  assert.ok(colebrookHistory.length >= 100, `Expected full Colebrook history (>=100 turns), got ${colebrookHistory.length}`);
+  const w1History = buildChronologicalCharacterConversationHistory(c, 'char_witness_1');
+  assert.ok(w1History.length >= 100, `Expected full witness_1 history (>=100 turns), got ${w1History.length}`);
 
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
@@ -273,7 +218,7 @@ test('M14.1 — Stage 1B & 1E Visibility Isolation Proof: Crown, Blind Judge, an
 test('M14.2 — Stage 1A & 1D Courtroom Engine Rules: Crown Opening Recovery, Accused Immunity, Out-of-Turn Lock, Uncalled Crown Witnesses & Scoped Sheets', async () => {
   const tmpDir = `/tmp/m14_rules_${Date.now()}`;
   const caseId = 'm14_test_rules_1a';
-  await cloneIsolatedMarchbankToDir(tmpDir, caseId);
+  await seedPortableFixtureToDir(tmpDir, caseId);
 
   const savedDataDir = SERVER_CONFIG.dataDir;
   SERVER_CONFIG.dataDir = tmpDir;
@@ -282,13 +227,13 @@ test('M14.2 — Stage 1A & 1D Courtroom Engine Rules: Crown Opening Recovery, Ac
   const engine = createCourtEngine(tmpDir);
   let c = (await engine.getCase(caseId))!;
 
-  // 1. Paused Marchbank state recovery: Crown opening is unpresented on UI (`crownOpeningPresented === false`)
+  // 1. Paused state recovery: Crown opening is unpresented on UI (`crownOpeningPresented === false`)
   const ts0 = deriveEffectiveTrialState(c);
   assert.equal(ts0.state.crownOpeningPresented, false);
   assert.equal(ts0.state.defenceOpeningPresented, true);
   assert.equal(ts0.subPhase, 'OPPONENT_OPENING_DUE');
 
-  // 2. Crown can NEVER call the Accused (`char_accused` Helena Marchbank)
+  // 2. Crown can NEVER call the Accused (`char_accused`)
   const crownEligible = getEligibleTrialWitnessesForSide(c, 'PROSECUTION');
   assert.equal(crownEligible.some((w) => w.courtRole === 'CLIENT_ACCUSED'), false);
   await assert.rejects(
@@ -296,7 +241,7 @@ test('M14.2 — Stage 1A & 1D Courtroom Engine Rules: Crown Opening Recovery, Ac
     (err: unknown) => err instanceof LegalRuleError && err.code === 'CROWN_CANNOT_CALL_ACCUSED'
   );
 
-  // 3. Have Crown call ONLY Dr Priya Raman (`char_witness_2`), leaving Adrian Colebrook (`char_witness_1`) uncalled!
+  // 3. Have Crown call ONLY `char_witness_2`, leaving `char_witness_1` uncalled!
   c = await engine.callWitnessToStand(caseId, 'char_witness_2', 'PROSECUTION');
   assert.equal(c.activeTurnOwner, 'OPPOSING_COUNSEL');
   assert.equal(c.activeExaminationMode, 'DIRECT');
@@ -346,19 +291,19 @@ test('M14.2 — Stage 1A & 1D Courtroom Engine Rules: Crown Opening Recovery, Ac
     (err: unknown) => err instanceof LegalRuleError && err.code === 'PHASE_END_CONFIRMATION_REQUIRED'
   );
 
-  // 5. Defence may call ANY witness the Crown didn't call — Adrian Colebrook (`char_witness_1`) included!
+  // 5. Defence may call ANY witness the Crown didn't call — `char_witness_1` included!
   const defenceEligible = getEligibleTrialWitnessesForSide(c, 'DEFENCE');
   const defenceIds = defenceEligible.map((w) => w.characterId);
   assert.ok(defenceIds.includes('char_accused'), 'Defence can call Accused');
-  assert.ok(defenceIds.includes('char_witness_3'), 'Defence can call Defence witness Pardew');
+  assert.ok(defenceIds.includes('char_witness_3'), 'Defence can call Defence witness');
   assert.ok(
     defenceIds.includes('char_witness_1'),
-    'Defence MUST be permitted to call Adrian Colebrook since Crown rested without calling him'
+    'Defence MUST be permitted to call char_witness_1 since Crown rested without calling him'
   );
   assert.equal(
     defenceIds.includes('char_witness_2'),
     false,
-    'Already-examined Dr Raman is not recalled as a fresh direct witness'
+    'Already-examined char_witness_2 is not recalled as a fresh direct witness'
   );
 
   c = await engine.callWitnessToStand(caseId, 'char_witness_1', 'DEFENCE');
@@ -366,31 +311,32 @@ test('M14.2 — Stage 1A & 1D Courtroom Engine Rules: Crown Opening Recovery, Ac
   assert.equal(c.activeExaminationMode, 'DIRECT');
   assert.equal(c.activeTurnOwner, 'PLAYER');
 
-  // 6. Separate Court Question Sheets preserve all 149 existing Interview Questions untouched
-  const origInterviewQCount = c.notebook.witnessQuestions.filter(
+  // 6. Separate Court Question Sheets preserve all existing Interview Questions untouched
+  const origQuestions = c.notebook.witnessQuestions || [];
+  const origInterviewQCount = origQuestions.filter(
     (q) => (q.questionScope ?? 'INTERVIEW') === 'INTERVIEW'
   ).length;
-  assert.equal(origInterviewQCount, 149);
+  assert.equal(origInterviewQCount, 12);
 
   c = await engine.updateNotebook(caseId, {
     witnessQuestions: [
-      ...c.notebook.witnessQuestions,
+      ...origQuestions,
       {
-        questionId: 'wq_court_colebrook_1',
+        questionId: 'wq_court_vance_1',
         characterId: 'char_witness_1',
-        questionText: 'Mr Colebrook, at 22:14 were you at your desk or in the corridor?',
+        questionText: 'Mr Vance, at 22:18 were you at your desk or in the loading bay?',
         asked: true,
         questionScope: 'COURT',
-        sortOrder: 0,
         createdAt: new Date().toISOString(),
       },
     ],
   });
-  const afterInterviewQs = c.notebook.witnessQuestions.filter(
+  const afterQuestions = c.notebook.witnessQuestions || [];
+  const afterInterviewQs = afterQuestions.filter(
     (q) => (q.questionScope ?? 'INTERVIEW') === 'INTERVIEW'
   );
-  const afterCourtQs = c.notebook.witnessQuestions.filter((q) => q.questionScope === 'COURT');
-  assert.equal(afterInterviewQs.length, 149);
+  const afterCourtQs = afterQuestions.filter((q) => q.questionScope === 'COURT');
+  assert.equal(afterInterviewQs.length, 12);
   assert.equal(afterCourtQs.length, 1);
   assert.equal(afterCourtQs[0]!.asked, true);
 
@@ -401,7 +347,7 @@ test('M14.2 — Stage 1A & 1D Courtroom Engine Rules: Crown Opening Recovery, Ac
 test('M14.3 — Stage 1D Deterministic DOC-107 & DOC-108 Plates Match Written Text Verbatim & Out-of-Turn HTTP/WS Lock', async () => {
   const tmpDir = `/tmp/m14_plates_${Date.now()}`;
   const caseId = 'm14_test_plates_1d';
-  const { publicCase } = await cloneIsolatedMarchbankToDir(tmpDir, caseId);
+  const { casePublic: publicCase } = await seedPortableFixtureToDir(tmpDir, caseId);
 
   const doc107 = publicCase.dossier.find((d) => d.evidenceId === 'DOC-107')!;
   const doc108 = publicCase.dossier.find((d) => d.evidenceId === 'DOC-108')!;
@@ -433,13 +379,13 @@ test('M14.3 — Stage 1D Deterministic DOC-107 & DOC-108 Plates Match Written Te
   assert.equal(svg107.includes('…'), false, 'DOC-107 SVG must not truncate any text with ellipsis');
   assert.equal(svg108.includes('…'), false, 'DOC-108 SVG must not truncate any text with ellipsis');
 
-  // DOC-107 exact evidentiary details (front Lantern Club receipt + reverse blue-ink 142 + observer note)
+  // DOC-107 exact evidentiary details from portable fixture (front Mitre Chop House receipt + reverse blue-ink 142)
   for (const token of [
-    'THE LANTERN CLUB',
-    '14/10/2026',
-    'R. SELWYN',
-    '£96.00',
-    '£168.75',
+    'MITRE CHOP HOUSE',
+    '14/11/2026',
+    'H. CORBISHLEY',
+    '£132.00',
+    '£148.50',
     'REVERSE',
     '142',
     'No currency sign',
@@ -447,18 +393,18 @@ test('M14.3 — Stage 1D Deterministic DOC-107 & DOC-108 Plates Match Written Te
     assert.ok(svg107.includes(token), `DOC-107 SVG missing exact written token: ${token}`);
   }
 
-  // DOC-108 exact Porter's Lodge Signing Book entries & cover notice
+  // DOC-108 exact Night Porter's Lodge Signing Book entries & cover notice
   for (const token of [
-    'J. Okafor',
-    '17:55',
-    '20:10',
-    'M. Lisle',
-    '18:36',
-    '19:05',
-    'A.C.',
+    'D. Patel',
+    '17:50',
+    '20:05',
+    'S. Mercer',
+    '18:30',
+    '19:10',
+    'M.V.',
     '22:31',
     '23:00',
-    '23:12',
+    '23:14',
     'lodge clock',
   ]) {
     assert.ok(svg108.includes(token), `DOC-108 SVG missing exact written token: ${token}`);

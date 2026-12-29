@@ -16,12 +16,16 @@ import type {
   CasePublic,
   PlayerAccountSummaryPublic,
   PostVerdictRevealPublic,
+  SpeechChunkGapWarning,
+  SpeechMishearingSuggestion,
+  ThinkingProvider,
   UmpireJobStatusPublic,
   VerdictLockedPublic,
   VoiceReasoningEngine,
 } from '../src/shared/types.js';
 
 import type {
+  AdminRuntimeSettingsPublic,
   DeveloperCaseInspectionBundle,
   DetailedUsageTelemetry,
 } from '../src/shared/dev-types.js';
@@ -314,6 +318,23 @@ export const apiClient = {
     return requestJson<{ usageTelemetry: DetailedUsageTelemetry }>(`/api/dev/usage${q}`);
   },
 
+  getAdminSettings() {
+    return requestJson<{ adminSettings: AdminRuntimeSettingsPublic }>('/api/dev/admin-settings');
+  },
+
+  saveAdminSettings(params: {
+    defaultThinkingProvider?: ThinkingProvider;
+    dailySpendLimitUsd?: number;
+  }) {
+    return requestJson<{ ok: boolean; adminSettings: AdminRuntimeSettingsPublic }>(
+      '/api/dev/admin-settings',
+      {
+        method: 'POST',
+        body: JSON.stringify(params),
+      }
+    );
+  },
+
   startNewGame(params?: { requestedRole?: AdvocateRole; forceGuidedTutorial?: boolean }) {
     return requestJson<UmpireJobStatusPublic>('/api/umpire/new-game', {
       method: 'POST',
@@ -407,23 +428,33 @@ export const apiClient = {
   },
 
   advanceStage(caseId: string, targetStage: ProceduralStage, opts?: { skipTts?: boolean }) {
-    return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
-      `/api/cases/${encodeURIComponent(caseId)}/stage`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ targetStage, skipTts: Boolean(opts?.skipTts) }),
-      }
-    );
+    return requestJson<{
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+      audioSynthesisWarning?: string;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/stage`, {
+      method: 'POST',
+      body: JSON.stringify({ targetStage, skipTts: Boolean(opts?.skipTts) }),
+    });
   },
 
-  submitOpening(caseId: string, transcript: string, opts?: { skipTts?: boolean }) {
+  submitOpening(
+    caseId: string,
+    transcript: string,
+    opts?: { skipTts?: boolean; originalSttText?: string }
+  ) {
     return requestJson<{
       caseData: CasePublic;
       playerUtteranceId: string;
       guidedPrompt: GuidedPromptInfo | null;
+      audioSynthesisWarning?: string;
     }>(`/api/cases/${encodeURIComponent(caseId)}/opening`, {
       method: 'POST',
-      body: JSON.stringify({ transcript, skipTts: Boolean(opts?.skipTts) }),
+      body: JSON.stringify({
+        transcript,
+        skipTts: Boolean(opts?.skipTts),
+        ...(opts?.originalSttText ? { originalSttText: opts.originalSttText } : {}),
+      }),
     });
   },
 
@@ -467,7 +498,10 @@ export const apiClient = {
     );
   },
 
-  restCase(caseId: string, opts: { confirmed: boolean; skipTts?: boolean }) {
+  restCase(
+    caseId: string,
+    opts: { confirmed: boolean; confirmZeroWitnesses?: boolean; skipTts?: boolean }
+  ) {
     return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
       `/api/cases/${encodeURIComponent(caseId)}/rest-case`,
       {
@@ -523,15 +557,21 @@ export const apiClient = {
     });
   },
 
-  tenderExhibit(caseId: string, evidenceId: string, foundationArgument: string) {
+  tenderExhibit(
+    caseId: string,
+    evidenceId: string,
+    foundationArgument: string,
+    alsoShowToActiveWitness?: boolean
+  ) {
     return requestJson<{
       exhibit: CasePublic['dossier'][number];
       challengedByOpponent: { ground: string; argument: string } | null;
+      shownToActiveWitness?: boolean;
       caseData: CasePublic;
       guidedPrompt: GuidedPromptInfo | null;
     }>(`/api/cases/${encodeURIComponent(caseId)}/tender-exhibit`, {
       method: 'POST',
-      body: JSON.stringify({ evidenceId, foundationArgument }),
+      body: JSON.stringify({ evidenceId, foundationArgument, alsoShowToActiveWitness }),
     });
   },
 
@@ -556,21 +596,43 @@ export const apiClient = {
     });
   },
 
-  transcribeAudio(audioBase64: string, mimeType: string, caseId?: string) {
-    return requestJson<{ text: string }>('/api/transcribe', {
+  transcribeAudio(
+    audioBase64: string,
+    mimeType: string,
+    caseId?: string,
+    audioChunks?: Array<{ audioBase64: string; mimeType: string }>
+  ) {
+    return requestJson<{
+      text: string;
+      rawOriginalText?: string;
+      suggestions?: SpeechMishearingSuggestion[];
+      chunkWarnings?: SpeechChunkGapWarning[];
+      chunkCount?: number;
+      totalDurationSec?: number;
+      keytermsUsedCount?: number;
+    }>('/api/transcribe', {
       method: 'POST',
-      body: JSON.stringify({ audioBase64, mimeType, caseId }),
+      body: JSON.stringify({ audioBase64, mimeType, caseId, audioChunks }),
     });
   },
 
-  submitClosing(caseId: string, transcript: string) {
+  submitClosing(
+    caseId: string,
+    transcript: string,
+    opts?: { skipTts?: boolean; originalSttText?: string }
+  ) {
     return requestJson<{
       playerClosingUtteranceId: string;
       caseData: CasePublic;
       guidedPrompt: GuidedPromptInfo | null;
+      audioSynthesisWarning?: string;
     }>(`/api/cases/${encodeURIComponent(caseId)}/closing`, {
       method: 'POST',
-      body: JSON.stringify({ transcript }),
+      body: JSON.stringify({
+        transcript,
+        ...(opts?.skipTts !== undefined ? { skipTts: Boolean(opts.skipTts) } : {}),
+        ...(opts?.originalSttText ? { originalSttText: opts.originalSttText } : {}),
+      }),
     });
   },
 
@@ -586,8 +648,26 @@ export const apiClient = {
       verdict: VerdictLockedPublic;
       caseData: CasePublic;
       guidedPrompt: GuidedPromptInfo | null;
+      audioSynthesisWarning?: string;
     }>(`/api/cases/${encodeURIComponent(caseId)}/verdict`, {
       method: 'POST',
+    });
+  },
+
+  retrySpeechAudio(
+    caseId: string,
+    target: 'VERDICT' | 'OPPONENT_CLOSING' | 'OPPONENT_OPENING'
+  ) {
+    return requestJson<{
+      ok: boolean;
+      target: 'VERDICT' | 'OPPONENT_CLOSING' | 'OPPONENT_OPENING';
+      audioUrl?: string;
+      audioSynthesisWarning?: string;
+      verdict?: VerdictLockedPublic;
+      caseData: CasePublic;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/retry-speech-audio`, {
+      method: 'POST',
+      body: JSON.stringify({ target }),
     });
   },
 

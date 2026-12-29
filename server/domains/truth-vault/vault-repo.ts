@@ -10,6 +10,7 @@
  *    `server/domains/opposition/`, or any public case/dossier endpoint.
  */
 
+import type { SavedJudgeDeliberationInputAudit } from '../../../src/shared/dev-types.js';
 import type { VerdictLockedPublic } from '../../../src/shared/types.js';
 import { DomainRepository } from '../../storage/store.js';
 import {
@@ -43,6 +44,12 @@ export function createTruthVaultRepositories(baseDir?: string) {
     immutableOnceWritten: true,
     baseDir,
   });
+  const judgeAuditRepo = new DomainRepository<SavedJudgeDeliberationInputAudit>(
+    'judge_audit_vault',
+    {
+      baseDir,
+    }
+  );
 
   return {
     /**
@@ -178,6 +185,29 @@ export function createTruthVaultRepositories(baseDir?: string) {
 
     async getOpposingBrief(caseId: string): Promise<OpposingCounselPrivateBrief | null> {
       return opposingRepo.get(caseId);
+    },
+
+    /**
+     * Item #42: Persist and retrieve a developer-only audit snapshot of the exact verified
+     * `JudgeSessionInput`, system prompt, and user payload supplied to the Blind Judge.
+     */
+    async saveDeveloperJudgeDeliberationInput(
+      audit: SavedJudgeDeliberationInputAudit
+    ): Promise<void> {
+      await judgeAuditRepo.put(audit.caseId, audit);
+    },
+
+    async readDeveloperJudgeDeliberationInput(
+      caseId: string,
+      capability: { verifiedDeveloperMode: true }
+    ): Promise<SavedJudgeDeliberationInputAudit | null> {
+      if (!capability || capability.verifiedDeveloperMode !== true) {
+        throw new SecurityIsolationViolationError(
+          `Developer Debug Mode capability required to inspect saved Judge deliberation payload for case ${caseId}.`
+        );
+      }
+      const saved = await judgeAuditRepo.get(caseId);
+      return saved ? Object.freeze(structuredClone(saved)) : null;
     },
 
     /**

@@ -34,6 +34,7 @@ export type CharacterCourtRole =
   | 'REFEREE_CLERK';
 
 export type VoiceReasoningEngine = 'FISH_CLAUDE' | 'OPENAI_LIVE';
+export type ThinkingProvider = 'CLAUDE' | 'GPT';
 
 export interface TalkingAvatarPublicConfig {
   avatarId: string; // Verified ID from ava1..ava29
@@ -153,6 +154,25 @@ export interface PlayerNotebook {
   witnessFreeformScratchpad?: Record<string, string>;
 }
 
+export interface SpeechMishearingSuggestion {
+  suggestionId: string;
+  heardText: string;
+  suggestedText: string;
+  reason: string;
+  matchIndex: number;
+  contextBefore?: string;
+  contextAfter?: string;
+}
+
+export interface SpeechChunkGapWarning {
+  chunkIndex: number;
+  totalChunks: number;
+  approxStartSec: number;
+  approxEndSec: number;
+  reason: 'EMPTY_AFTER_RETRY' | 'PROVIDER_ERROR';
+  message: string;
+}
+
 export interface TranscriptUtterance {
   utteranceId: string;
   sequenceNumber: number;
@@ -162,8 +182,10 @@ export interface TranscriptUtterance {
   speakerName: string;
   speakerRole: CharacterCourtRole | 'PLAYER_COUNSEL';
   text: string;
-  originalSttText?: string; // Preserved if player fixed a material STT typo
+  rawSubmittedText?: string; // Exact raw string submitted by player before asterisk unwrapping
+  originalSttText?: string; // Preserved original raw ASR transcript
   sttCorrected?: boolean;
+  spokenAudioUrl?: string; // Durable saved clip URL for zero-cost replay (#19 & #43)
   referencedEvidenceIds: string[];
   struckFromRecord: boolean;
   strikeReason?: string;
@@ -253,8 +275,8 @@ export interface VerdictLockedPublic {
   fullWrittenJudgment: string;
   spokenAudioUrl?: string;
   inputRecordHash: string;
-  provider: 'anthropic';
-  model: string;
+  provider?: 'anthropic' | 'openai';
+  model?: string;
   committedAt: string;
   immutableLock: true;
 }
@@ -395,6 +417,14 @@ export interface TrialProceedingsState {
   directQuestionsAskedForActiveWitness: number;
   crossQuestionsAskedForActiveWitness: number;
   reExamQuestionsAskedForActiveWitness: number;
+  rawDirectAttemptsForActiveWitness?: number;
+  rawCrossAttemptsForActiveWitness?: number;
+  rawReExamAttemptsForActiveWitness?: number;
+  currentPhaseStartSeq?: number;
+  lastHandoverAnnouncementText?: string;
+  lastHandoverSpeakerName?: string;
+  lastHandoverAudioUrl?: string;
+  witnessSeenEvidenceIdsByChar?: Record<string, string[]>;
   shownInCourtEvidenceIds: string[];
   latestStepAudioUrl?: string;
   latestStepAudioLabel?: string;
@@ -414,6 +444,7 @@ export interface EffectiveTrialTurnStatus {
 export interface CasePublic {
   caseId: string;
   caseReferenceCode?: string; // Deterministic human-readable Docket Ref e.g. ALB-7K4M-9P2X
+  thinkingProvider?: ThinkingProvider; // Immutable per-case provider lock ('CLAUDE' | 'GPT'); legacy cases default to 'CLAUDE'
   caseNumberForPlayer: number;
   isGuidedTutorial: boolean;
   isReplayMode: boolean;
@@ -451,6 +482,7 @@ export interface CasePublic {
   closingDeliveredByPlayer: boolean;
   closingDeliveredByOpponent: boolean;
   playerClosingTranscript?: string;
+  rawPlayerClosingSubmitted?: string;
   opponentClosingTranscript?: string;
   opponentClosingAudioUrl?: string;
   trialState?: TrialProceedingsState;
@@ -485,12 +517,36 @@ export function deriveEffectiveTrialState(c: CasePublic): EffectiveTrialTurnStat
     }
   }
 
-  // Reconcile exhibits referenced in open court
+  // Reconcile exhibits referenced in open court & per-witness seen exhibits (#11)
   const shownSet = new Set<string>(existing?.shownInCourtEvidenceIds || []);
+  const witnessSeenMap: Record<string, Set<string>> = {};
+  for (const [cid, list] of Object.entries(existing?.witnessSeenEvidenceIdsByChar || {})) {
+    witnessSeenMap[cid] = new Set(list);
+  }
+  // Include exhibits put to witnesses during pre-trial interviews
+  for (const iv of c.interviews) {
+    for (const u of iv.utterances) {
+      for (const eid of u.referencedEvidenceIds || []) {
+        if (!witnessSeenMap[iv.characterId]) witnessSeenMap[iv.characterId] = new Set();
+        witnessSeenMap[iv.characterId]!.add(eid);
+      }
+    }
+  }
+  // Include exhibits put directly to a witness on non-advocacy courtroom turns
   for (const u of c.courtTranscript) {
     if (!u.struckFromRecord) {
       for (const eid of u.referencedEvidenceIds || []) shownSet.add(eid);
+      if (!u.isAdvocacyOnly && u.speakerRole !== 'PLAYER_COUNSEL' && u.speakerRole !== 'OPPOSING_COUNSEL') {
+        for (const eid of u.referencedEvidenceIds || []) {
+          if (!witnessSeenMap[u.speakerId]) witnessSeenMap[u.speakerId] = new Set();
+          witnessSeenMap[u.speakerId]!.add(eid);
+        }
+      }
     }
+  }
+  const normalizedWitnessSeen: Record<string, string[]> = {};
+  for (const [cid, set] of Object.entries(witnessSeenMap)) {
+    normalizedWitnessSeen[cid] = Array.from(set);
   }
 
   // On a pre-Stage-1 paused Defence case at TRIAL_PROSECUTION_CASE with 0 sworn turns (like R v. Marchbank),
@@ -544,6 +600,23 @@ export function deriveEffectiveTrialState(c: CasePublic): EffectiveTrialTurnStat
     directQuestionsAskedForActiveWitness: existing?.directQuestionsAskedForActiveWitness ?? 0,
     crossQuestionsAskedForActiveWitness: existing?.crossQuestionsAskedForActiveWitness ?? 0,
     reExamQuestionsAskedForActiveWitness: existing?.reExamQuestionsAskedForActiveWitness ?? 0,
+    rawDirectAttemptsForActiveWitness:
+      existing?.rawDirectAttemptsForActiveWitness ??
+      existing?.directQuestionsAskedForActiveWitness ??
+      0,
+    rawCrossAttemptsForActiveWitness:
+      existing?.rawCrossAttemptsForActiveWitness ??
+      existing?.crossQuestionsAskedForActiveWitness ??
+      0,
+    rawReExamAttemptsForActiveWitness:
+      existing?.rawReExamAttemptsForActiveWitness ??
+      existing?.reExamQuestionsAskedForActiveWitness ??
+      0,
+    currentPhaseStartSeq: existing?.currentPhaseStartSeq ?? 0,
+    lastHandoverAnnouncementText: existing?.lastHandoverAnnouncementText,
+    lastHandoverSpeakerName: existing?.lastHandoverSpeakerName,
+    lastHandoverAudioUrl: existing?.lastHandoverAudioUrl,
+    witnessSeenEvidenceIdsByChar: normalizedWitnessSeen,
     shownInCourtEvidenceIds: Array.from(shownSet),
     latestStepAudioUrl: existing?.latestStepAudioUrl,
     latestStepAudioLabel: existing?.latestStepAudioLabel,
@@ -726,6 +799,7 @@ export type UmpireCompilationStage =
 export interface UmpireJobStatusPublic {
   jobId: string;
   playerId: string;
+  thinkingProvider?: ThinkingProvider;
   caseNumberForPlayer: number;
   isGuidedTutorial: boolean;
   requestedRole?: AdvocateRole;

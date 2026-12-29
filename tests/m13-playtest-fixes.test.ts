@@ -192,12 +192,12 @@ test('M13.1 — Witnesses receive their own signed statements verbatim, 5-part e
   // 3. Shown exhibit verbatim timestamp preserved & prior knowledge distinguished
   assert.match(voicePrompt, /08:12:09 BST/);
   assert.match(voicePrompt, /Clearly distinguish what you knew beforehand from what you are reading/);
-  // 4. Modality separation for stage directions
+  // 4. Part 1 Fix #12: Stage directions prohibited across BOTH voice and text modalities
   assert.match(voicePrompt, /NEVER output asterisks \(\*\.\.\.\*\), stage directions/);
-  assert.match(textPrompt, /physical stage directions enclosed in single asterisks/);
+  assert.match(textPrompt, /NEVER output physical stage directions, asterisks/);
 });
 
-test('M13.2 — Streaming stage-direction stripper removes *actions* across chunk boundaries while UI formatter styles them cleanly', () => {
+test('M13.2 — Streaming stage-direction stripper and UI formatter remove *actions* cleanly while escaping XSS', () => {
   const raw =
     '*adjusts spectacles and glances down at DOC-103* I signed that statement on the fifteenth, Counsel, *taps the margin lightly* and I stand by paragraph four.';
   const stripped = stripStageDirectionsForSpeech(raw);
@@ -223,9 +223,10 @@ test('M13.2 — Streaming stage-direction stripper removes *actions* across chun
   assert.equal(streamed.replace(/\s+/g, ' ').trim(), 'I signed that statement, Counsel.');
   assert.ok(!streamed.includes('*'));
 
-  // Verify UI HTML formatter renders stage directions as <em class="stage-direction-cue"> and escapes XSS
+  // Verify UI HTML formatter removes stage directions (Part 1 #12) and escapes XSS
   const html = renderFormattedUtteranceHtml('*leans forward* Answer: <script>alert(1)</script>');
-  assert.match(html, /<em class="stage-direction-cue"[^>]*>\*leans forward\*<\/em>/);
+  assert.ok(!html.includes('leans forward'));
+  assert.ok(!html.includes('*'));
   assert.ok(!html.includes('<script>'));
   assert.match(html, /&lt;script&gt;/);
 });
