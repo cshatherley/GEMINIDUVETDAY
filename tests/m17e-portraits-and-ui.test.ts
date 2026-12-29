@@ -210,3 +210,16 @@ test('Section D1: renderCourtroomV3Layout renders all top-down courtroom zones a
   assert.ok(prosecutionHtml.includes('LIVE MICROPHONE'));
 });
 
+test('Section D2: player-facing UI removes technical jargon (Fix STT, Talking Avatars, Barge-In, Text Fallback, Truth Vault)', () => {
+  const clientMain = fs.readFileSync(path.join(ROOT, 'client/main.ts'), 'utf8');
+  const postCaseUi = fs.readFileSync(path.join(ROOT, 'client/postcase-and-dev-ui.ts'), 'utf8');
+
+  assert.ok(!clientMain.includes('>Fix STT<'), 'Fix STT button text should be plain English');
+  assert.ok(!clientMain.includes('Talking Avatars'), 'Talking Avatars label should be removed');
+  assert.ok(!clientMain.includes('Interrupt / Barge-In'), 'Barge-In jargon should be plain English');
+  assert.ok(!clientMain.includes('use Text Fallback below'), 'Text Fallback jargon should be plain English');
+  assert.ok(!clientMain.includes('Canonical Truth Vault'), 'Canonical Truth Vault jargon should be plain English');
+  assert.ok(!postCaseUi.includes('zero access to the Truth Vault'), 'Player-facing Truth Vault jargon should be plain English');
+});
+
+

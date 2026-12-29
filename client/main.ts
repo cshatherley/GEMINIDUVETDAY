@@ -858,7 +858,7 @@ function renderCompilingView(): string {
     { id: 'ESTABLISHING_CASE', label: '1. Establishing original case concept & sealed factual ledger' },
     { id: 'COMPILING_EVIDENCE', label: '2. Drafting disclosure bundle, logs, statements & distractors' },
     { id: 'GENERATING_MEDIA', label: '3. Developing photographic plates & recorded audio exhibits' },
-    { id: 'CASTING_PERSONAS_AND_AVATARS', label: '4. Casting witness memories, voices & Talking Avatars' },
+    { id: 'CASTING_PERSONAS_AND_AVATARS', label: '4. Preparing witnesses, voices & courtroom portraits' },
     { id: 'CONFIGURING_COURT_AND_TUTOR', label: '5. Briefing blind opposing counsel & courtroom boundaries' },
     { id: 'VALIDATING_INTEGRITY', label: '6. Auditing timeline causality & blind-judge isolation' },
   ];
@@ -2425,7 +2425,7 @@ function renderSpeakTab(c: CasePublic): string {
                 <button id="btn-mic-mute" class="btn ${audioCtrl.micMuted ? 'btn-crimson' : ''}" type="button">
                   ${audioCtrl.micMuted ? 'Unmute Mic' : 'Mute Mic'}
                 </button>
-                <button id="btn-interrupt-witness" class="btn" type="button">Interrupt / Barge-In</button>
+                <button id="btn-interrupt-witness" class="btn" type="button">Interrupt Witness</button>
                 <button id="btn-toggle-ptt-mode" class="btn btn-compact" type="button">
                   Mode: ${audioCtrl.pushToTalkMode ? 'Hold-to-Speak' : 'Patient Auto'}
                 </button>
@@ -5993,7 +5993,7 @@ function bindDomEvents(): void {
       } catch (err) {
         state.voiceCallStatus = 'MIC_UNAVAILABLE';
         state.voiceCallDetail =
-          'Microphone permission denied or unavailable — use Text Fallback below.';
+          'Microphone unavailable — you can type your question below.';
         showToast(
           err instanceof Error
             ? `Microphone access failed (${err.message}). Text interrogation fallback is ready below.`
@@ -6898,7 +6898,7 @@ function bindDomEvents(): void {
   const btnUnseal = document.getElementById('btn-unseal-truth');
   if (btnUnseal) {
     btnUnseal.onclick = async () => {
-      state.loadingMessage = 'Unsealing Canonical Truth Vault & auditing trial record…';
+      state.loadingMessage = 'Unsealing what really happened & reviewing the trial…';
       render();
       try {
         const out = await apiClient.unsealTruthReveal(c.caseId);
@@ -6906,7 +6906,7 @@ function bindDomEvents(): void {
         state.currentCase = out.caseData;
         audioCtrl.playUiChime('SEAL');
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Truth Vault remained sealed', 'WARN');
+        showToast(err instanceof Error ? err.message : 'Could not unseal the full case record yet', 'WARN');
       } finally {
         state.loadingMessage = null;
         render();
