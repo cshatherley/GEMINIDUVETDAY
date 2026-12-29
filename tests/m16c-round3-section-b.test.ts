@@ -160,11 +160,11 @@ test('Item 3 — GPT and Claude live duplex never speak two answers after partia
           }
 
           // First vs second attempt spoken text (so a buggy retry would visibly speak a 2nd answer!)
-          const firstSpoken =
-            'I was in the committee room until about nine o clock and then I ';
+          const firstSpokenSentence1 =
+            'I was in the committee room until about nine o clock.';
+          const firstSpokenTail = ' Then I ';
           const secondRetryAnswer =
             'I left the building at half past nine by the side door.';
-          const deltaText = gptStreamAttempt === 1 ? firstSpoken : secondRetryAnswer;
 
           res.write(
             `data: ${JSON.stringify({
@@ -175,12 +175,27 @@ test('Item 3 — GPT and Claude live duplex never speak two answers after partia
               },
             })}\n\n`
           );
-          res.write(
-            `data: ${JSON.stringify({
-              type: 'response.output_text.delta',
-              delta: deltaText,
-            })}\n\n`
-          );
+          if (gptStreamAttempt === 1) {
+            res.write(
+              `data: ${JSON.stringify({
+                type: 'response.output_text.delta',
+                delta: firstSpokenSentence1,
+              })}\n\n`
+            );
+            res.write(
+              `data: ${JSON.stringify({
+                type: 'response.output_text.delta',
+                delta: firstSpokenTail,
+              })}\n\n`
+            );
+          } else {
+            res.write(
+              `data: ${JSON.stringify({
+                type: 'response.output_text.delta',
+                delta: secondRetryAnswer,
+              })}\n\n`
+            );
+          }
 
           if (gptScenario === 'REFUSAL_AFTER_SPOKEN' && gptStreamAttempt === 1) {
             res.write(
@@ -324,22 +339,35 @@ test('Item 3 — GPT and Claude live duplex never speak two answers after partia
             return;
           }
 
-          const firstSpoken =
-            'I was in the committee room until about nine o clock and then I ';
+          const firstSpokenSentence1 =
+            'I was in the committee room until about nine o clock.';
+          const firstSpokenTail = ' Then I ';
           const secondRetryAnswer =
             'I left the building at half past nine by the side door.';
-          const deltaText = claudeStreamAttempt === 1 ? firstSpoken : secondRetryAnswer;
 
           writeSse('content_block_start', {
             type: 'content_block_start',
             index: 0,
             content_block: { type: 'text', text: '' },
           });
-          writeSse('content_block_delta', {
-            type: 'content_block_delta',
-            index: 0,
-            delta: { type: 'text_delta', text: deltaText },
-          });
+          if (claudeStreamAttempt === 1) {
+            writeSse('content_block_delta', {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'text_delta', text: firstSpokenSentence1 },
+            });
+            writeSse('content_block_delta', {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'text_delta', text: firstSpokenTail },
+            });
+          } else {
+            writeSse('content_block_delta', {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'text_delta', text: secondRetryAnswer },
+            });
+          }
 
           if (claudeScenario === 'THROW_AFTER_SPOKEN' && claudeStreamAttempt === 1) {
             writeSse('error', {

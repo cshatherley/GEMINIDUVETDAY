@@ -19,6 +19,7 @@ import type {
 import {
   applyMishearingSuggestionAtPosition,
   resolveSpeechAudioRetryFeedback,
+  splitJudgmentReasonsAndFinalVerdict,
 } from '../src/shared/completion-utils.js';
 import { STAGE_LABELS } from '../src/shared/rules.js';
 import {
@@ -132,6 +133,7 @@ interface AppState {
   currentCase: CasePublic | null;
   guidedPrompt: GuidedPromptInfo | null;
   postVerdictReveal: PostVerdictRevealPublic | null;
+  verdictOutcomeRevealedByCase: Record<string, boolean>;
 
   // Workspace UI state
   activeTab: WorkspaceTab;
@@ -325,6 +327,7 @@ const state: AppState = {
   currentCase: null,
   guidedPrompt: null,
   postVerdictReveal: null,
+  verdictOutcomeRevealedByCase: {},
 
   activeTab: 'DOSSIER',
   theaterCollapsed: false,
@@ -387,6 +390,14 @@ const state: AppState = {
 
   activeModal: null,
 };
+
+function isVerdictOutcomeRevealed(c: CasePublic): boolean {
+  if (!c.verdict) return false;
+  if (c.currentStage === 'POST_TRIAL_REVEAL' || Boolean(state.postVerdictReveal)) {
+    return true;
+  }
+  return state.verdictOutcomeRevealedByCase[c.caseId] !== false;
+}
 
 function syncDefaultLibraryTab(): void {
   if (state.libraryTabManuallySelected) return;
@@ -2120,7 +2131,34 @@ function renderSpeakTab(c: CasePublic): string {
               }
             </section>
           `
-          : ''
+          : isExam && eff.turnOwner === 'PLAYER' && latestNonAdvocacyTurns.length > 0
+            ? `
+              <section class="chamber-card" style="padding:0.75rem 0.85rem;border-color:var(--border-subtle);" data-testid="current-player-qa-box">
+                <div style="font-family:var(--font-mono);font-size:0.72rem;color:var(--accent-brass);margin-bottom:0.4rem;">
+                  CURRENT QUESTION &amp; ANSWER · ${esc(activeChar.fullName.toUpperCase())}
+                </div>
+                <div style="display:flex;flex-direction:column;gap:0.4rem;">
+                  ${latestNonAdvocacyTurns
+                    .map(
+                      (u) => `
+                        <div style="font-size:0.88rem;line-height:1.42;${u.struckFromRecord ? 'opacity:0.55;text-decoration:line-through;' : ''}">
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);">
+                            <span>#${u.sequenceNumber} · ${esc(u.speakerName)} ${u.struckFromRecord ? '(STRUCK)' : ''}</span>
+                            ${
+                              u.spokenAudioUrl
+                                ? `<button type="button" class="btn-copy-chip" style="min-height:22px;padding:0.04rem 0.36rem;font-size:0.66rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}" title="Replay saved audio (no cost, does not advance trial)">🔊 Replay</button>`
+                                : ''
+                            }
+                          </div>
+                          <div>${renderFormattedUtteranceHtml(u.text, u.speakerRole)}</div>
+                        </div>
+                      `
+                    )
+                    .join('')}
+                </div>
+              </section>
+            `
+            : ''
       }
 
       ${
@@ -2829,6 +2867,10 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
   const admitted = c.dossier.filter((d) => d.exhibitStatus === 'ADMITTED');
   const excluded = c.dossier.filter((d) => d.exhibitStatus === 'EXCLUDED');
   const swornCount = c.courtTranscript.filter((u) => !u.struckFromRecord && !u.isAdvocacyOnly).length;
+  const verdictRevealed = isVerdictOutcomeRevealed(c);
+  const verdictSplit = c.verdict
+    ? splitJudgmentReasonsAndFinalVerdict(c.verdict.fullWrittenJudgment, c.verdict.verdict)
+    : null;
 
   return `
     <div>
@@ -2836,7 +2878,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
       ${
         c.verdict
           ? `
-        <section class="vellum-sheet" style="margin-top:0;margin-bottom:1rem;border:2px solid var(--accent-brass);">
+        <section class="vellum-sheet" style="margin-top:0;margin-bottom:1rem;border:2px solid var(--accent-brass);" data-testid="verdict-sheet">
           <div class="vellum-meta" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
             <span><strong>IN THE HIGH COURT OF ASSIZE OF NEW ALBION</strong></span>
             <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
@@ -2845,23 +2887,35 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                   ? `IMMUTABLE LOCK · ${esc(c.verdict.provider.toUpperCase())} (${esc(c.verdict.model)})`
                   : 'IMMUTABLE JUDICIAL SEAL'
               }</span>
-              <button
-                id="btn-copy-verdict"
-                type="button"
-                class="btn-copy-chip ${state.lastCopiedBadgeKey === 'verdict:judgment' ? 'copied-flash' : ''}"
-                data-copy-verdict="1"
-              >
-                ${state.lastCopiedBadgeKey === 'verdict:judgment' ? '✓ Copied Judgment' : '📋 Copy Judgment'}
-              </button>
+              ${
+                verdictRevealed
+                  ? `<button
+                      id="btn-copy-verdict"
+                      type="button"
+                      class="btn-copy-chip ${state.lastCopiedBadgeKey === 'verdict:judgment' ? 'copied-flash' : ''}"
+                      data-copy-verdict="1"
+                    >
+                      ${state.lastCopiedBadgeKey === 'verdict:judgment' ? '✓ Copied Judgment' : '📋 Copy Judgment'}
+                    </button>`
+                  : ''
+              }
             </div>
           </div>
+
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.6rem;">
-            <h2 style="font-size:1.7rem;">VERDICT: ${esc(c.verdict.verdict.replace('_', ' '))}</h2>
-            <span class="badge ${c.verdict.playerSucceeded ? 'badge-admitted' : 'badge-excluded'}" style="font-size:0.86rem;padding:0.35rem 0.7rem;">
-              ${c.verdict.playerSucceeded ? 'COUNSEL SUCCEEDED' : 'COUNSEL DEFEATED'}
-            </span>
+            <h2 style="font-size:1.5rem;">${
+              verdictRevealed
+                ? `JUDGMENT OF ${esc(c.verdict.presidingJudgeName.toUpperCase())}`
+                : `REASONS FOR JUDGMENT — ${esc(c.verdict.presidingJudgeName.toUpperCase())}`
+            }</h2>
+            ${
+              !verdictRevealed
+                ? `<button id="btn-skip-to-final-verdict" type="button" class="btn btn-compact btn-brass" data-testid="btn-skip-to-final-verdict">
+                    ⏭ Skip to Final Verdict
+                   </button>`
+                : ''
+            }
           </div>
-          <p style="font-weight:700;font-size:1.05rem;margin:0 0 0.7rem;">${esc(c.verdict.headlineSummary)}</p>
 
           ${
             c.verdict.spokenAudioUrl
@@ -2907,9 +2961,9 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
             <strong>Standard Applied:</strong> ${esc(c.verdict.burdenAndStandardApplied)}
           </div>
 
-          <div class="vellum-body" style="margin-bottom:0.9rem;">${esc(c.verdict.fullWrittenJudgment)}</div>
+          <div class="vellum-body" style="margin-bottom:0.9rem;">${esc(verdictSplit?.reasonsText || c.verdict.fullWrittenJudgment)}</div>
 
-          <div style="font-size:0.9rem;border-top:1px solid rgba(0,0,0,0.18);padding-top:0.7rem;">
+          <div style="font-size:0.9rem;border-top:1px solid rgba(0,0,0,0.18);padding-top:0.7rem;margin-bottom:0.85rem;">
             <strong>Cited Admitted Record Weight:</strong>
             <ul style="padding-left:1.2rem;margin:0.35rem 0;">
               ${c.verdict.evidentiaryWeightAnalysis
@@ -2925,11 +2979,40 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
           </div>
 
           ${
-            !state.postVerdictReveal
-              ? `<button id="btn-unseal-truth" class="btn btn-crimson btn-block" style="margin-top:1rem;" type="button">
-                  🔓 Break Wax Seal &amp; View Performance Score + Ground Truth
-                 </button>`
-              : ''
+            verdictRevealed
+              ? `
+                <div data-testid="final-verdict-pronouncement" style="padding:0.85rem;background:var(--bg-vellum-alt);border:2px solid var(--accent-brass);border-radius:var(--radius-sm);margin-top:0.65rem;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.45rem;">
+                    <h2 style="font-size:1.7rem;margin:0;">VERDICT: ${esc(c.verdict.verdict.replace('_', ' '))}</h2>
+                    <span class="badge ${c.verdict.playerSucceeded ? 'badge-admitted' : 'badge-excluded'}" style="font-size:0.86rem;padding:0.35rem 0.7rem;">
+                      ${c.verdict.playerSucceeded ? 'COUNSEL SUCCEEDED' : 'COUNSEL DEFEATED'}
+                    </span>
+                  </div>
+                  <p style="font-weight:700;font-size:1.03rem;margin:0 0 0.45rem;">${esc(c.verdict.headlineSummary)}</p>
+                  ${
+                    verdictSplit?.finalVerdictLine
+                      ? `<div style="font-size:0.94rem;font-style:italic;">${esc(verdictSplit.finalVerdictLine)}</div>`
+                      : ''
+                  }
+                </div>
+                ${
+                  !state.postVerdictReveal
+                    ? `<button id="btn-unseal-truth" class="btn btn-crimson btn-block" style="margin-top:1rem;" type="button">
+                        🔓 Break Wax Seal &amp; View Performance Score + Ground Truth
+                       </button>`
+                    : ''
+                }
+              `
+              : `
+                <div data-testid="verdict-pending-pronouncement" style="padding:0.85rem;background:var(--bg-vellum-alt);border:1px dashed var(--accent-brass);border-radius:var(--radius-sm);text-align:center;">
+                  <div style="font-family:var(--font-mono);font-size:0.78rem;margin-bottom:0.4rem;">
+                    THE COURT IS DELIVERING ITS REASONS — VERDICT PRONOUNCED LAST
+                  </div>
+                  <button id="btn-reveal-verdict-now" type="button" class="btn btn-brass btn-compact">
+                    Proceed to Final Verdict →
+                  </button>
+                </div>
+              `
           }
         </section>
       `
@@ -3153,7 +3236,7 @@ function renderWorkspaceView(): string {
       }
 
       ${
-        state.guidedPrompt
+        state.guidedPrompt && !(c.verdict && !isVerdictOutcomeRevealed(c))
           ? `
         <aside class="guided-banner" aria-label="Senior Clerk Apprenticeship Guidance">
           <div class="guided-banner-head">
@@ -3231,7 +3314,9 @@ function renderWorkspaceView(): string {
                     ? `${char.fullName} — ${charPrepTurns} recorded pre-trial turn${charPrepTurns === 1 ? '' : 's'}. Ready to continue questioning.`
                     : `${char.fullName} — Chambers Preparation. Inspect dossier exhibits or begin questioning.`
                   : c.verdict
-                    ? `Judgment locked: ${c.verdict.verdict.replace('_', ' ')}.`
+                    ? isVerdictOutcomeRevealed(c)
+                      ? `Judgment locked: ${c.verdict.verdict.replace('_', ' ')}.`
+                      : `${c.verdict.presidingJudgeName} is delivering the reasons for judgment.`
                     : c.activeWitnessId === char.characterId
                       ? `${char.fullName} sworn in the Witness Box.`
                       : `${char.fullName} (${formatCastRoleDisplay(char, c)}).`;
@@ -3384,9 +3469,17 @@ function renderModal(): string {
               Voice Volume (${Math.round(audioCtrl.mix.voiceVolume * 100)}%)
               <input id="rng-voice-vol" type="range" min="0" max="100" value="${Math.round(audioCtrl.mix.voiceVolume * 100)}" style="width:100%;" />
             </label>
-            <label style="display:block;font-size:0.85rem;">
+            <label style="display:block;font-size:0.85rem;margin-bottom:0.55rem;">
               Chambers Ambience (${Math.round(audioCtrl.mix.ambienceVolume * 100)}%)
               <input id="rng-amb-vol" type="range" min="0" max="50" value="${Math.round(audioCtrl.mix.ambienceVolume * 100)}" style="width:100%;" />
+            </label>
+            <label style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.45rem;">
+              <span><strong>Mute Sound Effects</strong> (Courtroom Foley &amp; cues only)</span>
+              <input id="chk-sfx-muted" type="checkbox" ${audioCtrl.mix.sfxMuted ? 'checked' : ''} />
+            </label>
+            <label style="display:block;font-size:0.85rem;">
+              Sound Effects Volume (${Math.round(audioCtrl.mix.sfxVolume * 100)}%)
+              <input id="rng-sfx-vol" type="range" min="0" max="100" value="${Math.round(audioCtrl.mix.sfxVolume * 100)}" style="width:100%;" />
             </label>
           </div>
 
@@ -4199,6 +4292,19 @@ function bindDomEvents(): void {
       audioCtrl.updateMix({ ambienceVolume: Number(rngAmb.value) / 100 });
     };
   }
+  const chkSfxMuted = document.getElementById('chk-sfx-muted') as HTMLInputElement | null;
+  if (chkSfxMuted) {
+    chkSfxMuted.onchange = () => {
+      audioCtrl.updateMix({ sfxMuted: chkSfxMuted.checked });
+      render();
+    };
+  }
+  const rngSfxVol = document.getElementById('rng-sfx-vol') as HTMLInputElement | null;
+  if (rngSfxVol) {
+    rngSfxVol.oninput = () => {
+      audioCtrl.updateMix({ sfxVolume: Number(rngSfxVol.value) / 100 });
+    };
+  }
   const formRotateKeys = document.getElementById('form-vault-rotate-keys') as HTMLFormElement | null;
   if (formRotateKeys) {
     formRotateKeys.onsubmit = async (e) => {
@@ -4493,9 +4599,9 @@ function bindDomEvents(): void {
   });
 
   const btnPrevPage = document.getElementById('btn-prev-page');
-  if (btnPrevPage) btnPrevPage.onclick = () => { state.selectedPageNumber -= 1; render(); };
+  if (btnPrevPage) btnPrevPage.onclick = () => { state.selectedPageNumber -= 1; audioCtrl.playCourtroomSfx('PAGE_TURN'); render(); };
   const btnNextPage = document.getElementById('btn-next-page');
-  if (btnNextPage) btnNextPage.onclick = () => { state.selectedPageNumber += 1; render(); };
+  if (btnNextPage) btnNextPage.onclick = () => { state.selectedPageNumber += 1; audioCtrl.playCourtroomSfx('PAGE_TURN'); render(); };
 
   document.querySelectorAll<HTMLElement>('[data-zoom-img]').forEach((img) => {
     img.onclick = () => {
@@ -4555,6 +4661,7 @@ function bindDomEvents(): void {
     const activeChar = getDisplayCharacter(c);
     state.shownExhibitInCall = eid;
     state.liveExhibitPickerOpen = false;
+    audioCtrl.playCourtroomSfx('EXHIBIT');
     const sentLive = audioCtrl.showExhibitOnLiveCall(eid);
     if (sentLive) {
       state.voiceCallDetail = `Put ${eid}${doc ? ` (${doc.title})` : ''} to ${activeChar.fullName} — listening to acknowledgement…`;
@@ -5957,6 +6064,7 @@ function bindDomEvents(): void {
   if (btnObjection) {
     btnObjection.onclick = () => {
       audioCtrl.stopRecordedClip();
+      audioCtrl.playCourtroomSfx('OBJECTION');
       state.modalObjectionTargetEvidenceId = undefined;
       state.activeModal = 'RAISE_OBJECTION';
       render();
@@ -6346,8 +6454,10 @@ function bindDomEvents(): void {
     const savedClosing = (c.playerClosingTranscript || '').trim();
 
     await audioCtrl.stopLiveCharacterCall();
+    audioCtrl.stopRecordedClip();
+    audioCtrl.startJudgeRetiringSfx();
     state.loadingMessage =
-      'Verifying Closed Court Record & retiring Presiding Judge for blind deliberation…';
+      'All rise — Presiding Judge retiring for blind deliberation on the Closed Court Record…';
     render();
     try {
       if (
@@ -6363,31 +6473,84 @@ function bindDomEvents(): void {
       const out = await apiClient.requestVerdict(c.caseId);
       state.currentCase = out.caseData;
       state.guidedPrompt = out.guidedPrompt;
+      state.verdictOutcomeRevealedByCase[c.caseId] = false;
       state.liveRollingSpeaker = out.verdict.presidingJudgeName;
-      state.liveRollingText = out.verdict.headlineSummary;
+      state.liveRollingText = 'Delivering reasons for judgment…';
       state.activeTab = 'DOCKET';
-      audioCtrl.playUiChime('SEAL');
       void refreshDeveloperInspection(true);
+
+      // Section A (#7): Three oak knocks + courtroom hush before judicial speech begins (never over speech!)
+      await audioCtrl.playJudgeReturningSfx();
+      state.loadingMessage = null;
+      render();
+
       if (out.audioSynthesisWarning) {
         showToast(
-          `Written judgment locked (${out.verdict.verdict}). ${out.audioSynthesisWarning}`,
+          `Written judgment locked. ${out.audioSynthesisWarning}`,
           'WARN'
         );
       } else {
-        showToast(`Judgment delivered & locked: ${out.verdict.verdict}`, 'SUCCESS');
+        showToast(
+          `${out.verdict.presidingJudgeName} has returned to deliver judgment.`,
+          'SUCCESS'
+        );
+        if (out.verdict.spokenAudioUrl && !audioCtrl.mix.quietMode) {
+          void audioCtrl.playRecordedClipUrl(out.verdict.spokenAudioUrl, {
+            bypassQuietMode: false,
+            onStateChange: () => {
+              if (!audioCtrl.isClipPlaying && state.verdictOutcomeRevealedByCase[c.caseId] === false) {
+                state.verdictOutcomeRevealedByCase[c.caseId] = true;
+              }
+              render();
+            },
+          });
+        }
       }
     } catch (err) {
+      audioCtrl.stopRetiringDeliberationSfx();
       showToast(
         err instanceof Error
           ? err.message
           : 'Judicial deliberation paused — retry when Judge service is available.',
         'WARN'
       );
-    } finally {
       state.loadingMessage = null;
       render();
     }
   };
+
+  const revealVerdictOutcomeNow = () => {
+    audioCtrl.stopRetiringDeliberationSfx();
+    state.verdictOutcomeRevealedByCase[c.caseId] = true;
+    render();
+  };
+  const btnSkipVerdict = document.getElementById('btn-skip-to-final-verdict');
+  const btnRevealVerdictNow = document.getElementById('btn-reveal-verdict-now');
+  if (btnSkipVerdict) btnSkipVerdict.onclick = revealVerdictOutcomeNow;
+  if (btnRevealVerdictNow) btnRevealVerdictNow.onclick = revealVerdictOutcomeNow;
+
+  const verdictAudioEl = document.querySelector<HTMLAudioElement>(
+    'audio[data-preserve-audio="judicial-verdict"]'
+  );
+  if (verdictAudioEl && c.verdict && !isVerdictOutcomeRevealed(c)) {
+    verdictAudioEl.ontimeupdate = () => {
+      if (
+        Number.isFinite(verdictAudioEl.duration) &&
+        verdictAudioEl.duration > 4 &&
+        verdictAudioEl.currentTime >= verdictAudioEl.duration - 3.5 &&
+        state.verdictOutcomeRevealedByCase[c.caseId] === false
+      ) {
+        state.verdictOutcomeRevealedByCase[c.caseId] = true;
+        render();
+      }
+    };
+    verdictAudioEl.onended = () => {
+      if (state.verdictOutcomeRevealedByCase[c.caseId] === false) {
+        state.verdictOutcomeRevealedByCase[c.caseId] = true;
+        render();
+      }
+    };
+  }
 
   const btnVerdict1 = document.getElementById('btn-request-verdict');
   const btnVerdict2 = document.getElementById('btn-request-verdict-docket');
