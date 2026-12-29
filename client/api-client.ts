@@ -420,6 +420,47 @@ export const apiClient = {
     });
   },
 
+  precheckClerkRequest(caseId: string, query: string) {
+    return requestJson<{
+      matchedLead?: CasePublic['investigativeLeads'] extends Array<infer T> ? T : never;
+      didYouMeanPrompt?: string;
+      askAgainForFree: boolean;
+      canProceedDirectly: boolean;
+      neutralMessage: string;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/clerk-request/precheck`, {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    });
+  },
+
+  submitClerkRequest(
+    caseId: string,
+    params: { leadId?: string; somethingElseQuery?: string; playerReason: string }
+  ) {
+    return requestJson<{
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+      refunded: boolean;
+      requestRecord: NonNullable<CasePublic['clerkRequests']>[number];
+    }>(`/api/cases/${encodeURIComponent(caseId)}/clerk-request`, {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  raisePointOfOrder(caseId: string, submission: string) {
+    return requestJson<{
+      rulingText: string;
+      raisedUtteranceId: string;
+      ruledUtteranceId: string;
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/point-of-order`, {
+      method: 'POST',
+      body: JSON.stringify({ submission }),
+    });
+  },
+
   askProceduralHelp(caseId: string, question: string) {
     return requestJson<{ replyText: string }>(
       `/api/cases/${encodeURIComponent(caseId)}/procedural-help`,

@@ -21,6 +21,10 @@ import {
   resolveSpeechAudioRetryFeedback,
   splitJudgmentReasonsAndFinalVerdict,
 } from '../src/shared/completion-utils.js';
+import {
+  highlightSearchTermsHtml,
+  searchEntireCaseRecord,
+} from '../src/shared/case-search.js';
 import { STAGE_LABELS } from '../src/shared/rules.js';
 import {
   deriveEffectiveTrialState,
@@ -205,6 +209,9 @@ interface AppState {
       }>)
     | null;
 
+  clerkEnquiryInFlight: boolean;
+  clerkEnquiryPrecheckMsg: string | null;
+
   // Modals
   activeModal:
     | null
@@ -214,6 +221,7 @@ interface AppState {
     | 'COUNSEL_ACCOUNT'
     | 'TENDER_EXHIBIT'
     | 'RAISE_OBJECTION'
+    | 'POINT_OF_ORDER'
     | 'CONFIRM_PHASE_END'
     | 'CONFIRM_CONSULTATION'
     | 'FIX_STT_TYPO'
@@ -387,6 +395,8 @@ const state: AppState = {
   monologueSttSuggestions: [],
   monologueChunkWarnings: [],
   activeMonologueStopper: null,
+  clerkEnquiryInFlight: false,
+  clerkEnquiryPrecheckMsg: null,
 
   activeModal: null,
 };
@@ -1100,7 +1110,7 @@ function renderDossierTab(c: CasePublic): string {
           id="input-dossier-search"
           class="input-field"
           type="search"
-          placeholder="Search exhibit IDs, dates, names, full text…"
+          placeholder="Search documents, interviews, transcript &amp; notes…"
           value="${esc(state.searchQuery)}"
         />
         ${
@@ -1109,6 +1119,96 @@ function renderDossierTab(c: CasePublic): string {
             : ''
         }
       </div>
+
+      ${(() => {
+        const q = state.searchQuery.trim();
+        if (q.length < 2) return '';
+        const matches = searchEntireCaseRecord(c, q);
+        if (matches.length === 0) return '';
+        return `
+          <div class="chamber-card" style="padding:0.65rem 0.8rem;margin-bottom:0.75rem;border-color:var(--accent-brass);" data-testid="global-search-results">
+            <div style="font-family:var(--font-mono);font-size:0.72rem;color:var(--accent-brass-strong);margin-bottom:0.4rem;">
+              GLOBAL SEARCH MATCHES ACROSS FILES, INTERVIEWS &amp; NOTES (${matches.length})
+            </div>
+            <div style="display:flex;flex-direction:column;gap:0.35rem;max-height:175px;overflow-y:auto;">
+              ${matches
+                .slice(0, 14)
+                .map(
+                  (m) => `
+                  <button
+                    type="button"
+                    class="btn btn-compact"
+                    style="text-align:left;justify-content:space-between;display:flex;flex-direction:column;align-items:flex-start;gap:0.15rem;padding:0.4rem 0.55rem;"
+                    data-search-jump-kind="${esc(m.kind)}"
+                    data-search-jump-id="${esc(m.targetId)}"
+                  >
+                    <span style="font-size:0.77rem;font-weight:700;color:var(--accent-brass-strong);">[${esc(m.kind)}] ${esc(m.title)} (${m.matchCount})</span>
+                    <span style="font-size:0.78rem;color:var(--text-secondary);white-space:normal;">${highlightSearchTermsHtml(m.snippet, q)}</span>
+                  </button>
+                `
+                )
+                .join('')}
+            </div>
+          </div>
+        `;
+      })()}
+
+      ${(() => {
+        const leads = c.investigativeLeads || [];
+        const totalAllow = c.requestAllowanceTotal || 0;
+        if (leads.length === 0 && totalAllow === 0) return '';
+        const usedAllow = c.requestsUsed || 0;
+        const leftAllow = Math.max(0, totalAllow - usedAllow);
+        const openLeads = leads.filter((l) => l.status === 'OPEN');
+        return `
+          <details class="chamber-card" style="padding:0.7rem 0.85rem;margin-bottom:0.8rem;border-color:var(--accent-brass);" data-testid="clerk-enquiries-panel">
+            <summary style="cursor:pointer;font-weight:700;font-size:0.95rem;display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+              <span>🔎 Investigative Leads &amp; Clerk Enquiries (${openLeads.length} open)</span>
+              <span class="badge badge-brass">${leftAllow} of ${totalAllow} requests left</span>
+            </summary>
+            ${
+              state.clerkEnquiryInFlight
+                ? `<div style="margin-top:0.5rem;padding:0.45rem 0.6rem;background:var(--bg-elevated);border-radius:var(--radius-sm);font-size:0.82rem;color:var(--accent-brass-strong);">
+                    ⏳ The clerk is making enquiries… You may continue reading or interviewing witnesses.
+                   </div>`
+                : ''
+            }
+            <form id="form-clerk-enquiry" style="margin-top:0.6rem;display:flex;flex-direction:column;gap:0.5rem;">
+              <label style="font-size:0.8rem;color:var(--text-secondary);">
+                1. Pick a lead (or “Something else”):
+                <select id="sel-clerk-lead" class="select-field" style="margin-top:0.2rem;">
+                  ${openLeads
+                    .map(
+                      (l) =>
+                        `<option value="${esc(l.leadId)}">${esc(l.label)} (${esc(l.sourceId)})</option>`
+                    )
+                    .join('')}
+                  <option value="__SOMETHING_ELSE__">Something else (describe a hunch…)</option>
+                </select>
+              </label>
+              <input
+                id="input-clerk-something-else"
+                class="input-field"
+                type="text"
+                placeholder="If ‘Something else’, describe the record or person…"
+                style="display:${openLeads.length === 0 ? 'block' : 'none'};"
+              />
+              ${
+                state.clerkEnquiryPrecheckMsg
+                  ? `<div style="font-size:0.8rem;color:var(--accent-brass-strong);padding:0.35rem 0.5rem;background:var(--bg-elevated);border-radius:var(--radius-sm);">${esc(state.clerkEnquiryPrecheckMsg)}</div>`
+                  : ''
+              }
+              <label style="font-size:0.8rem;color:var(--text-secondary);">
+                2. Why do you want this? (Saved privately for your debrief — spelling never matters):
+                <input id="input-clerk-reason" class="input-field" type="text" placeholder="Optional note on what you hope to check…" style="margin-top:0.2rem;" />
+              </label>
+              <button type="submit" class="btn btn-brass btn-compact" ${leftAllow <= 0 || state.clerkEnquiryInFlight ? 'disabled' : ''}>
+                3. Request from Clerk (Uses 1 of ${leftAllow} left)
+              </button>
+            </form>
+          </details>
+        `;
+      })()}
 
       <div class="chip-scroll-row" role="tablist">
         ${categories
@@ -1255,7 +1355,7 @@ function renderDossierTab(c: CasePublic): string {
               ? `<h3 style="font-size:1.1rem;margin-bottom:0.4rem;">${esc(activePage.heading)}</h3>`
               : ''
           }
-          <div class="vellum-body">${esc(activePage?.body || '')}</div>
+          <div class="vellum-body">${highlightSearchTermsHtml(activePage?.body || '', state.searchQuery)}</div>
 
           ${
             pageCount > 1
@@ -1372,18 +1472,33 @@ function renderCourtroomTurnBanner(c: CasePublic): string {
             ${esc(STAGE_LABELS[c.currentStage])}
           </span>
         </div>
-        ${
-          audioCtrl.isClipPlaying
-            ? `<button
-                type="button"
-                id="btn-banner-skip-audio"
-                class="btn btn-brass btn-compact"
-                style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.73rem;"
-              >
-                ⏭ Skip Audio
-              </button>`
-            : ''
-        }
+        <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+          ${
+            c.currentStage !== 'VERDICT_DELIBERATION'
+              ? `<button
+                  type="button"
+                  id="btn-point-of-order"
+                  data-testid="btn-point-of-order"
+                  class="btn btn-compact"
+                  style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.73rem;"
+                >
+                  ⚖ Point of Order
+                </button>`
+              : ''
+          }
+          ${
+            audioCtrl.isClipPlaying
+              ? `<button
+                  type="button"
+                  id="btn-banner-skip-audio"
+                  class="btn btn-brass btn-compact"
+                  style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.73rem;"
+                >
+                  ⏭ Skip Audio
+                </button>`
+              : ''
+          }
+        </div>
       </div>
 
       <div class="court-turn-grid">
@@ -3733,6 +3848,30 @@ function renderModal(): string {
     `;
   }
 
+  if (state.activeModal === 'POINT_OF_ORDER' && state.currentCase) {
+    return `
+      <div class="modal-backdrop">
+        <form id="form-point-of-order" class="modal-sheet">
+          <h2 style="font-size:1.4rem;margin-bottom:0.35rem;">Raise a Point of Order</h2>
+          <p style="font-size:0.86rem;color:var(--text-secondary);margin:0 0 0.65rem;">
+            Address the Presiding Judge directly on procedure, improper references during an opening or closing speech, or record accuracy. The Judge will give a short reasoned ruling.
+          </p>
+          <textarea
+            id="input-point-of-order"
+            class="textarea-field"
+            rows="4"
+            placeholder="State your Point of Order concisely…"
+            required
+          ></textarea>
+          <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+            <button type="button" class="btn" data-close-modal="1">Cancel</button>
+            <button type="submit" class="btn btn-brass" style="flex:1;">Submit Point of Order</button>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
   return '';
 }
 
@@ -4561,6 +4700,128 @@ function bindDomEvents(): void {
       if (el) {
         el.focus();
         el.setSelectionRange(el.value.length, el.value.length);
+      }
+    };
+  }
+
+  // Section B (B29): Global Search jumps across Documents, Interviews, Courtroom Transcript & Notes
+  document.querySelectorAll<HTMLElement>('[data-search-jump-kind]').forEach((btn) => {
+    btn.onclick = () => {
+      const kind = btn.dataset.searchJumpKind;
+      const targetId = btn.dataset.searchJumpId || '';
+      if (kind === 'DOCUMENT') {
+        state.selectedEvidenceId = targetId;
+        state.selectedPageNumber = 1;
+        state.activeTab = 'DOSSIER';
+        render();
+        document.getElementById('active-document-viewer')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } else if (kind === 'INTERVIEW') {
+        state.selectedCharacterId = targetId;
+        state.transcriptSearch = state.searchQuery;
+        state.activeTab = 'SPEAK';
+        render();
+      } else if (kind === 'COURT') {
+        state.transcriptSearch = state.searchQuery;
+        state.activeTab = 'SPEAK';
+        render();
+      } else if (kind === 'NOTE') {
+        state.activeTab = 'NOTEBOOK';
+        render();
+      }
+    };
+  });
+
+  // Section B (B11-B13, B21): 3-Step Clerk Enquiries form (async non-blocking)
+  const selClerkLead = document.getElementById('sel-clerk-lead') as HTMLSelectElement | null;
+  const inputClerkOther = document.getElementById('input-clerk-something-else') as HTMLInputElement | null;
+  if (selClerkLead && inputClerkOther) {
+    selClerkLead.onchange = () => {
+      inputClerkOther.style.display = selClerkLead.value === '__SOMETHING_ELSE__' ? 'block' : 'none';
+      state.clerkEnquiryPrecheckMsg = null;
+    };
+  }
+  const formClerk = document.getElementById('form-clerk-enquiry') as HTMLFormElement | null;
+  if (formClerk) {
+    formClerk.onsubmit = async (e) => {
+      e.preventDefault();
+      const leadVal = (document.getElementById('sel-clerk-lead') as HTMLSelectElement | null)?.value || '';
+      const otherVal =
+        (document.getElementById('input-clerk-something-else') as HTMLInputElement | null)?.value.trim() ||
+        '';
+      const reasonVal =
+        (document.getElementById('input-clerk-reason') as HTMLInputElement | null)?.value.trim() ||
+        '';
+      const isOther = leadVal === '__SOMETHING_ELSE__';
+
+      if (isOther && !state.clerkEnquiryPrecheckMsg) {
+        try {
+          const check = await apiClient.precheckClerkRequest(c.caseId, otherVal);
+          state.clerkEnquiryPrecheckMsg = check.neutralMessage;
+          render();
+          if (check.askAgainForFree || check.didYouMeanPrompt) {
+            return;
+          }
+        } catch {
+          // proceed normally if precheck unavailable
+        }
+      }
+
+      state.clerkEnquiryInFlight = true;
+      state.clerkEnquiryPrecheckMsg = null;
+      render();
+      try {
+        const out = await apiClient.submitClerkRequest(c.caseId, {
+          leadId: isOther ? undefined : leadVal,
+          somethingElseQuery: isOther ? otherVal : undefined,
+          playerReason: reasonVal,
+        });
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+        showToast(
+          out.requestRecord.outcomeMessage || 'Clerk enquiry completed.',
+          out.requestRecord.status === 'FULFILLED' ? 'SUCCESS' : 'INFO'
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Clerk enquiry failed', 'WARN');
+      } finally {
+        state.clerkEnquiryInFlight = false;
+        render();
+      }
+    };
+  }
+
+  // Section B (B28): Point of Order button & modal
+  const btnPointOfOrder = document.getElementById('btn-point-of-order');
+  if (btnPointOfOrder) {
+    btnPointOfOrder.onclick = () => {
+      audioCtrl.stopRecordedClip();
+      audioCtrl.playCourtroomSfx('OBJECTION');
+      state.activeModal = 'POINT_OF_ORDER';
+      render();
+    };
+  }
+  const formPointOfOrder = document.getElementById('form-point-of-order') as HTMLFormElement | null;
+  if (formPointOfOrder) {
+    formPointOfOrder.onsubmit = async (e) => {
+      e.preventDefault();
+      const submission =
+        (document.getElementById('input-point-of-order') as HTMLTextAreaElement | null)?.value.trim() ||
+        '';
+      if (submission.length < 4) return;
+      state.loadingMessage = 'Presiding Judge considering Point of Order…';
+      render();
+      try {
+        const out = await apiClient.raisePointOfOrder(c.caseId, submission);
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+        state.activeModal = null;
+        audioCtrl.playCourtroomSfx('RULING');
+        showToast(out.rulingText, 'INFO');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Point of Order failed', 'WARN');
+      } finally {
+        state.loadingMessage = null;
+        render();
       }
     };
   }
