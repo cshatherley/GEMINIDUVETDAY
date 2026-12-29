@@ -1,10 +1,10 @@
 /**
  * THE RECORD STANDS — Server-Hosted Stock Courtroom Portrait Library (Section C)
  *
- * Initial 10-portrait pilot set (awaiting Chris's style approval before expanding to ~100).
- * Separate sets for Judges (English judicial bench wig & crimson/black robes),
- * Barristers (English horsehair wig, black silk gown & white linen bands),
- * and Civilian witnesses/defendants/experts in matching courtroom lighting.
+ * Full 100-portrait library (12 Judges, 12 Barristers, 76 Witnesses/Civilians).
+ * Judges & Barristers are set in an English oak-panelled Assize courtroom;
+ * new Civilian witnesses use a plain dark charcoal-umber studio backdrop so they
+ * work seamlessly in both pre-trial interviews and the courtroom witness box.
  */
 
 import type { CharacterCourtRole } from '../../../src/shared/types.js';
@@ -754,6 +754,70 @@ export const STOCK_COURTROOM_PORTRAITS: StockPortraitEntry[] = [
     presentation: 'MASCULINE',
     ageBand: '30s',
     description: 'Middle Eastern British man, early 30s, neat beard & charcoal softshell jacket, plain dark backdrop',
+  },
+  {
+    portraitId: 'civilian_female_35',
+    url: '/portraits/civilian_female_35.jpg',
+    set: 'CIVILIAN',
+    presentation: 'FEMININE',
+    ageBand: '50s',
+    description: 'British coastal cafe owner, late 50s, navy knit & charcoal weatherproof jacket, plain dark backdrop',
+  },
+  {
+    portraitId: 'civilian_male_35',
+    url: '/portraits/civilian_male_35.jpg',
+    set: 'CIVILIAN',
+    presentation: 'MASCULINE',
+    ageBand: '40s',
+    description: 'Black British contractor, late 40s, shaved head, goatee & charcoal fleece, plain dark backdrop',
+  },
+  {
+    portraitId: 'civilian_female_36',
+    url: '/portraits/civilian_female_36.jpg',
+    set: 'CIVILIAN',
+    presentation: 'FEMININE',
+    ageBand: '40s',
+    description: 'South Asian British woman, late 40s, low bun & dark burgundy blazer, plain dark backdrop',
+  },
+  {
+    portraitId: 'civilian_male_36',
+    url: '/portraits/civilian_male_36.jpg',
+    set: 'CIVILIAN',
+    presentation: 'MASCULINE',
+    ageBand: '50s',
+    description: 'Irish British man, mid 50s, brown corduroy jacket & grey wool jumper, plain dark backdrop',
+  },
+  {
+    portraitId: 'civilian_female_37',
+    url: '/portraits/civilian_female_37.jpg',
+    set: 'CIVILIAN',
+    presentation: 'FEMININE',
+    ageBand: '40s',
+    description: 'East Asian British woman, early 40s, navy wool blazer & grey silk top, plain dark backdrop',
+  },
+  {
+    portraitId: 'civilian_male_37',
+    url: '/portraits/civilian_male_37.jpg',
+    set: 'CIVILIAN',
+    presentation: 'MASCULINE',
+    ageBand: '30s',
+    description: 'British man, late 20s, light beard, wax jacket & green knit sweater, plain dark backdrop',
+  },
+  {
+    portraitId: 'civilian_female_38',
+    url: '/portraits/civilian_female_38.jpg',
+    set: 'CIVILIAN',
+    presentation: 'FEMININE',
+    ageBand: '60s+',
+    description: 'British retired nurse, mid 60s, wavy silver hair, slate coat & plum scarf, plain dark backdrop',
+  },
+  {
+    portraitId: 'civilian_male_38',
+    url: '/portraits/civilian_male_38.jpg',
+    set: 'CIVILIAN',
+    presentation: 'MASCULINE',
+    ageBand: '60s+',
+    description: 'Elderly South Asian British man, early 70s, white beard & navy overcoat, plain dark backdrop',
   },
 ];
 

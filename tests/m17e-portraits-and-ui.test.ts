@@ -10,15 +10,15 @@ import {
 const ROOT = process.cwd();
 
 test('Section C: all registered stock courtroom portraits exist in public/portraits and separate Judge, Barrister, and Civilian sets', () => {
-  assert.ok(STOCK_COURTROOM_PORTRAITS.length >= 10, 'Expected at least 10 pilot portraits');
+  assert.equal(STOCK_COURTROOM_PORTRAITS.length, 100, 'Expected full 100-portrait stock library');
 
   const judges = STOCK_COURTROOM_PORTRAITS.filter((p) => p.set === 'JUDGE');
   const barristers = STOCK_COURTROOM_PORTRAITS.filter((p) => p.set === 'BARRISTER');
   const civilians = STOCK_COURTROOM_PORTRAITS.filter((p) => p.set === 'CIVILIAN');
 
-  assert.ok(judges.length >= 2, 'Expected male and female judge portraits');
-  assert.ok(barristers.length >= 2, 'Expected male and female barrister portraits');
-  assert.ok(civilians.length >= 6, 'Expected at least 6 civilian portraits');
+  assert.equal(judges.length, 12, 'Expected 12 judge portraits');
+  assert.equal(barristers.length, 12, 'Expected 12 barrister portraits');
+  assert.equal(civilians.length, 76, 'Expected 76 civilian/witness portraits');
 
   for (const entry of STOCK_COURTROOM_PORTRAITS) {
     assert.ok(entry.url.startsWith('/portraits/'), `Unexpected URL: ${entry.url}`);
