@@ -35,12 +35,16 @@ export async function buildDeveloperCaseInspectionBundle(params: {
 }): Promise<DeveloperCaseInspectionBundle> {
   const { casePublic, truthVault, verifiedDeveloperMode } = params;
 
-  const [truth, integrity, oppBrief, usageTelemetry] = await Promise.all([
-    truthVault.readSealedTruthForDeveloperAudit(casePublic.caseId, { verifiedDeveloperMode }),
-    truthVault.verifyTruthHashIntegrity(casePublic.caseId, casePublic.truthHashCommitment),
-    truthVault.getOpposingBrief(casePublic.caseId),
-    getDetailedUsageTelemetry(casePublic.caseId),
-  ]);
+  const [truth, integrity, oppBrief, usageTelemetry, savedJudgeDeliberationInput] =
+    await Promise.all([
+      truthVault.readSealedTruthForDeveloperAudit(casePublic.caseId, { verifiedDeveloperMode }),
+      truthVault.verifyTruthHashIntegrity(casePublic.caseId, casePublic.truthHashCommitment),
+      truthVault.getOpposingBrief(casePublic.caseId),
+      getDetailedUsageTelemetry(casePublic.caseId),
+      truthVault.readDeveloperJudgeDeliberationInput(casePublic.caseId, {
+        verifiedDeveloperMode,
+      }),
+    ]);
 
   const charNameById = new Map<string, string>(
     casePublic.cast.map((c) => [c.characterId, c.fullName])
@@ -292,6 +296,7 @@ export async function buildDeveloperCaseInspectionBundle(params: {
       struckTurnsHiddenFromJudge: courtProj.struckUtteranceCount,
       truthLeakCanaryCheckPassed,
     },
+    savedJudgeDeliberationInput,
     testimonyAudit,
     usageTelemetry,
   };

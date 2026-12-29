@@ -467,7 +467,10 @@ export const apiClient = {
     );
   },
 
-  restCase(caseId: string, opts: { confirmed: boolean; skipTts?: boolean }) {
+  restCase(
+    caseId: string,
+    opts: { confirmed: boolean; confirmZeroWitnesses?: boolean; skipTts?: boolean }
+  ) {
     return requestJson<{ caseData: CasePublic; guidedPrompt: GuidedPromptInfo | null }>(
       `/api/cases/${encodeURIComponent(caseId)}/rest-case`,
       {
@@ -523,15 +526,21 @@ export const apiClient = {
     });
   },
 
-  tenderExhibit(caseId: string, evidenceId: string, foundationArgument: string) {
+  tenderExhibit(
+    caseId: string,
+    evidenceId: string,
+    foundationArgument: string,
+    alsoShowToActiveWitness?: boolean
+  ) {
     return requestJson<{
       exhibit: CasePublic['dossier'][number];
       challengedByOpponent: { ground: string; argument: string } | null;
+      shownToActiveWitness?: boolean;
       caseData: CasePublic;
       guidedPrompt: GuidedPromptInfo | null;
     }>(`/api/cases/${encodeURIComponent(caseId)}/tender-exhibit`, {
       method: 'POST',
-      body: JSON.stringify({ evidenceId, foundationArgument }),
+      body: JSON.stringify({ evidenceId, foundationArgument, alsoShowToActiveWitness }),
     });
   },
 
@@ -556,10 +565,20 @@ export const apiClient = {
     });
   },
 
-  transcribeAudio(audioBase64: string, mimeType: string, caseId?: string) {
-    return requestJson<{ text: string }>('/api/transcribe', {
+  transcribeAudio(
+    audioBase64: string,
+    mimeType: string,
+    caseId?: string,
+    audioChunks?: Array<{ audioBase64: string; mimeType: string }>
+  ) {
+    return requestJson<{
+      text: string;
+      chunkCount?: number;
+      totalDurationSec?: number;
+      keytermsUsedCount?: number;
+    }>('/api/transcribe', {
       method: 'POST',
-      body: JSON.stringify({ audioBase64, mimeType, caseId }),
+      body: JSON.stringify({ audioBase64, mimeType, caseId, audioChunks }),
     });
   },
 

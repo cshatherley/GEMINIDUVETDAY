@@ -14,6 +14,10 @@
 import crypto from 'node:crypto';
 import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
+import {
+  isStructurallyCompleteProse,
+  mergeContinuationWithoutDuplication,
+} from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getProviderKey } from '../../config.js';
 import { recordProviderUsage } from '../../security/session-auth.js';
 import type { JudgeSessionInput } from '../projections/case-projections.js';
@@ -153,6 +157,7 @@ export interface AnthropicClientLike {
       messages: Array<{ role: 'user' | 'assistant'; content: string }>;
     }): Promise<{
       content: Array<{ type: string; text?: string }>;
+      stop_reason?: string | null;
       usage?: { input_tokens?: number; output_tokens?: number };
     }>;
   };
@@ -188,7 +193,7 @@ export async function renderBlindJudicialVerdict(params: {
     (new Anthropic({
       apiKey: apiKey!,
       maxRetries: 1,
-      timeout: 90_000,
+      timeout: 110_000,
     }) as unknown as AnthropicClientLike);
 
   const { systemPrompt, userMessageContent } = buildAnthropicJudgePromptMessages(judgeInput);
@@ -208,14 +213,9 @@ export async function renderBlindJudicialVerdict(params: {
 
   const callAnthropic = async (extraCorrectionInstruction?: string): Promise<JudgeRawDecision> => {
     const startMs = Date.now();
-    const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
-      {
-        role: 'user',
-        content: extraCorrectionInstruction
-          ? `${userMessageContent}\n\n[CITATION VALIDATION REPAIR REQUIRED]: ${extraCorrectionInstruction}`
-          : userMessageContent,
-      },
-    ];
+    const userTurnContent = extraCorrectionInstruction
+      ? `${userMessageContent}\n\n[CITATION VALIDATION REPAIR REQUIRED]: ${extraCorrectionInstruction}`
+      : userMessageContent;
 
     let resp;
     try {
@@ -223,7 +223,7 @@ export async function renderBlindJudicialVerdict(params: {
         model,
         max_tokens: 16000,
         system: systemPrompt,
-        messages,
+        messages: [{ role: 'user', content: userTurnContent }],
       });
     } catch (err) {
       throw new JudgeServiceUnavailableError(
@@ -233,9 +233,79 @@ export async function renderBlindJudicialVerdict(params: {
       );
     }
 
+    let inTok = resp.usage?.input_tokens ?? 0;
+    let outTok = resp.usage?.output_tokens ?? 0;
+    const textBlock = resp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
+    if (!textBlock?.text) {
+      throw new JudgeServiceUnavailableError('Anthropic Judge returned an empty text block.');
+    }
+
+    let rawJsonText = textBlock.text;
+    let hitMax = resp.stop_reason === 'max_tokens';
+
+    // Item #1 & #40: If structured JSON hit max_tokens mid-stream, continue from the exact cut point
+    for (let contAttempt = 0; contAttempt < 2 && hitMax; contAttempt += 1) {
+      const contResp = await client.messages.create({
+        model,
+        max_tokens: 6000,
+        system: systemPrompt,
+        messages: [
+          { role: 'user', content: userTurnContent },
+          { role: 'assistant', content: rawJsonText },
+          {
+            role: 'user',
+            content:
+              'Continue the exact remaining characters of the JSON object from the exact cut point without repeating any prior text or adding markdown fences.',
+          },
+        ],
+      });
+      inTok += contResp.usage?.input_tokens ?? 0;
+      outTok += contResp.usage?.output_tokens ?? 0;
+      hitMax = contResp.stop_reason === 'max_tokens';
+      const contBlock = contResp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
+      if (!contBlock?.text) break;
+      rawJsonText += contBlock.text;
+    }
+
+    const parsedJson = extractJsonObject(rawJsonText);
+    const parsedDecision = JudgeRawDecisionSchema.parse(parsedJson);
+
+    // Item #40: Ensure `fullWrittenJudgment` and `headlineSummary` never terminate mid-sentence or mid-word
+    if (!isStructurallyCompleteProse(parsedDecision.fullWrittenJudgment)) {
+      const tailResp = await client.messages.create({
+        model,
+        max_tokens: 900,
+        system: systemPrompt,
+        messages: [
+          { role: 'user', content: userTurnContent },
+          {
+            role: 'user',
+            content: `[JUDGMENT COMPLETION RECOVERY]: Your "fullWrittenJudgment" ended mid-sentence at: "${parsedDecision.fullWrittenJudgment.slice(-220)}". Output ONLY the exact remaining plain-text sentences needed to conclude the written judgment and explicit final Verdict line ("Verdict: ${parsedDecision.verdict === 'GUILTY' ? 'Guilty' : 'Not Guilty'}."), with ZERO repetition of earlier paragraphs.`,
+          },
+        ],
+      });
+      inTok += tailResp.usage?.input_tokens ?? 0;
+      outTok += tailResp.usage?.output_tokens ?? 0;
+      const tailBlock = tailResp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
+      if (tailBlock?.text?.trim()) {
+        parsedDecision.fullWrittenJudgment = mergeContinuationWithoutDuplication(
+          parsedDecision.fullWrittenJudgment,
+          tailBlock.text.trim()
+        );
+      }
+    }
+
+    if (!isStructurallyCompleteProse(parsedDecision.headlineSummary)) {
+      parsedDecision.headlineSummary = `${parsedDecision.headlineSummary.replace(/[,;:\s]+$/, '')}.`;
+    }
+
+    if (!isStructurallyCompleteProse(parsedDecision.fullWrittenJudgment)) {
+      throw new JudgeServiceUnavailableError(
+        'Anthropic Judge written judgment remained structurally incomplete after recovery. Judgment paused safely without locking partial output.'
+      );
+    }
+
     const latencyMs = Date.now() - startMs;
-    const inTok = resp.usage?.input_tokens ?? 0;
-    const outTok = resp.usage?.output_tokens ?? 0;
     const estUsd = (inTok * 3 + outTok * 15) / 1_000_000;
     if (!anthropicClientOverride) {
       await recordProviderUsage({
@@ -250,13 +320,7 @@ export async function renderBlindJudicialVerdict(params: {
       });
     }
 
-    const textBlock = resp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
-    if (!textBlock?.text) {
-      throw new JudgeServiceUnavailableError('Anthropic Judge returned an empty text block.');
-    }
-
-    const parsedJson = extractJsonObject(textBlock.text);
-    return JudgeRawDecisionSchema.parse(parsedJson);
+    return parsedDecision;
   };
 
   let rawDecision: JudgeRawDecision;

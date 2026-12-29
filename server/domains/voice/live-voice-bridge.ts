@@ -1250,6 +1250,8 @@ export async function askCharacterViaTextFallback(params: {
     }
   }
 
+  replyText = stripStageDirectionsForSpeech(replyText);
+
   if (isTrialExam) {
     const aRes = await courtEngine.appendCourtUtterance({
       caseId,

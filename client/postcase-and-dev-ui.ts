@@ -535,6 +535,28 @@ export function renderPersistentDeveloperDebugPanel(params: {
                       )
                       .join('')}
                   </div>
+
+                  ${
+                    inspection.savedJudgeDeliberationInput
+                      ? `<div style="margin-top:0.7rem;padding:0.6rem;background:hsla(220,24%,14%,0.92);border:1px solid hsla(156,55%,48%,0.45);border-radius:var(--radius-sm);" data-testid="dev-saved-judge-input">
+                          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.35rem;margin-bottom:0.35rem;">
+                            <div style="font-family:var(--font-mono);font-size:0.72rem;color:hsl(156,65%,75%);">
+                              EXACT SAVED JUDGE DELIBERATION INPUT (#42 · ${esc(inspection.savedJudgeDeliberationInput.model)})
+                            </div>
+                            <span class="badge ${inspection.savedJudgeDeliberationInput.verificationPassed ? 'badge-admitted' : 'badge-dev-bug'}">
+                              ${inspection.savedJudgeDeliberationInput.verificationPassed ? 'CLOSED RECORD VERIFIED ✓' : 'VERIFICATION FAILED ✗'}
+                            </span>
+                          </div>
+                          <div style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-secondary);margin-bottom:0.4rem;">
+                            SHA-256: ${esc(inspection.savedJudgeDeliberationInput.inputRecordHash)} · Captured: ${esc(inspection.savedJudgeDeliberationInput.capturedAt)}
+                          </div>
+                          <details>
+                            <summary style="cursor:pointer;font-family:var(--font-mono);font-size:0.74rem;color:hsl(202,88%,76%);">Inspect Exact User Payload &amp; System Prompt Sent to Blind Judge</summary>
+                            <pre style="margin-top:0.4rem;max-height:240px;overflow:auto;padding:0.5rem;background:rgba(0,0,0,0.45);border-radius:4px;font-size:0.7rem;white-space:pre-wrap;">${esc(inspection.savedJudgeDeliberationInput.exactUserPayloadJson)}</pre>
+                          </details>
+                        </div>`
+                      : ''
+                  }
                 `
                 : activeSubTab === 'WITNESSES'
                   ? (() => {
@@ -548,7 +570,13 @@ export function renderPersistentDeveloperDebugPanel(params: {
                             .map(
                               (w) => `
                             <button type="button" class="dev-subtab-btn ${w.characterId === activeW.characterId ? 'active' : ''}" data-dev-witness="${esc(w.characterId)}">
-                              ${esc(w.fullName)} (${esc(w.courtRole.replace('_WITNESS', ''))})
+                              ${esc(w.fullName)} (${esc(
+                                w.courtRole === 'NEUTRAL_EXPERT_OR_WITNESS'
+                                  ? 'Expert'
+                                  : w.courtRole === 'CLIENT_ACCUSED'
+                                    ? 'Accused'
+                                    : w.courtRole.replace('_WITNESS', '')
+                              )})
                             </button>
                           `
                             )

@@ -74,6 +74,71 @@ function base64Pcm16ToFloat32(b64: string): Float32Array<ArrayBuffer> {
   return out;
 }
 
+function downsampleFloatTo16kInt16(input: Float32Array, inputSampleRate: number): Int16Array {
+  const targetRate = 16000;
+  if (inputSampleRate === targetRate) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, input[i]!));
+      out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    }
+    return out;
+  }
+  const ratio = inputSampleRate / targetRate;
+  const outLength = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Int16Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const srcIdx = i * ratio;
+    const i0 = Math.floor(srcIdx);
+    const i1 = Math.min(input.length - 1, i0 + 1);
+    const frac = srcIdx - i0;
+    const sample = input[i0]! * (1 - frac) + input[i1]! * frac;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+  return out;
+}
+
+function encodeInt16BlocksToWavBase64(blocks: Int16Array[], sampleRate = 16000): string {
+  let totalSamples = 0;
+  for (const b of blocks) totalSamples += b.length;
+  const dataByteLen = totalSamples * 2;
+  const buf = new ArrayBuffer(44 + dataByteLen);
+  const view = new DataView(buf);
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataByteLen, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataByteLen, true);
+
+  let byteOffset = 44;
+  for (const b of blocks) {
+    for (let i = 0; i < b.length; i++) {
+      view.setInt16(byteOffset, b[i]!, true);
+      byteOffset += 2;
+    }
+  }
+
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
 export class CourtAudioAndAvatarController {
   private audioCtx: AudioContext | null = null;
   private voiceGain: GainNode | null = null;
@@ -89,6 +154,8 @@ export class CourtAudioAndAvatarController {
   private micZeroGain: GainNode | null = null;
   private avatarView: LiveAvatarView | null = null;
   private activeAvatarContainerEl: HTMLElement | null = null;
+  private activeStatusCallback: ((state: string, detail?: string) => void) | null = null;
+  private activeLevelCallback: ((level: number) => void) | null = null;
 
   private scheduledPlayTime = 0;
   private activePlaybackNodes: AudioBufferSourceNode[] = [];
@@ -239,11 +306,16 @@ export class CourtAudioAndAvatarController {
    * back-to-back cleanly; tapping `Skip Audio` (`stopRecordedClip`) cancels immediately.
    */
   public async playClipQueue(
-    clips: Array<{ url: string; speakerName?: string }>,
-    opts?: { onStateChange?: () => void }
+    clips: Array<{ url: string; speakerName?: string; label?: string }>,
+    opts?: {
+      onStateChange?: () => void;
+      bypassQuietMode?: boolean;
+      onClipChange?: (label: string | null) => void;
+    }
   ): Promise<void> {
     this.stopRecordedClip();
-    if (this.mix.quietMode || clips.length === 0) {
+    if ((this.mix.quietMode && !opts?.bypassQuietMode) || clips.length === 0) {
+      opts?.onClipChange?.(null);
       opts?.onStateChange?.();
       return;
     }
@@ -252,7 +324,8 @@ export class CourtAudioAndAvatarController {
       if (this.clipQueueToken !== myToken) return;
       const item = clips[i]!;
       if (!item.url) continue;
-      this.activeClipLabel = item.speakerName || null;
+      this.activeClipLabel = item.speakerName || item.label || null;
+      opts?.onClipChange?.(this.activeClipLabel);
       await this.playSingleClipAndWait(item.url, myToken, opts?.onStateChange);
       if (this.clipQueueToken !== myToken) return;
       if (i < clips.length - 1) {
@@ -263,6 +336,7 @@ export class CourtAudioAndAvatarController {
       this.isClipPlaying = false;
       this.activeClipUrl = null;
       this.activeClipLabel = null;
+      opts?.onClipChange?.(null);
       opts?.onStateChange?.();
     }
   }
@@ -476,6 +550,8 @@ export class CourtAudioAndAvatarController {
     this.stopRecordedClip();
     const ctx = this.ensureAudioUnlocked();
 
+    this.activeStatusCallback = params.onStatus;
+    this.activeLevelCallback = params.onVoiceLevel;
     params.onStatus('REQUESTING_MIC', 'Requesting microphone permission…');
     this.micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -867,6 +943,11 @@ export class CourtAudioAndAvatarController {
   }
 
   public async stopLiveCharacterCall(): Promise<void> {
+    const statusCb = this.activeStatusCallback;
+    const levelCb = this.activeLevelCallback;
+    this.activeStatusCallback = null;
+    this.activeLevelCallback = null;
+
     this.cleanupMicAndAvatarOnly();
     if (this.ws) {
       const s = this.ws;
@@ -883,19 +964,27 @@ export class CourtAudioAndAvatarController {
     this.liveCallOpen = false;
     this.reportedPlaybackActive = false;
     this.updateMix({});
+    levelCb?.(0);
+    statusCb?.('IDLE', 'Microphone and live voice session closed.');
   }
 
   /**
    * Monologue Recorder for Spoken Opening & Final Closing Arguments:
-   * Captures microphone audio via `MediaRecorder` (+ Web Speech API interim preview if available)
-   * and returns `{ base64, mimeType, interimPreview }` without retaining raw audio on disk.
+   * - Captures 16 kHz mono PCM16 via Web Audio and automatically seals natural-pause-aligned
+   *   ~45–55s RIFF WAV chunks (`audioChunks`) so 5+ minute speeches never drop sentences.
+   * - Also runs `MediaRecorder` fallback and continuous `en-GB` browser SpeechRecognition preview.
    */
   public async startMonologueRecording(onInterimText: (txt: string) => void): Promise<{
-    stopAndCollect: () => Promise<{ base64: string; mimeType: string; interimText: string }>;
+    stopAndCollect: () => Promise<{
+      base64: string;
+      mimeType: string;
+      interimText: string;
+      audioChunks?: Array<{ audioBase64: string; mimeType: string }>;
+    }>;
   }> {
-    this.ensureAudioUnlocked();
+    const ctx = this.ensureAudioUnlocked();
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true },
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
 
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -909,7 +998,72 @@ export class CourtAudioAndAvatarController {
       if (e.data.size > 0) chunks.push(e.data);
     };
 
-    // Optional browser SpeechRecognition live preview while speaking
+    // Pause-aligned 16 kHz mono WAV chunking for multi-minute speeches (Fix #3)
+    const sealedWavChunks: Array<{ audioBase64: string; mimeType: string }> = [];
+    let currentPcmBlocks: Int16Array[] = [];
+    let currentPcmSampleCount = 0;
+    let consecutiveQuietFrames = 0;
+    let isActivelyRecording = true;
+
+    let pcmSource: MediaStreamAudioSourceNode | null = null;
+    let pcmProcessor: ScriptProcessorNode | null = null;
+    let pcmZeroGain: GainNode | null = null;
+
+    const sealOpenPcmChunk = () => {
+      if (currentPcmSampleCount < 2400) {
+        currentPcmBlocks = [];
+        currentPcmSampleCount = 0;
+        consecutiveQuietFrames = 0;
+        return;
+      }
+      const wavB64 = encodeInt16BlocksToWavBase64(currentPcmBlocks, 16000);
+      sealedWavChunks.push({ audioBase64: wavB64, mimeType: 'audio/wav' });
+      currentPcmBlocks = [];
+      currentPcmSampleCount = 0;
+      consecutiveQuietFrames = 0;
+    };
+
+    try {
+      pcmSource = ctx.createMediaStreamSource(stream);
+      pcmProcessor = ctx.createScriptProcessor(4096, 1, 1);
+      pcmZeroGain = ctx.createGain();
+      pcmZeroGain.gain.value = 0;
+
+      pcmProcessor.onaudioprocess = (ev) => {
+        if (!isActivelyRecording) return;
+        const floatIn = ev.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < floatIn.length; i += 4) {
+          sumSq += floatIn[i]! * floatIn[i]!;
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, floatIn.length / 4));
+        if (rms < 0.015) {
+          consecutiveQuietFrames += 1;
+        } else {
+          consecutiveQuietFrames = 0;
+        }
+
+        const block16k = downsampleFloatTo16kInt16(floatIn, ctx.sampleRate);
+        currentPcmBlocks.push(block16k);
+        currentPcmSampleCount += block16k.length;
+
+        const openDurationSec = currentPcmSampleCount / 16000;
+        // Seal right inside a natural breath pause once >= 42s, or force-seal at 56s
+        if ((openDurationSec >= 42 && consecutiveQuietFrames >= 2) || openDurationSec >= 56) {
+          sealOpenPcmChunk();
+        }
+      };
+
+      pcmSource.connect(pcmProcessor);
+      pcmProcessor.connect(pcmZeroGain);
+      pcmZeroGain.connect(ctx.destination);
+    } catch {
+      // Fallback cleanly to MediaRecorder if ScriptProcessor is unavailable
+    }
+
+    // Optional browser SpeechRecognition live preview while speaking (auto-restarts across 5-minute speeches)
+    let accumulatedPreviewPrefix = '';
+    let latestSessionText = '';
     let interimText = '';
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
@@ -927,8 +1081,24 @@ export class CourtAudioAndAvatarController {
           for (let i = 0; i < event.results.length; i++) {
             built += event.results[i][0].transcript + ' ';
           }
-          interimText = built.trim();
+          latestSessionText = built.trim();
+          interimText = [accumulatedPreviewPrefix, latestSessionText].filter(Boolean).join(' ').trim();
           onInterimText(interimText);
+        };
+        rec.onend = () => {
+          if (!isActivelyRecording) return;
+          if (latestSessionText) {
+            accumulatedPreviewPrefix = [accumulatedPreviewPrefix, latestSessionText]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            latestSessionText = '';
+          }
+          try {
+            rec.start();
+          } catch {
+            // ignore
+          }
         };
         rec.start();
       } catch {
@@ -941,8 +1111,34 @@ export class CourtAudioAndAvatarController {
     return {
       stopAndCollect: () =>
         new Promise((resolve) => {
+          isActivelyRecording = false;
+          if (pcmProcessor) {
+            try {
+              pcmProcessor.onaudioprocess = null;
+              pcmProcessor.disconnect();
+            } catch {
+              // ignore
+            }
+          }
+          if (pcmSource) {
+            try {
+              pcmSource.disconnect();
+            } catch {
+              // ignore
+            }
+          }
+          if (pcmZeroGain) {
+            try {
+              pcmZeroGain.disconnect();
+            } catch {
+              // ignore
+            }
+          }
+          sealOpenPcmChunk();
+
           if (rec) {
             try {
+              rec.onend = null;
               rec.stop();
             } catch {
               // ignore
@@ -950,6 +1146,15 @@ export class CourtAudioAndAvatarController {
           }
           recorder.onstop = async () => {
             for (const t of stream.getTracks()) t.stop();
+            if (sealedWavChunks.length > 0) {
+              resolve({
+                base64: sealedWavChunks[0]!.audioBase64,
+                mimeType: 'audio/wav',
+                interimText,
+                audioChunks: sealedWavChunks,
+              });
+              return;
+            }
             const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
             const arrBuf = await blob.arrayBuffer();
             const bytes = new Uint8Array(arrBuf);

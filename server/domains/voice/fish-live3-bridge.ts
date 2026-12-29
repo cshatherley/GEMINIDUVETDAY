@@ -37,6 +37,10 @@ import {
   streamClaudeDuplexWitnessReply,
   type ConversationTurnMessage,
 } from './claude-nonjudge-client.js';
+import {
+  buildCaseSttKeyterms,
+  normalizeBritishCourtroomTranscript,
+} from './stt-transcriber.js';
 
 /**
  * Pushable AsyncIterable<Buffer> that resolves immediately when `end()` is called
@@ -119,30 +123,7 @@ function hasPcm16AudibleEnergy(data: Uint8Array, threshold = 28): boolean {
  * so Fish Live 3 `transcribe-stream-2` accurately transcribes witness names and `DOC-101` exhibit IDs.
  */
 export function buildCaseKeyterms(casePublic: CasePublic): string[] {
-  const rawTerms: string[] = ['My Lady', 'New Albion', 'Assize Code'];
-  for (const member of casePublic.cast) {
-    rawTerms.push(member.fullName);
-    for (const part of member.fullName.split(/\s+/)) {
-      if (part.length >= 3) rawTerms.push(part);
-    }
-  }
-  for (const doc of casePublic.dossier) {
-    rawTerms.push(doc.evidenceId);
-  }
-
-  const seen = new Set<string>();
-  const clean: string[] = [];
-  for (const item of rawTerms) {
-    // eslint-disable-next-line no-control-regex
-    const sanitized = item.replace(/[\x00-\x1f\x7f<]/g, '').trim();
-    if (sanitized.length < 2 || [...sanitized].length > 32) continue;
-    const key = sanitized.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    clean.push(sanitized);
-    if (clean.length >= 60) break;
-  }
-  return clean;
+  return buildCaseSttKeyterms(casePublic, { maxTerms: 60, maxTermChars: 32 });
 }
 
 const SINGLE_WORD_AMBIENT_NOISE_TOKENS = new Set([
@@ -828,7 +809,10 @@ export async function runFishLive3DuplexSession(params: {
 
           case 'turn.eager': {
             params.resetIdleTimer();
-            const eagerText = (event.text || '').trim();
+            const eagerText = normalizeBritishCourtroomTranscript(
+              (event.text || '').trim(),
+              params.casePublic
+            );
             // Ignore speculative eager drafts during loudspeaker playback/bleed or 1-word noise!
             if (
               !eagerText ||
@@ -868,7 +852,10 @@ export async function runFishLive3DuplexSession(params: {
 
           case 'turn.committed': {
             params.resetIdleTimer();
-            const finalText = (event.text || '').trim();
+            const finalText = normalizeBritishCourtroomTranscript(
+              (event.text || '').trim(),
+              params.casePublic
+            );
             const bleedNow = isDuringSpeakerBleedWindow();
 
             if (

@@ -26,7 +26,8 @@ export type StorageNamespace =
   | 'server_vault'
   | 'generated_media'
   | 'player_accounts'
-  | 'player_account_links';
+  | 'player_account_links'
+  | 'judge_audit_vault';
 
 const keyLocks = new Map<string, Promise<unknown>>();
 
@@ -55,6 +56,7 @@ let firestoreDb: FirebaseFirestore.Firestore | null = null;
 let firestoreInitChecked = false;
 
 async function getOptionalFirestore(): Promise<FirebaseFirestore.Firestore | null> {
+  if (process.env.TRS_DISABLE_FIRESTORE === '1') return null;
   if (firestoreInitChecked) return firestoreDb;
   firestoreInitChecked = true;
   try {

@@ -15,9 +15,11 @@
  *    roleplay `*stage directions*` from spoken testimony without altering underlying text.
  */
 
-import { STAGE_LABELS } from '../src/shared/rules.js';
+import { stripAllStageDirections } from '../src/shared/completion-utils.js';
+import { STAGE_LABELS, type AdvocateRole } from '../src/shared/rules.js';
 import type {
   CasePublic,
+  CharacterCourtRole,
   CharacterPublicProfile,
   EvidenceItemPublic,
   LiveWitnessNoteEntry,
@@ -35,33 +37,46 @@ function escHtml(s: string | number | undefined | null): string {
 }
 
 /**
- * Renders an utterance safely as HTML while styling `*stage directions*` distinctly
- * from spoken testimony (Item 6).
+ * Item #13: Human-friendly British courtroom role labels:
+ * - Opposing Counsel reflects their actual side ("Crown Counsel" vs "Defence Counsel").
+ * - Neutral experts read "Expert witness — called by the Crown" (or Defence).
+ */
+export function formatCastRoleDisplay(
+  member: { courtRole: CharacterCourtRole | string; calledBy?: AdvocateRole | 'COURT' },
+  caseData?: Pick<CasePublic, 'opposingRole' | 'playerRole'> | null
+): string {
+  const sideLabel = (s?: AdvocateRole | 'COURT') =>
+    s === 'DEFENCE' ? 'Defence' : s === 'COURT' ? 'Court' : 'Crown';
+
+  switch (member.courtRole) {
+    case 'OPPOSING_COUNSEL':
+      return (caseData?.opposingRole || 'PROSECUTION') === 'PROSECUTION'
+        ? 'Crown Counsel'
+        : 'Defence Counsel';
+    case 'NEUTRAL_EXPERT_OR_WITNESS':
+      return `Expert witness — called by the ${sideLabel(member.calledBy)}`;
+    case 'PROSECUTION_WITNESS':
+      return 'Witness — called by the Crown';
+    case 'DEFENCE_WITNESS':
+      return 'Witness — called by the Defence';
+    case 'CLIENT_ACCUSED':
+      return 'The Accused';
+    case 'PRESIDING_JUDGE':
+      return 'Presiding Judge';
+    case 'REFEREE_CLERK':
+      return 'Clerk of Assize';
+    default:
+      return String(member.courtRole).replace(/_/g, ' ');
+  }
+}
+
+/**
+ * Item #12: Renders an utterance safely as HTML with physical `*stage directions*` removed.
  */
 export function renderFormattedUtteranceHtml(rawText: string): string {
-  const src = String(rawText ?? '');
-  if (!src) return '';
-
-  // Match paired asterisks enclosing physical actions/expressions (2..260 chars, single-line)
-  const tokenRegex = /\*([^*\r\n]{2,260})\*/g;
-  let out = '';
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = tokenRegex.exec(src)) !== null) {
-    if (match.index > lastIdx) {
-      out += escHtml(src.slice(lastIdx, match.index));
-    }
-    const cueInner = match[1]!.trim();
-    out += `<em class="stage-direction-cue" title="Stage direction (not spoken aloud)">*${escHtml(cueInner)}*</em>`;
-    lastIdx = match.index + match[0].length;
-  }
-
-  if (lastIdx < src.length) {
-    out += escHtml(src.slice(lastIdx));
-  }
-
-  return out.replace(/\n/g, '<br/>');
+  const cleaned = stripAllStageDirections(String(rawText ?? ''));
+  if (!cleaned) return '';
+  return escHtml(cleaned).replace(/\n/g, '<br/>');
 }
 
 export interface ClipboardCopyOutcome {
@@ -291,7 +306,7 @@ export function formatWitnessQuestionSheetForCopy(
   const lines: string[] = [
     `=== ${scopeTitle}: ${targetChar.fullName} ===`,
     `Case: ${c.caseTitle}${c.caseReferenceCode ? ` (${c.caseReferenceCode})` : ''}`,
-    `Role: ${targetChar.titleOrOccupation} (${targetChar.courtRole.replace(/_/g, ' ')})`,
+    `Role: ${targetChar.titleOrOccupation} (${formatCastRoleDisplay(targetChar, c)})`,
     `Progress: ${askedCount}/${questions.length} asked`,
     '----------------------------------------',
   ];

@@ -221,6 +221,7 @@ export interface DeveloperCaseInspectionBundle {
     struckTurnsHiddenFromJudge: number;
     truthLeakCanaryCheckPassed: boolean;
   };
+  savedJudgeDeliberationInput?: SavedJudgeDeliberationInputAudit | null;
   testimonyAudit: {
     summaryCounts: {
       totalWitnessTurns: number;
@@ -236,3 +237,26 @@ export interface DeveloperCaseInspectionBundle {
   };
   usageTelemetry: DetailedUsageTelemetry;
 }
+
+export interface SavedJudgeDeliberationInputAudit {
+  caseId: string;
+  capturedAt: string;
+  model: string;
+  inputRecordHash: string;
+  verificationPassed: boolean;
+  verificationChecks: {
+    finalCorrectedPlayerClosingIncluded: boolean;
+    singleSpeechPerSidePerStage: boolean;
+    allAdmittedExhibitsIncluded: boolean;
+    allEligibleSwornTestimonyIncluded: boolean;
+    zeroStruckTestimony: boolean;
+    zeroPrivateNotesLeaked: boolean;
+    zeroUntenderedInterviewsLeaked: boolean;
+    zeroTruthVaultLeaked: boolean;
+  };
+  exactSystemPrompt: string;
+  exactUserPayloadJson: string;
+}
+
+
+

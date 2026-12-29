@@ -62,9 +62,11 @@ import {
   renderPostCaseScoringAndAnalysis,
   renderVaultAndDevSettingsBlock,
 } from './postcase-and-dev-ui.js';
+import { getJudicialFormsOfAddress } from '../src/shared/completion-utils.js';
 import {
   copyTextToClipboard,
   formatAllPinnedNotesForCopy,
+  formatCastRoleDisplay,
   formatDossierDocumentForCopy,
   formatFullNotebookForCopy,
   formatFullTranscriptForCopy,
@@ -199,14 +201,61 @@ interface AppState {
   modalTargetEvidenceId?: string;
   modalTargetUtteranceId?: string;
   modalObjectionTargetEvidenceId?: string;
-  pendingPhaseEndKind?: 'CONCLUDE_EXAM' | 'REST_CASE' | 'HANDOVER_AFTER_OPPONENT_REST';
+  pendingPhaseEndKind?:
+    | 'CONCLUDE_EXAM'
+    | 'REST_CASE'
+    | 'HANDOVER_AFTER_OPPONENT_REST'
+    | 'ADVANCE_TO_CROWN_CASE';
   pendingPhaseEndTitle?: string;
   pendingPhaseEndBody?: string;
+  pendingPhaseEndZeroWitnesses?: boolean;
+  modalOpenedAtMs?: number;
   modalSttDraft?: string;
   pendingConsultationQuestion?: string;
   proceduralHelpReply?: string;
   copyFallbackTitle?: string;
   copyFallbackText?: string;
+}
+
+function buildClientTailoredExhibitFoundation(
+  doc: CasePublic['dossier'][number] | undefined,
+  c: CasePublic
+): string {
+  const judgeMember = c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+  const honorific = getJudicialFormsOfAddress(judgeMember?.fullName).directHonorific;
+  const sideLabel = c.playerRole === 'PROSECUTION' ? 'the Crown' : 'the Defence';
+  if (!doc) {
+    return `${honorific}, ${sideLabel} tenders this exhibit into the Court Record under Assize Code § 3.`;
+  }
+  const activeWitness = c.activeWitnessId
+    ? c.cast.find((w) => w.characterId === c.activeWitnessId)
+    : undefined;
+  const dateClause = doc.documentDate ? `, dated ${doc.documentDate}` : '';
+  const cleanProv = (doc.provenanceSummary || '').trim().replace(/\.$/, '');
+  const authBasis =
+    doc.authenticityRequirement === 'AGREED_DISCLOSURE'
+      ? cleanProv
+        ? `produced from ${cleanProv.charAt(0).toLowerCase() + cleanProv.slice(1)}`
+        : 'of agreed provenance in the disclosed file'
+      : activeWitness && doc.authenticatingCharacterIds.includes(activeWitness.characterId)
+        ? `authenticated in open court by ${activeWitness.fullName}`
+        : 'authenticated under Assize Code § 3';
+
+  const purposeByCategory: Record<string, string> = {
+    WITNESS_STATEMENTS: 'to place the witness’s signed account before the Court',
+    INTERVIEW_TRANSCRIPTS: 'to establish the recorded prior answers put during examination',
+    FORENSIC_AND_TECHNICAL: 'to establish the forensic examination findings and device timings',
+    LOGS_AND_RECORDS: 'to establish the contemporaneous logged entries and chronology recorded therein',
+    CORRESPONDENCE: 'to establish the contemporaneous communication recorded on its face',
+    VISUAL_EXHIBITS: 'to place the contemporaneous physical entry recorded on its face before the Court',
+    AUDIO_EXHIBITS: 'to place the recorded audio communication and its timestamp on the Court Record',
+    INCIDENT_REPORTS: 'to establish the recorded operational chronology',
+  };
+  const purpose =
+    purposeByCategory[doc.category] ||
+    'as contemporaneous evidence directly relevant to the matters in issue';
+
+  return `${honorific}, ${sideLabel} tenders ${doc.evidenceId} ("${doc.title}"${dateClause}), ${authBasis}, ${purpose} under Assize Code § 3.`;
 }
 
 const audioCtrl = new CourtAudioAndAvatarController();
@@ -1593,10 +1642,14 @@ function renderSpeakTab(c: CasePublic): string {
           </div>
 
           <label style="display:block;font-size:0.82rem;color:var(--text-muted);margin-bottom:0.25rem;" for="textarea-monologue">
-            Spoken Transcript / Accessible Speech Draft (Review before submitting to the Record):
+            Spoken Transcript / Accessible Speech Draft (${alreadyDelivered && !c.verdict ? 'Edit or paste corrections below — only this final version goes to the Judge' : 'Review before submitting to the Record'}):
           </label>
           <textarea id="textarea-monologue" class="textarea-field" rows="6" placeholder="Your transcribed speech appears here as you speak (or type directly in silent/accessibility mode)…">${esc(
-            state.monologueDraftText || (alreadyDelivered ? playerUtterance?.text || '' : '')
+            state.monologueDraftText !== ''
+              ? state.monologueDraftText
+              : alreadyDelivered
+                ? playerUtterance?.text || ''
+                : ''
           )}</textarea>
 
           <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.75rem;">
@@ -1605,8 +1658,17 @@ function renderSpeakTab(c: CasePublic): string {
                 ? `<button id="btn-deliver-closing" class="btn btn-brass btn-block" type="button">
                     Deliver ${isOpening ? 'Opening Address' : 'Closing Argument'} to Court Record
                   </button>`
-                : playerUtterance
-                  ? `<button type="button" class="btn btn-compact" data-fix-stt="${esc(playerUtterance.utteranceId)}">Fix STT Mishearing on Delivered Speech</button>`
+                : !c.verdict
+                  ? `
+                    <button id="btn-save-corrected-monologue" class="btn btn-brass" style="flex:1;" type="button">
+                      ✓ Save Corrected ${isOpening ? 'Opening' : 'Closing'} Speech to Court Record
+                    </button>
+                    ${
+                      playerUtterance
+                        ? `<button type="button" class="btn btn-compact" data-fix-stt="${esc(playerUtterance.utteranceId)}">Correct a Mishearing</button>`
+                        : ''
+                    }
+                  `
                   : ''
             }
           </div>
@@ -1661,6 +1723,11 @@ function renderSpeakTab(c: CasePublic): string {
     ? activeChar.canInterviewPreTrial
     : isPlayerActiveCourtTurn;
 
+  // Fix #6: When locked out of questioning in Court, guarantee live microphone & paid voice call are closed immediately!
+  if (isExam && !canQuestionCurrentChar && audioCtrl.liveCallOpen) {
+    void audioCtrl.stopLiveCharacterCall();
+  }
+
   const canTenderInCourtNow = isPlayerActiveCourtTurn;
 
   const liveExFilter = state.liveExhibitFilter.trim().toLowerCase();
@@ -1691,10 +1758,26 @@ function renderSpeakTab(c: CasePublic): string {
         )
       : undefined;
 
-  // Latest Question & Answer in Court for at-a-glance reading during Opposing Counsel's floor
+  // Fix #5: Only show Q&A turns from the CURRENT active examination phase (`sequenceNumber > currentPhaseStartSeq`),
+  // so at handover the previous side's Q&A clears immediately!
+  const phaseStartSeq = eff.state.currentPhaseStartSeq || 0;
   const latestNonAdvocacyTurns = isExam
-    ? c.courtTranscript.filter((u) => !u.isAdvocacyOnly).slice(-2)
+    ? c.courtTranscript
+        .filter((u) => !u.isAdvocacyOnly && u.sequenceNumber > phaseStartSeq)
+        .slice(-2)
     : [];
+
+  const whoIsPreparingSummary = !isExam
+    ? ''
+    : eff.subPhase === 'AWAITING_CASE_HANDOVER'
+      ? `${eff.caseInChiefSide === 'PROSECUTION' ? 'Defence' : 'Closing'} Counsel is preparing for the next stage.`
+      : eff.subPhase === 'AWAITING_WITNESS_CALL'
+        ? eff.turnOwner === 'PLAYER'
+          ? `${playerSideTitle} Counsel is preparing to call a witness or rest.`
+          : `${oppMember?.fullName || `${oppSideTitle} Counsel`} is preparing to call the next ${oppSideTitle.toLowerCase()} witness.`
+        : eff.turnOwner === 'PLAYER'
+          ? `${playerSideTitle} Counsel is preparing ${eff.examinationLabel} of ${activeChar.fullName}.`
+          : `${oppMember?.fullName || `${oppSideTitle} Counsel`} is preparing ${eff.examinationLabel} of ${activeChar.fullName}.`;
 
   // Active witness's unticked questions for the Live Voice Teleprompter strip
   const activeWitnessUntickedQs = (c.notebook.witnessQuestions || []).filter(
@@ -1720,6 +1803,36 @@ function renderSpeakTab(c: CasePublic): string {
   return `
     <div>
       ${renderCourtroomTurnBanner(c)}
+
+      ${
+        isExam &&
+        eff.subPhase !== 'OPPONENT_OPENING_DUE' &&
+        latestNonAdvocacyTurns.length === 0 &&
+        (eff.state.lastHandoverAnnouncementText || whoIsPreparingSummary)
+          ? `
+            <section class="chamber-card" style="padding:0.65rem 0.8rem;margin-bottom:0.65rem;border-left:3px solid var(--accent-brass);" data-testid="handover-prep-banner">
+              ${
+                eff.state.lastHandoverAnnouncementText
+                  ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:0.45rem;flex-wrap:wrap;margin-bottom:0.3rem;">
+                      <div style="font-size:0.89rem;">
+                        <strong>${esc(eff.state.lastHandoverSpeakerName || 'Counsel')}:</strong>
+                        <span>“${esc(eff.state.lastHandoverAnnouncementText)}”</span>
+                      </div>
+                      ${
+                        eff.state.lastHandoverAudioUrl
+                          ? `<button type="button" class="btn btn-compact" style="min-height:26px;padding:0.08rem 0.45rem;font-size:0.72rem;" data-play-recorded-clip="${esc(eff.state.lastHandoverAudioUrl)}">🔊 Replay</button>`
+                          : ''
+                      }
+                     </div>`
+                  : ''
+              }
+              <div style="font-size:0.83rem;color:var(--accent-brass-strong);font-weight:600;" data-testid="handover-preparing-label">
+                Floor Handover · ${esc(whoIsPreparingSummary)}
+              </div>
+            </section>
+          `
+          : ''
+      }
 
       ${
         isExam && eff.subPhase === 'OPPONENT_OPENING_DUE'
@@ -1775,6 +1888,13 @@ function renderSpeakTab(c: CasePublic): string {
               <h3 style="font-size:1.25rem;margin:0.35rem 0;">
                 The ${esc(eff.caseInChiefSide === 'PROSECUTION' ? 'Crown' : 'Defence')} Has Rested Its Case
               </h3>
+              ${
+                eff.state.lastHandoverAnnouncementText
+                  ? `<div style="padding:0.45rem 0.65rem;margin-bottom:0.55rem;background:rgba(0,0,0,0.24);border-left:3px solid var(--accent-brass);border-radius:var(--radius-sm);font-size:0.88rem;">
+                      <strong>${esc(eff.state.lastHandoverSpeakerName || 'Counsel')}:</strong> “${esc(eff.state.lastHandoverAnnouncementText)}”
+                     </div>`
+                  : ''
+              }
               <p style="font-size:0.88rem;color:var(--text-secondary);margin:0 0 0.7rem;">
                 ${
                   eff.caseInChiefSide === 'PROSECUTION'
@@ -1819,13 +1939,18 @@ function renderSpeakTab(c: CasePublic): string {
 
               ${
                 latestNonAdvocacyTurns.length > 0
-                  ? `<div style="padding:0.55rem 0.7rem;background:rgba(0,0,0,0.28);border-radius:var(--radius-sm);margin-bottom:0.65rem;display:flex;flex-direction:column;gap:0.4rem;">
+                  ? `<div style="padding:0.55rem 0.7rem;background:rgba(0,0,0,0.28);border-radius:var(--radius-sm);margin-bottom:0.65rem;display:flex;flex-direction:column;gap:0.4rem;" data-testid="current-phase-qa-box">
                       ${latestNonAdvocacyTurns
                         .map(
                           (u) => `
                             <div style="font-size:0.88rem;line-height:1.42;${u.struckFromRecord ? 'opacity:0.55;text-decoration:line-through;' : ''}">
-                              <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);">
-                                #${u.sequenceNumber} · ${esc(u.speakerName)} ${u.struckFromRecord ? '(STRUCK)' : ''}
+                              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);">
+                                <span>#${u.sequenceNumber} · ${esc(u.speakerName)} ${u.struckFromRecord ? '(STRUCK)' : ''}</span>
+                                ${
+                                  u.spokenAudioUrl
+                                    ? `<button type="button" class="btn-copy-chip" style="min-height:22px;padding:0.04rem 0.36rem;font-size:0.66rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}">🔊 Replay</button>`
+                                    : ''
+                                }
                               </div>
                               <div>${renderFormattedUtteranceHtml(u.text)}</div>
                             </div>
@@ -1836,8 +1961,8 @@ function renderSpeakTab(c: CasePublic): string {
                   : `<p style="font-size:0.86rem;color:var(--text-secondary);margin:0 0 0.65rem;">
                       ${
                         eff.subPhase === 'AWAITING_WITNESS_CALL'
-                          ? `${esc(oppMember?.fullName || 'Opposing Counsel')} is ready to call the next ${esc(oppSideTitle.toLowerCase())} witness to the Witness Box.`
-                          : `${esc(oppMember?.fullName || 'Opposing Counsel')} is examining ${esc(activeChar.fullName)}. Advance at your reading pace or object at any time.`
+                          ? `${esc(oppMember?.fullName || 'Opposing Counsel')} is preparing to call the next ${esc(oppSideTitle.toLowerCase())} witness to the Witness Box.`
+                          : `${esc(oppMember?.fullName || 'Opposing Counsel')} is preparing ${esc(eff.examinationLabel)} of ${esc(activeChar.fullName)}. Advance at your reading pace or object at any time.`
                       }
                      </p>`
               }
@@ -1907,14 +2032,14 @@ function renderSpeakTab(c: CasePublic): string {
                         data-pick-char="${esc(m.characterId)}"
                         title="${esc(m.preTrialAccessReason)}"
                       >
-                        ${lockedPre ? '🔒 ' : ''}${esc(m.fullName)} (${esc(m.courtRole === 'CLIENT_ACCUSED' ? 'Accused' : m.calledBy)})
+                        ${lockedPre ? '🔒 ' : ''}${esc(m.fullName)} (${esc(formatCastRoleDisplay(m, c))})
                       </button>
                     `;
                   })
                   .join('')}
               </div>
               <div style="font-size:0.84rem;color:var(--text-secondary);">
-                <strong>${esc(activeChar.fullName)}</strong> — ${esc(activeChar.titleOrOccupation)} ·
+                <strong>${esc(activeChar.fullName)}</strong> — ${esc(activeChar.titleOrOccupation)} (${esc(formatCastRoleDisplay(activeChar, c))}) ·
                 <span>${esc(activeChar.preTrialAccessReason)}</span>
               </div>
             </div>
@@ -1944,10 +2069,10 @@ function renderSpeakTab(c: CasePublic): string {
                               !calledCrownSet.has(w.characterId);
                             const roleTag =
                               w.courtRole === 'CLIENT_ACCUSED'
-                                ? 'Accused (Optional)'
+                                ? 'The Accused (Optional)'
                                 : uncalledCrown
-                                  ? 'Uncalled by Crown — Eligible for Defence'
-                                  : `${w.calledBy === 'DEFENCE' ? 'Defence' : 'Crown'} Witness`;
+                                  ? `${formatCastRoleDisplay(w, c)} · Uncalled by Crown`
+                                  : formatCastRoleDisplay(w, c);
                             return `
                               <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;padding:0.55rem 0.65rem;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
                                 <div style="min-width:0;flex:1;">
@@ -1982,7 +2107,11 @@ function renderSpeakTab(c: CasePublic): string {
       <div class="voice-control-deck">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
           <div style="display:flex;align-items:center;gap:0.32rem;flex-wrap:wrap;">
-            <span class="badge ${audioCtrl.liveCallOpen ? 'badge-admitted' : ''}">${esc(state.voiceCallStatus)}</span>
+            <span class="badge ${audioCtrl.liveCallOpen && canQuestionCurrentChar ? 'badge-admitted' : ''}" data-testid="voice-status-badge">${
+              isExam && !canQuestionCurrentChar
+                ? 'LOCKED · MIC CLOSED'
+                : esc(audioCtrl.liveCallOpen ? state.voiceCallStatus : state.voiceCallStatus === 'LISTENING' ? 'IDLE' : state.voiceCallStatus)
+            }</span>
             <span class="badge badge-brass">${state.selectedEngine === 'FISH_CLAUDE' ? 'Fish Live 3 + Claude' : 'OpenAI GPT-Live-1.1'}</span>
             ${avatarStatusBadgeHtml}
             ${
@@ -2359,6 +2488,11 @@ function renderSpeakTab(c: CasePublic): string {
                     <span>#${u.sequenceNumber} · <strong>${esc(u.speakerName)}</strong> ${u.isAdvocacyOnly ? '(PROCEDURAL / ADVOCACY)' : ''}</span>
                     <span style="display:inline-flex;align-items:center;gap:0.28rem;flex-wrap:wrap;">
                       ${u.struckFromRecord ? '<strong style="color:#e57373;">STRUCK</strong>' : ''}
+                      ${
+                        u.spokenAudioUrl
+                          ? `<button type="button" class="btn-copy-chip" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}" title="Replay saved spoken audio (no cost, does not advance trial)">🔊 Replay</button>`
+                          : ''
+                      }
                       ${
                         u.speakerRole !== 'PLAYER_COUNSEL' && !u.isAdvocacyOnly
                           ? `<button type="button" class="btn-copy-chip ${state.lastCopiedBadgeKey === qaCopyKey ? 'copied-flash' : ''}" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;" data-copy-qa="${esc(u.utteranceId)}" title="Copy Counsel question + Witness answer">${state.lastCopiedBadgeKey === qaCopyKey ? '✓ Q&amp;A' : '📋 Q&amp;A'}</button>`
@@ -2909,7 +3043,7 @@ function renderWorkspaceView(): string {
                   ? audioCtrl.micMuted
                     ? 'MIC MUTED'
                     : 'LIVE MICROPHONE · LISTENING'
-                  : esc(char.courtRole.replace(/_/g, ' '))
+                  : esc(formatCastRoleDisplay(char, c))
               }</span>
             </div>
 
@@ -2935,21 +3069,24 @@ function renderWorkspaceView(): string {
                 const matchedRollingMember = state.liveRollingSpeaker
                   ? c.cast.find((m) => m.fullName === state.liveRollingSpeaker)
                   : undefined;
-                // Safety guard (Item 9): during Pre-Trial Preparation, never display another cast member's
-                // stale speaker label or dialogue over the currently selected witness's portrait!
-                const staleOtherWitness =
-                  isPrepStage &&
-                  Boolean(matchedRollingMember && matchedRollingMember.characterId !== char.characterId);
-                const effectiveSpeaker = staleOtherWitness
+                // Safety guard (#13 & M13 Item 9): Across ALL stages, whenever a live voice call is NOT actively open,
+                // NEVER display another speaker's name (such as "Defence Counsel" from an earlier speech) over `char`'s portrait!
+                const staleOtherSpeaker =
+                  !audioCtrl.liveCallOpen &&
+                  Boolean(state.liveRollingSpeaker) &&
+                  (!matchedRollingMember || matchedRollingMember.characterId !== char.characterId);
+                const effectiveSpeaker = staleOtherSpeaker
                   ? char.fullName
                   : state.liveRollingSpeaker || char.fullName;
-                const effectiveText = staleOtherWitness ? '' : state.liveRollingText;
+                const effectiveText = staleOtherSpeaker ? '' : state.liveRollingText;
                 const roleTitle =
-                  !staleOtherWitness && matchedRollingMember
-                    ? matchedRollingMember.titleOrOccupation
-                    : effectiveSpeaker.includes('(You)')
-                      ? `${c.playerRole} Counsel`
-                      : char.titleOrOccupation;
+                  !staleOtherSpeaker && matchedRollingMember
+                    ? `${formatCastRoleDisplay(matchedRollingMember, c)} · ${matchedRollingMember.titleOrOccupation}`
+                    : effectiveSpeaker.includes('(You)') ||
+                        effectiveSpeaker === 'Defence Counsel' ||
+                        effectiveSpeaker === 'Crown Counsel'
+                      ? `${c.playerRole === 'PROSECUTION' ? 'Crown' : 'Defence'} Counsel`
+                      : `${formatCastRoleDisplay(char, c)} · ${char.titleOrOccupation}`;
                 const charPrepTurns =
                   c.interviews.find((i) => i.characterId === char.characterId)?.utterances.length || 0;
                 const defaultCaption = isPrepStage
@@ -2958,9 +3095,9 @@ function renderWorkspaceView(): string {
                     : `${char.fullName} — Chambers Preparation. Inspect dossier exhibits or begin questioning.`
                   : c.verdict
                     ? `Judgment locked: ${c.verdict.verdict.replace('_', ' ')}.`
-                    : c.activeWitnessId
-                      ? `${char.fullName} sworn in the Witness Box — ready for your examination.`
-                      : 'Court in session — select an action below.';
+                    : c.activeWitnessId === char.characterId
+                      ? `${char.fullName} sworn in the Witness Box.`
+                      : `${char.fullName} (${formatCastRoleDisplay(char, c)}).`;
 
                 return `
                   <div data-testid="live-caption-speaker" style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
@@ -3156,20 +3293,50 @@ function renderModal(): string {
 
   if (state.activeModal === 'TENDER_EXHIBIT' && state.currentCase) {
     const doc = state.currentCase.dossier.find((d) => d.evidenceId === state.modalTargetEvidenceId);
+    const activeWitness = state.currentCase.activeWitnessId
+      ? state.currentCase.cast.find((w) => w.characterId === state.currentCase!.activeWitnessId) ||
+        null
+      : null;
+    const docStatus = doc
+      ? describeExhibitCourtStatus(doc, state.currentCase, state.shownExhibitInCall)
+      : null;
+    const defaultFoundation = buildClientTailoredExhibitFoundation(doc, state.currentCase);
+
     return `
       <div class="modal-backdrop">
         <form id="form-tender-exhibit" class="modal-sheet">
           <h2 style="font-size:1.4rem;margin-bottom:0.35rem;">Tender Exhibit ${esc(doc?.evidenceId)}</h2>
-          <p style="font-size:0.88rem;color:var(--text-secondary);margin:0 0 0.65rem;">
-            <strong>${esc(doc?.title)}</strong><br/>
+          <p style="font-size:0.88rem;color:var(--text-secondary);margin:0 0 0.55rem;">
+            <strong>${esc(doc?.title)}</strong>${doc?.documentDate ? ` · <span>${esc(doc.documentDate)}</span>` : ''}<br/>
             Authentication Rule: ${
               doc?.authenticityRequirement === 'AGREED_DISCLOSURE'
                 ? 'Agreed Disclosure — admissible upon stating relevance to an element in issue.'
                 : 'Requires an authenticating witness with personal knowledge in the Witness Box (Assize Code § 3).'
             }
           </p>
+
+          ${
+            activeWitness
+              ? `<div style="margin-bottom:0.65rem;padding:0.55rem 0.65rem;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);font-size:0.82rem;" data-testid="tender-witness-visibility-box">
+                  <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass-strong);margin-bottom:0.35rem;">
+                    WITNESS LECTERN VISIBILITY (${esc(docStatus?.activeWitnessSeenNote || '')})
+                  </div>
+                  <label style="display:flex;align-items:flex-start;gap:0.45rem;margin-bottom:0.35rem;cursor:pointer;">
+                    <input type="radio" name="tender-show-mode" value="BOTH" checked />
+                    <span><strong>Tender to Record &amp; Put Before ${esc(activeWitness.fullName)}</strong> — admits to the Judge and places the exhibit in front of the witness for questioning.</span>
+                  </label>
+                  <label style="display:flex;align-items:flex-start;gap:0.45rem;cursor:pointer;">
+                    <input type="radio" name="tender-show-mode" value="BENCH_ONLY" />
+                    <span><strong>Tender to Bench Only</strong> — admits to the Judge’s Court Record only (${esc(activeWitness.fullName)} will not have seen it unless shown separately).</span>
+                  </label>
+                 </div>`
+              : `<div style="margin-bottom:0.65rem;padding:0.5rem 0.65rem;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);font-size:0.81rem;color:var(--text-secondary);">
+                  No witness is currently in the Witness Box — tendering places this exhibit before the Presiding Judge only (no witness has seen it).
+                 </div>`
+          }
+
           <label for="input-foundation" style="display:block;font-size:0.83rem;margin-bottom:0.25rem;">State Relevance &amp; Foundation to the Bench:</label>
-          <textarea id="input-foundation" class="textarea-field" required>My Lady, we tender ${esc(doc?.evidenceId)} (${esc(doc?.title)}) on agreed provenance as directly probative of the timeline and statutory elements.</textarea>
+          <textarea id="input-foundation" class="textarea-field" required>${esc(defaultFoundation)}</textarea>
           <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
             <button type="button" class="btn" data-close-modal="1">Cancel</button>
             <button type="submit" class="btn btn-verdigris" style="flex:1;">Submit Exhibit to Court Record</button>
@@ -3181,6 +3348,8 @@ function renderModal(): string {
 
   if (state.activeModal === 'RAISE_OBJECTION') {
     const targetEvId = state.modalObjectionTargetEvidenceId;
+    const judgeMember = state.currentCase?.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+    const honorific = getJudicialFormsOfAddress(judgeMember?.fullName).directHonorific;
     return `
       <div class="modal-backdrop">
         <form id="form-raise-objection" class="modal-sheet">
@@ -3206,8 +3375,8 @@ function renderModal(): string {
           <label for="input-obj-arg" style="display:block;font-size:0.83rem;margin-bottom:0.25rem;">Submission to Presiding Bench:</label>
           <textarea id="input-obj-arg" class="textarea-field" required>${
             targetEvId
-              ? `My Lord, Exhibit ${esc(targetEvId)} lacks proper foundation through this witness contrary to Assize Code § 3.`
-              : `My Lord, my learned friend’s question is improper under Assize Code § 4 and should be struck.`
+              ? `${esc(honorific)}, Exhibit ${esc(targetEvId)} lacks proper foundation through this witness contrary to Assize Code § 3.`
+              : `${esc(honorific)}, my learned friend’s question is improper under Assize Code § 4 and should be struck.`
           }</textarea>
           <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
             <button type="button" class="btn" data-close-modal="1">Withdraw</button>
@@ -4277,17 +4446,33 @@ function bindDomEvents(): void {
     formTender.onsubmit = async (e) => {
       e.preventDefault();
       const arg = (document.getElementById('input-foundation') as HTMLTextAreaElement).value.trim();
+      const showModeEl = formTender.querySelector<HTMLInputElement>(
+        'input[name="tender-show-mode"]:checked'
+      );
+      const alsoShowToActiveWitness = Boolean(c.activeWitnessId) && showModeEl?.value !== 'BENCH_ONLY';
       state.loadingMessage = 'Adjudicating Exhibit Foundation…';
       render();
       try {
-        const r = await apiClient.tenderExhibit(c.caseId, state.modalTargetEvidenceId!, arg);
+        const r = await apiClient.tenderExhibit(
+          c.caseId,
+          state.modalTargetEvidenceId!,
+          arg,
+          alsoShowToActiveWitness
+        );
         state.currentCase = r.caseData;
         state.guidedPrompt = r.guidedPrompt;
+        if (r.shownToActiveWitness) {
+          state.shownExhibitInCall = r.exhibit.evidenceId;
+          const activeW = r.caseData.cast.find((w) => w.characterId === r.caseData.activeWitnessId);
+          state.lastShownReceiptMessage = `Placed ${r.exhibit.evidenceId} ("${r.exhibit.title}") before ${activeW?.fullName || 'witness'} and tendered to Court Record.`;
+        }
         state.activeModal = null;
         audioCtrl.playUiChime('RULING');
         showToast(
           r.exhibit.exhibitStatus === 'ADMITTED'
-            ? `${r.exhibit.evidenceId} ADMITTED into the Blind Judge’s Court Record.`
+            ? r.shownToActiveWitness
+              ? `${r.exhibit.evidenceId} ADMITTED to Court Record & placed before witness.`
+              : `${r.exhibit.evidenceId} ADMITTED to Bench Record (witness has not seen it).`
             : `${r.exhibit.evidenceId} REFUSED / EXCLUDED: ${r.exhibit.exclusionReason || 'Foundation required.'}`,
           r.exhibit.exhibitStatus === 'ADMITTED' ? 'SUCCESS' : 'WARN'
         );
@@ -5352,10 +5537,18 @@ function bindDomEvents(): void {
         state.scratchpadCharacterId = out.caseData.activeWitnessId;
       }
 
-      const lastTurn = out.caseData.courtTranscript[out.caseData.courtTranscript.length - 1];
-      if (lastTurn) {
-        state.liveRollingSpeaker = lastTurn.speakerName;
-        state.liveRollingText = lastTurn.text;
+      if (
+        out.stepType === 'EXAMINATION_PHASE_CONCLUDED' ||
+        out.stepType === 'OPPONENT_CASE_RESTED'
+      ) {
+        state.liveRollingSpeaker = '';
+        state.liveRollingText = '';
+      } else {
+        const lastTurn = out.caseData.courtTranscript[out.caseData.courtTranscript.length - 1];
+        if (lastTurn) {
+          state.liveRollingSpeaker = lastTurn.speakerName;
+          state.liveRollingText = lastTurn.text;
+        }
       }
 
       if (out.stepType === 'EXAMINATION_PHASE_CONCLUDED') {
@@ -5384,12 +5577,8 @@ function bindDomEvents(): void {
           out.audioClips.map((cl) => ({ url: cl.url, label: cl.speakerName })),
           {
             bypassQuietMode: Boolean(opts?.forceHearOpeningOnly),
-            onClipChange: (label) => {
-              if (label) {
-                render();
-              } else {
-                render();
-              }
+            onClipChange: () => {
+              render();
             },
           }
         );
@@ -5426,38 +5615,71 @@ function bindDomEvents(): void {
     btnNextOppStep.onclick = () => void executeOpponentStep();
   }
 
-  // Confirmed Phase-End Triggers (`Conclude Examination`, `Rest Case`, `Confirm Case Handover`)
+  // Confirmed Phase-End Triggers (`Conclude Examination`, `Rest Case`, `Confirm Case Handover`, `Proceed to Crown Case`)
+  const openPhaseEndConfirmModal = (params: {
+    kind: NonNullable<AppState['pendingPhaseEndKind']>;
+    title: string;
+    body: string;
+    zeroWitnesses?: boolean;
+  }) => {
+    state.pendingPhaseEndKind = params.kind;
+    state.pendingPhaseEndTitle = params.title;
+    state.pendingPhaseEndBody = params.body;
+    state.pendingPhaseEndZeroWitnesses = Boolean(params.zeroWitnesses);
+    state.modalOpenedAtMs = Date.now();
+    state.activeModal = 'CONFIRM_PHASE_END';
+    render();
+  };
+
   const btnConcludeExam = document.getElementById('btn-conclude-exam-phase');
   if (btnConcludeExam) {
     btnConcludeExam.onclick = () => {
       const eff = deriveEffectiveTrialState(c);
       const witness = c.cast.find((w) => w.characterId === c.activeWitnessId);
       const oppSideTitle = c.opposingRole === 'PROSECUTION' ? 'Crown' : 'Defence';
-      state.pendingPhaseEndKind = 'CONCLUDE_EXAM';
-      state.pendingPhaseEndTitle = `Conclude ${eff.examinationLabel}?`;
-      state.pendingPhaseEndBody =
-        c.activeExaminationMode === 'DIRECT'
-          ? `Have you finished your Examination-in-Chief of ${witness?.fullName || 'this witness'} and tendered any exhibits requiring their authentication? Confirming hands the witness to ${oppSideTitle} Counsel for Cross-Examination.`
-          : c.activeExaminationMode === 'CROSS'
-            ? `Have you finished Cross-Examining ${witness?.fullName || 'this witness'}? Confirming hands the floor to ${oppSideTitle} Counsel for brief Re-Examination.`
-            : `Confirm releasing ${witness?.fullName || 'this witness'} from the Witness Box?`;
-      state.activeModal = 'CONFIRM_PHASE_END';
-      render();
+      openPhaseEndConfirmModal({
+        kind: 'CONCLUDE_EXAM',
+        title: `Conclude ${eff.examinationLabel}?`,
+        body:
+          c.activeExaminationMode === 'DIRECT'
+            ? `Have you finished your Examination-in-Chief of ${witness?.fullName || 'this witness'} and tendered any exhibits requiring their authentication? Confirming hands the witness to ${oppSideTitle} Counsel for Cross-Examination.`
+            : c.activeExaminationMode === 'CROSS'
+              ? `Have you finished Cross-Examining ${witness?.fullName || 'this witness'}? Confirming hands the floor to ${oppSideTitle} Counsel for brief Re-Examination.`
+              : `Confirm releasing ${witness?.fullName || 'this witness'} from the Witness Box?`,
+      });
     };
   }
 
   const btnRestPlayerCase = document.getElementById('btn-rest-player-case');
   if (btnRestPlayerCase) {
     btnRestPlayerCase.onclick = () => {
-      const playerSideTitle = c.playerRole === 'PROSECUTION' ? 'Crown' : 'Defence';
-      state.pendingPhaseEndKind = 'REST_CASE';
-      state.pendingPhaseEndTitle = `Rest the ${playerSideTitle} Case?`;
-      state.pendingPhaseEndBody =
+      const eff = deriveEffectiveTrialState(c);
+      const calledByPlayerCount =
         c.playerRole === 'PROSECUTION'
-          ? 'Once the Crown rests its case-in-chief, no further prosecution witnesses may be called and the floor passes to the Defence Case.'
-          : 'Once the Defence rests its case, witness testimony closes and both sides proceed to Final Closing Speeches before the Blind Judge.';
-      state.activeModal = 'CONFIRM_PHASE_END';
-      render();
+          ? eff.state.prosecutionWitnessIdsCalled.length
+          : eff.state.defenceWitnessIdsCalled.length;
+      const playerSideTitle = c.playerRole === 'PROSECUTION' ? 'Crown' : 'Defence';
+
+      // Item #9: Exact required neutral confirmation when resting without calling a witness (zero tactical hint!)
+      if (calledByPlayerCount === 0) {
+        openPhaseEndConfirmModal({
+          kind: 'REST_CASE',
+          title: 'Rest without calling a witness?',
+          body: "Rest without calling a witness? You can't call anyone after this.",
+          zeroWitnesses: true,
+        });
+        return;
+      }
+
+      openPhaseEndConfirmModal({
+        kind: 'REST_CASE',
+        title: `Rest the ${playerSideTitle} Case?`,
+        body:
+          c.playerRole === 'PROSECUTION'
+            ? 'Once the Crown rests its case-in-chief, no further prosecution witnesses may be called and the floor passes to the Defence Case.'
+            : 'Once the Defence rests its case, witness testimony closes and both sides proceed to Final Closing Speeches.',
+        zeroWitnesses: false,
+      });
     };
   }
 
@@ -5465,29 +5687,37 @@ function bindDomEvents(): void {
   if (btnConfirmHandover) {
     btnConfirmHandover.onclick = () => {
       const eff = deriveEffectiveTrialState(c);
-      state.pendingPhaseEndKind = 'HANDOVER_AFTER_OPPONENT_REST';
-      state.pendingPhaseEndTitle =
-        eff.caseInChiefSide === 'PROSECUTION'
-          ? 'Open the Defence Case?'
-          : 'Proceed to Final Closing Speeches?';
-      state.pendingPhaseEndBody =
-        eff.caseInChiefSide === 'PROSECUTION'
-          ? 'The Crown has rested its case. Confirm to open the Defence Case-in-Chief, where you may call Defence witnesses, the Accused (optional), or any witness uncalled by the Crown.'
-          : 'The Defence has rested its case. Confirm to close witness evidence and enter Final Closing Speeches.';
-      state.activeModal = 'CONFIRM_PHASE_END';
-      render();
+      openPhaseEndConfirmModal({
+        kind: 'HANDOVER_AFTER_OPPONENT_REST',
+        title:
+          eff.caseInChiefSide === 'PROSECUTION'
+            ? 'Open the Defence Case?'
+            : 'Proceed to Final Closing Speeches?',
+        body:
+          eff.caseInChiefSide === 'PROSECUTION'
+            ? 'The Crown has rested its case. Confirm to open the Defence Case-in-Chief.'
+            : 'The Defence has rested its case. Confirm to close witness evidence and enter Final Closing Speeches.',
+      });
     };
   }
 
   const btnConfirmPhaseYes = document.getElementById('btn-confirm-phase-end-yes');
   if (btnConfirmPhaseYes) {
     btnConfirmPhaseYes.onclick = async () => {
+      // Mobile thumb-zone double-tap guard (#9): ignore phantom fallthrough taps < 320ms after modal open
+      if (state.modalOpenedAtMs && Date.now() - state.modalOpenedAtMs < 320) {
+        return;
+      }
       const kind = state.pendingPhaseEndKind;
+      const confirmZeroWitnesses = Boolean(state.pendingPhaseEndZeroWitnesses);
       state.activeModal = null;
+      state.pendingPhaseEndZeroWitnesses = false;
       audioCtrl.stopRecordedClip();
       if (audioCtrl.liveCallOpen) {
         await audioCtrl.stopLiveCharacterCall();
       }
+      state.liveRollingSpeaker = '';
+      state.liveRollingText = '';
       state.loadingMessage = 'Recording procedural transition…';
       render();
       try {
@@ -5500,12 +5730,17 @@ function bindDomEvents(): void {
         } else if (kind === 'REST_CASE' || kind === 'HANDOVER_AFTER_OPPONENT_REST') {
           const out = await apiClient.restCase(c.caseId, {
             confirmed: true,
+            confirmZeroWitnesses,
             skipTts: state.opponentSilentPace || audioCtrl.mix.quietMode,
           });
           state.currentCase = out.caseData;
           state.guidedPrompt = out.guidedPrompt;
           state.shownExhibitInCall = null;
           state.lastShownReceiptMessage = null;
+        } else if (kind === 'ADVANCE_TO_CROWN_CASE') {
+          const r = await apiClient.advanceStage(c.caseId, 'TRIAL_PROSECUTION_CASE');
+          state.currentCase = r.caseData;
+          state.guidedPrompt = r.guidedPrompt;
         }
         void refreshDeveloperInspection(true);
       } catch (err) {
@@ -5580,7 +5815,7 @@ function bindDomEvents(): void {
     btnOppCross.onclick = () => void executeOpponentStep();
   }
 
-  // Opening & Closing Speech Monologue Recording + Delivery
+  // Opening & Closing Speech Monologue Recording + Delivery + In-Place Correction (#2)
   const textareaMono = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
   if (textareaMono) {
     textareaMono.oninput = () => {
@@ -5620,7 +5855,12 @@ function bindDomEvents(): void {
       try {
         const captured = await stopper();
         try {
-          const tr = await apiClient.transcribeAudio(captured.base64, captured.mimeType, c.caseId);
+          const tr = await apiClient.transcribeAudio(
+            captured.base64,
+            captured.mimeType,
+            c.caseId,
+            captured.audioChunks
+          );
           if (tr.text) state.monologueDraftText = tr.text;
         } catch {
           if (captured.interimText) state.monologueDraftText = captured.interimText;
@@ -5632,49 +5872,65 @@ function bindDomEvents(): void {
     };
   }
 
+  const saveOrDeliverMonologueSpeech = async (isCorrectionSave = false) => {
+    const ta = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
+    const text = (ta ? ta.value : state.monologueDraftText).trim();
+    if (!text) {
+      showToast('Record or enter your speech before submitting.', 'WARN');
+      return;
+    }
+    state.loadingMessage = isCorrectionSave
+      ? 'Updating final corrected speech on the Court Record…'
+      : c.currentStage === 'TRIAL_OPENING'
+        ? 'Recording Opening Address & hearing Opposing Counsel…'
+        : 'Recording Final Argument & hearing Opposing Counsel Reply…';
+    render();
+    try {
+      if (c.currentStage === 'TRIAL_OPENING') {
+        const out = await apiClient.submitOpening(c.caseId, text);
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+      } else {
+        const out = await apiClient.submitClosing(c.caseId, text);
+        state.currentCase = out.caseData;
+        state.guidedPrompt = out.guidedPrompt;
+      }
+      state.monologueDraftText = '';
+      state.liveRollingSpeaker = '';
+      state.liveRollingText = '';
+      void refreshDeveloperInspection(true);
+      showToast(
+        isCorrectionSave
+          ? 'Corrected speech saved — only this final version will reach the Judge.'
+          : 'Speech entered into the Record (tagged as Advocacy).',
+        'SUCCESS'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not record speech', 'WARN');
+    } finally {
+      state.loadingMessage = null;
+      render();
+    }
+  };
+
   const btnDeliverSpeech = document.getElementById('btn-deliver-closing');
   if (btnDeliverSpeech) {
-    btnDeliverSpeech.onclick = async () => {
-      const ta = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
-      const text = (ta?.value || state.monologueDraftText).trim();
-      if (!text) {
-        showToast('Record or enter your speech before submitting.', 'WARN');
-        return;
-      }
-      state.loadingMessage =
-        c.currentStage === 'TRIAL_OPENING'
-          ? 'Recording Opening Address & hearing Opposing Counsel…'
-          : 'Recording Final Argument & hearing Opposing Counsel Reply…';
-      render();
-      try {
-        if (c.currentStage === 'TRIAL_OPENING') {
-          const out = await apiClient.submitOpening(c.caseId, text);
-          state.currentCase = out.caseData;
-          state.guidedPrompt = out.guidedPrompt;
-        } else {
-          const out = await apiClient.submitClosing(c.caseId, text);
-          state.currentCase = out.caseData;
-          state.guidedPrompt = out.guidedPrompt;
-        }
-        state.monologueDraftText = '';
-        void refreshDeveloperInspection(true);
-        showToast('Speech entered into the Record (tagged as Advocacy).', 'SUCCESS');
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Could not record speech', 'WARN');
-      } finally {
-        state.loadingMessage = null;
-        render();
-      }
-    };
+    btnDeliverSpeech.onclick = () => void saveOrDeliverMonologueSpeech(false);
+  }
+
+  const btnSaveCorrectedMono = document.getElementById('btn-save-corrected-monologue');
+  if (btnSaveCorrectedMono) {
+    btnSaveCorrectedMono.onclick = () => void saveOrDeliverMonologueSpeech(true);
   }
 
   const btnProceedCrown = document.getElementById('btn-proceed-crown-case');
   if (btnProceedCrown) {
-    btnProceedCrown.onclick = async () => {
-      const r = await apiClient.advanceStage(c.caseId, 'TRIAL_PROSECUTION_CASE');
-      state.currentCase = r.caseData;
-      state.guidedPrompt = r.guidedPrompt;
-      render();
+    btnProceedCrown.onclick = () => {
+      openPhaseEndConfirmModal({
+        kind: 'ADVANCE_TO_CROWN_CASE',
+        title: 'Proceed to Witness Examinations?',
+        body: 'Opening speeches are complete. Confirm advancing to the Crown Case-in-Chief.',
+      });
     };
   }
 
@@ -5707,6 +5963,7 @@ function bindDomEvents(): void {
           txt
         );
         state.currentCase = out.caseData;
+        state.monologueDraftText = '';
         state.activeModal = null;
         void refreshDeveloperInspection(true);
         showToast('Speech-recognition correction saved.', 'SUCCESS');
@@ -5807,11 +6064,29 @@ function bindDomEvents(): void {
   });
 
   const requestVerdictHandler = async () => {
+    // Item #2 & #42: Before sending the closed record to the Judge, check if the player pasted or edited
+    // corrected Closing text into `#textarea-monologue` (or `state.monologueDraftText`) without tapping Save first!
+    const ta = document.getElementById('textarea-monologue') as HTMLTextAreaElement | null;
+    const candidateClosing = (
+      ta ? ta.value : state.monologueDraftText
+    ).trim();
+    const savedClosing = (c.playerClosingTranscript || '').trim();
+
     await audioCtrl.stopLiveCharacterCall();
     state.loadingMessage =
-      'Presiding Judge retiring to deliberate strictly upon the Admitted Court Record…';
+      'Verifying Closed Court Record & retiring Presiding Judge for blind deliberation…';
     render();
     try {
+      if (
+        c.currentStage === 'TRIAL_CLOSING' &&
+        candidateClosing.length >= 10 &&
+        candidateClosing !== savedClosing
+      ) {
+        const synced = await apiClient.submitClosing(c.caseId, candidateClosing);
+        state.currentCase = synced.caseData;
+        state.guidedPrompt = synced.guidedPrompt;
+        state.monologueDraftText = '';
+      }
       const out = await apiClient.requestVerdict(c.caseId);
       state.currentCase = out.caseData;
       state.guidedPrompt = out.guidedPrompt;
