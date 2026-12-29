@@ -236,14 +236,63 @@ export async function streamGptDuplexWitnessReply(params: {
   let totalOutTok = 0;
   const startMs = Date.now();
   let lastUpstreamErr: unknown = null;
+  let usageRecorded = false;
+
+  const recordAccumulatedGptDuplexUsage = async (): Promise<void> => {
+    if (usageRecorded || (totalInTok <= 0 && totalOutTok <= 0)) return;
+    usageRecorded = true;
+    const estUsd = computeGptCachedCostUsd({
+      model,
+      inputTokens: totalInTok,
+      cachedTokens: totalCachedTok,
+      cacheWriteTokens: totalCacheWriteTok,
+      outputTokens: totalOutTok,
+    });
+    await recordProviderUsage({
+      caseId: params.caseId,
+      provider: 'openai',
+      operation: 'fish_live3_gpt_witness_turn',
+      model,
+      inputTokens: totalInTok,
+      cachedInputTokens: totalCachedTok,
+      cacheWriteInputTokens: totalCacheWriteTok,
+      outputTokens: totalOutTok,
+      estimatedCostUsd: estUsd,
+      latencyMs: Date.now() - startMs,
+    }).catch(() => undefined);
+  };
 
   for (let retryAttempt = 0; retryAttempt < 2; retryAttempt += 1) {
     const stageStripper = createStreamingStageDirectionStripper();
     let fullSpokenText = '';
     let pendingClause = '';
+    let chunksSentCount = 0;
     let hitMaxTokens = false;
     let sawRefusal = false;
     let recoveryErrored = false;
+
+    let attemptInTok = 0;
+    let attemptCachedTok = 0;
+    let attemptCacheWriteTok = 0;
+    let attemptOutTok = 0;
+
+    const commitAttemptUsage = () => {
+      if (attemptOutTok === 0 && fullSpokenText.trim().length > 0) {
+        attemptOutTok = Math.max(1, Math.ceil(Buffer.byteLength(fullSpokenText, 'utf8') / 4));
+      }
+      if (attemptInTok === 0 && attemptOutTok > 0) {
+        attemptInTok = Math.max(
+          1,
+          Math.ceil(
+            Buffer.byteLength(`${developerBlockText}\n${params.currentUserQuestion}`, 'utf8') / 4
+          )
+        );
+      }
+      totalInTok += attemptInTok;
+      totalCachedTok += attemptCachedTok;
+      totalCacheWriteTok += attemptCacheWriteTok;
+      totalOutTok += attemptOutTok;
+    };
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -275,6 +324,20 @@ export async function streamGptDuplexWitnessReply(params: {
 
       for await (const ev of stream) {
         if (params.abortSignal.aborted) break;
+        const maybeUsage = ev?.response?.usage;
+        if (maybeUsage) {
+          attemptInTok = Math.max(attemptInTok, maybeUsage.input_tokens ?? 0);
+          attemptCachedTok = Math.max(
+            attemptCachedTok,
+            maybeUsage.input_tokens_details?.cached_tokens ?? 0
+          );
+          attemptCacheWriteTok = Math.max(
+            attemptCacheWriteTok,
+            maybeUsage.input_tokens_details?.cache_write_tokens ?? 0
+          );
+          attemptOutTok = Math.max(attemptOutTok, maybeUsage.output_tokens ?? 0);
+        }
+
         if (ev.type === 'response.refusal.delta' || ev.type === 'response.refusal.done') {
           sawRefusal = true;
         } else if (ev.type === 'response.output_text.delta' && typeof ev.delta === 'string') {
@@ -288,14 +351,10 @@ export async function streamGptDuplexWitnessReply(params: {
           ) {
             const toSend = pendingClause;
             pendingClause = '';
+            chunksSentCount += 1;
             await params.onTextChunk(toSend);
           }
         } else if (ev.type === 'response.completed' || ev.type === 'response.incomplete') {
-          const u = ev.response?.usage;
-          totalInTok += u?.input_tokens ?? 0;
-          totalCachedTok += u?.input_tokens_details?.cached_tokens ?? 0;
-          totalCacheWriteTok += u?.input_tokens_details?.cache_write_tokens ?? 0;
-          totalOutTok += u?.output_tokens ?? 0;
           if (hasOpenAiModelRefusal(ev.response)) {
             sawRefusal = true;
           }
@@ -304,14 +363,19 @@ export async function streamGptDuplexWitnessReply(params: {
           }
         }
       }
+      commitAttemptUsage();
     } catch (err) {
+      commitAttemptUsage();
       if (params.abortSignal.aborted) {
+        await recordAccumulatedGptDuplexUsage();
         return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
       }
       lastUpstreamErr = err;
-      if (retryAttempt === 0 && !fullSpokenText.trim()) {
+      // Item 3: Retry ONLY if NOTHING has been sent to onTextChunk yet!
+      if (retryAttempt === 0 && chunksSentCount === 0) {
         continue;
       }
+      await recordAccumulatedGptDuplexUsage();
       throw new CaseProviderUnavailableError(
         'GPT',
         err instanceof Error ? err.message : 'OpenAI witness stream failed'
@@ -391,6 +455,7 @@ export async function streamGptDuplexWitnessReply(params: {
     }
 
     if (params.abortSignal.aborted) {
+      await recordAccumulatedGptDuplexUsage();
       return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
     }
 
@@ -400,61 +465,27 @@ export async function streamGptDuplexWitnessReply(params: {
 
     if (!sawRefusal && cleanedFinal.length > 0 && !isPersistentlyIncomplete) {
       if (pendingClause.trim().length > 0) {
+        chunksSentCount += 1;
         await params.onTextChunk(pendingClause);
         pendingClause = '';
       }
-      if (totalInTok > 0 || totalOutTok > 0) {
-        const estUsd = computeGptCachedCostUsd({
-          model,
-          inputTokens: totalInTok,
-          cachedTokens: totalCachedTok,
-          cacheWriteTokens: totalCacheWriteTok,
-          outputTokens: totalOutTok,
-        });
-        void recordProviderUsage({
-          caseId: params.caseId,
-          provider: 'openai',
-          operation: 'fish_live3_gpt_witness_turn',
-          model,
-          inputTokens: totalInTok,
-          cachedInputTokens: totalCachedTok,
-          cacheWriteInputTokens: totalCacheWriteTok,
-          outputTokens: totalOutTok,
-          estimatedCostUsd: estUsd,
-          latencyMs: Date.now() - startMs,
-        }).catch(() => undefined);
-      }
+      await recordAccumulatedGptDuplexUsage();
       return { fullGeneratedText: cleanedFinal };
+    }
+
+    // Item 3: If anything has already been sent to onTextChunk, NEVER launch a second answer retry!
+    if (chunksSentCount > 0) {
+      break;
     }
   }
 
-  if (totalInTok > 0 || totalOutTok > 0) {
-    const estUsd = computeGptCachedCostUsd({
-      model,
-      inputTokens: totalInTok,
-      cachedTokens: totalCachedTok,
-      cacheWriteTokens: totalCacheWriteTok,
-      outputTokens: totalOutTok,
-    });
-    await recordProviderUsage({
-      caseId: params.caseId,
-      provider: 'openai',
-      operation: 'fish_live3_gpt_witness_turn',
-      model,
-      inputTokens: totalInTok,
-      cachedInputTokens: totalCachedTok,
-      cacheWriteInputTokens: totalCacheWriteTok,
-      outputTokens: totalOutTok,
-      estimatedCostUsd: estUsd,
-      latencyMs: Date.now() - startMs,
-    }).catch(() => undefined);
-  }
+  await recordAccumulatedGptDuplexUsage();
 
   throw new CaseProviderUnavailableError(
     'GPT',
     lastUpstreamErr instanceof Error
       ? lastUpstreamErr.message
-      : 'Witness stream returned empty, refused, or incomplete reply after retry'
+      : 'Witness stream returned empty, refused, or incomplete reply'
   );
 }
 

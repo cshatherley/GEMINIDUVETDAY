@@ -511,17 +511,42 @@ export async function runFishLive3DuplexSession(params: {
       }
     } catch (err) {
       if (!handle.abortController.signal.aborted && !closed) {
+        // Item 3: Stop immediately, cancel any partial Fish playback, and remove the handle from
+        // `repliesById` BEFORE cancelling so neither `reply.done` nor `closeFishTransport` saves
+        // broken/refused partial text as witness testimony!
+        repliesById.delete(opts.replyId);
+        activeSpeakingReplyIds.delete(opts.replyId);
+        overruledByReplyId.delete(opts.replyId);
+        if (stateBox.activeSpeculativeEager?.replyId === opts.replyId) {
+          stateBox.activeSpeculativeEager = null;
+        }
+        discardCoalescedAudio();
+        void duplexStream?.cancelReply(opts.replyId).catch(() => undefined);
+        const av = params.getLiveAvatar();
+        if (av && !av.closed) {
+          void av.clear().catch(() => undefined);
+        }
+        params.sendClient({ type: 'flush_audio' });
+
         console.warn('[FishLive3Bridge] Witness thinking stream error:', err);
-        if (
-          !opts.isSpeculativeEager &&
-          (err instanceof CaseProviderUnavailableError ||
-            err instanceof DailySpendLimitExceededError)
-        ) {
-          params.sendClient({
-            type: 'error',
-            code: err.code,
-            message: err.message,
-          });
+        if (!opts.isSpeculativeEager) {
+          if (
+            err instanceof CaseProviderUnavailableError ||
+            err instanceof DailySpendLimitExceededError
+          ) {
+            params.sendClient({
+              type: 'error',
+              code: err.code,
+              message: err.message,
+            });
+          } else {
+            params.sendClient({
+              type: 'error',
+              code: 'CASE_THINKING_PROVIDER_UNAVAILABLE',
+              message:
+                'The witness response did not complete cleanly. Nothing was added to the record — please ask your question again.',
+            });
+          }
         }
       }
     }
@@ -1038,6 +1063,10 @@ export async function runFishLive3DuplexSession(params: {
             }
             const handle = repliesById.get(event.reply_id);
             repliesById.delete(event.reply_id);
+            if (!handle) {
+              overruledByReplyId.delete(event.reply_id);
+              break;
+            }
 
             const rawHeard = (event.heard_text || '').trim();
             const fullGenerated = (handle?.generatedCandidateText || '').trim();

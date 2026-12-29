@@ -302,14 +302,64 @@ export async function streamClaudeDuplexWitnessReply(params: {
     outputTokens: 0,
   };
   let lastFailReason = 'Claude witness stream returned empty, refused, or incomplete reply';
+  let usageRecorded = false;
+
+  const recordAccumulatedClaudeDuplexUsage = async (): Promise<void> => {
+    if (usageRecorded) return;
+    const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
+    if (summary.totalInputTokens <= 0 && summary.outputTokens <= 0) return;
+    usageRecorded = true;
+    await recordProviderUsage({
+      caseId: params.caseId,
+      provider: 'anthropic',
+      operation: 'fish_live3_claude_witness_turn',
+      model: SERVER_CONFIG.models.claudeCharacterFastModel,
+      inputTokens: summary.totalInputTokens,
+      cachedInputTokens: summary.cachedInputTokens,
+      cacheWriteInputTokens: summary.cacheWriteInputTokens,
+      outputTokens: summary.outputTokens,
+      estimatedCostUsd: summary.costUsd,
+      latencyMs: Date.now() - startMs,
+    }).catch(() => undefined);
+  };
 
   for (let retryAttempt = 0; retryAttempt < 2; retryAttempt += 1) {
     const stageStripper = createStreamingStageDirectionStripper();
     let fullSpokenText = '';
     let pendingClause = '';
+    let chunksSentCount = 0;
     let hitMaxTokens = false;
     let sawRefusal = false;
     let recoveryErrored = false;
+
+    let attemptUncachedIn = 0;
+    let attemptCacheReadIn = 0;
+    let attemptCacheWriteIn = 0;
+    let attemptOut = 0;
+    let attemptUsageCommitted = false;
+
+    const commitAttemptUsage = () => {
+      if (attemptUsageCommitted) return;
+      attemptUsageCommitted = true;
+      if (attemptOut === 0 && fullSpokenText.trim().length > 0) {
+        attemptOut = Math.max(1, Math.ceil(Buffer.byteLength(fullSpokenText, 'utf8') / 4));
+      }
+      if (
+        attemptUncachedIn === 0 &&
+        attemptCacheReadIn === 0 &&
+        attemptCacheWriteIn === 0 &&
+        attemptOut > 0
+      ) {
+        attemptUncachedIn = Math.max(
+          1,
+          Math.ceil(Buffer.byteLength(`${systemText}\n${params.currentUserQuestion}`, 'utf8') / 4)
+        );
+      }
+      usageAcc.uncachedInputTokens += attemptUncachedIn;
+      usageAcc.cacheReadInputTokens += attemptCacheReadIn;
+      usageAcc.cacheWriteInputTokens += attemptCacheWriteIn;
+      usageAcc.outputTokens += attemptOut;
+    };
 
     try {
       const stream = client.messages.stream(
@@ -325,7 +375,30 @@ export async function streamClaudeDuplexWitnessReply(params: {
 
       for await (const ev of stream) {
         if (params.abortSignal.aborted) break;
-        if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
+        if (ev.type === 'message_start') {
+          const mu = ev.message?.usage as
+            | {
+                input_tokens?: number;
+                cache_read_input_tokens?: number | null;
+                cache_creation_input_tokens?: number | null;
+                output_tokens?: number;
+              }
+            | undefined;
+          if (mu) {
+            attemptUncachedIn = Math.max(attemptUncachedIn, mu.input_tokens ?? 0);
+            attemptCacheReadIn = Math.max(attemptCacheReadIn, mu.cache_read_input_tokens ?? 0);
+            attemptCacheWriteIn = Math.max(
+              attemptCacheWriteIn,
+              mu.cache_creation_input_tokens ?? 0
+            );
+            attemptOut = Math.max(attemptOut, mu.output_tokens ?? 0);
+          }
+        } else if (ev.type === 'message_delta') {
+          attemptOut = Math.max(attemptOut, ev.usage?.output_tokens ?? 0);
+          const sr = ev.delta?.stop_reason as string | null | undefined;
+          if (sr === 'max_tokens') hitMaxTokens = true;
+          if (sr === 'refusal') sawRefusal = true;
+        } else if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
           const rawPiece = ev.delta.text;
           if (!rawPiece) continue;
           const cleanPiece = stageStripper.pushDelta(rawPiece);
@@ -341,6 +414,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
           ) {
             const toSend = pendingClause;
             pendingClause = '';
+            chunksSentCount += 1;
             await params.onTextChunk(toSend);
           }
         }
@@ -355,19 +429,38 @@ export async function streamClaudeDuplexWitnessReply(params: {
       if (!params.abortSignal.aborted) {
         try {
           const finalMsg = await stream.finalMessage();
-          addAnthropicUsage(usageAcc, finalMsg.usage);
+          const fu = finalMsg.usage as unknown as {
+            input_tokens?: number;
+            cache_read_input_tokens?: number | null;
+            cache_creation_input_tokens?: number | null;
+            output_tokens?: number;
+          };
+          attemptUncachedIn = Math.max(attemptUncachedIn, fu?.input_tokens ?? 0);
+          attemptCacheReadIn = Math.max(attemptCacheReadIn, fu?.cache_read_input_tokens ?? 0);
+          attemptCacheWriteIn = Math.max(
+            attemptCacheWriteIn,
+            fu?.cache_creation_input_tokens ?? 0
+          );
+          attemptOut = Math.max(attemptOut, fu?.output_tokens ?? 0);
           hitMaxTokens = finalMsg.stop_reason === 'max_tokens';
           sawRefusal = (finalMsg.stop_reason as string | null) === 'refusal';
         } catch {
           // ignore if aborted
         }
       }
+      commitAttemptUsage();
     } catch (err) {
+      commitAttemptUsage();
       if (params.abortSignal.aborted) {
+        await recordAccumulatedClaudeDuplexUsage();
         return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
       }
       lastFailReason = err instanceof Error ? err.message : 'Claude witness stream error';
-      if (retryAttempt === 0 && !fullSpokenText.trim()) continue;
+      // Item 3: Retry ONLY if NOTHING has been sent to onTextChunk yet!
+      if (retryAttempt === 0 && chunksSentCount === 0) {
+        continue;
+      }
+      await recordAccumulatedClaudeDuplexUsage();
       wrapClaudeError(err, params.abortSignal);
     }
 
@@ -426,6 +519,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
     }
 
     if (params.abortSignal.aborted) {
+      await recordAccumulatedClaudeDuplexUsage();
       return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
     }
 
@@ -435,43 +529,21 @@ export async function streamClaudeDuplexWitnessReply(params: {
 
     if (!sawRefusal && cleanedFinal.length > 0 && !persistentlyIncomplete) {
       if (pendingClause.trim().length > 0) {
+        chunksSentCount += 1;
         await params.onTextChunk(pendingClause);
         pendingClause = '';
       }
-      const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
-      if (summary.totalInputTokens > 0 || summary.outputTokens > 0) {
-        void recordProviderUsage({
-          caseId: params.caseId,
-          provider: 'anthropic',
-          operation: 'fish_live3_claude_witness_turn',
-          model: SERVER_CONFIG.models.claudeCharacterFastModel,
-          inputTokens: summary.totalInputTokens,
-          cachedInputTokens: summary.cachedInputTokens,
-          cacheWriteInputTokens: summary.cacheWriteInputTokens,
-          outputTokens: summary.outputTokens,
-          estimatedCostUsd: summary.costUsd,
-          latencyMs: Date.now() - startMs,
-        }).catch(() => undefined);
-      }
+      await recordAccumulatedClaudeDuplexUsage();
       return { fullGeneratedText: cleanedFinal };
+    }
+
+    // Item 3: If anything has already been sent to onTextChunk, NEVER launch a second answer retry!
+    if (chunksSentCount > 0) {
+      break;
     }
   }
 
-  const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
-  if (summary.totalInputTokens > 0 || summary.outputTokens > 0) {
-    await recordProviderUsage({
-      caseId: params.caseId,
-      provider: 'anthropic',
-      operation: 'fish_live3_claude_witness_turn',
-      model: SERVER_CONFIG.models.claudeCharacterFastModel,
-      inputTokens: summary.totalInputTokens,
-      cachedInputTokens: summary.cachedInputTokens,
-      cacheWriteInputTokens: summary.cacheWriteInputTokens,
-      outputTokens: summary.outputTokens,
-      estimatedCostUsd: summary.costUsd,
-      latencyMs: Date.now() - startMs,
-    }).catch(() => undefined);
-  }
+  await recordAccumulatedClaudeDuplexUsage();
 
   throw new CaseProviderUnavailableError('CLAUDE', lastFailReason);
 }

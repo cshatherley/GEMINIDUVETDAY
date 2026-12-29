@@ -667,6 +667,30 @@ export async function recordProviderUsage(entry: {
     entry.agent,
     entry.stage
   );
+  const countsTowardDailyCap =
+    entry.estimatedCostUsd > 0 &&
+    !isTestOrQaUsageBucket(bucketId) &&
+    !isTestOrQaUsageBucket(entry.caseId);
+
+  // Item 4: If today's atomic counter document does not exist yet (e.g. first paid call after deploy),
+  // read today's pre-existing ledger total BEFORE writing the current call so earlier-day spend is
+  // preserved and the current call is never counted twice.
+  let preExistingTodayLedgerSpendUsd = 0;
+  if (countsTowardDailyCap) {
+    const existingCounter = await dailySpendCounterRepo.get(`daily_spend_${utcDate}`);
+    if (!existingCounter || typeof existingCounter.totalSpendUsd !== 'number') {
+      const all = await usageRepo.listAll();
+      for (const rec of all) {
+        if (isTestOrQaUsageBucket(rec.id)) continue;
+        for (const e of rec.entries) {
+          if (isTestOrQaUsageBucket(e.caseId)) continue;
+          if (!e.timestamp || !e.timestamp.startsWith(utcDate)) continue;
+          preExistingTodayLedgerSpendUsd += e.estimatedCostUsd || 0;
+        }
+      }
+    }
+  }
+
   await usageRepo.transact(bucketId, (curr) => {
     const base: UsageLedgerRecord = curr || {
       id: bucketId,
@@ -685,15 +709,15 @@ export async function recordProviderUsage(entry: {
     return { next: base, result: undefined };
   });
 
-  // B5(3) & B5(4): Maintain an O(1) atomic per-UTC-day running total for the daily spend cap,
-  // completely independent of usageRepo.listAll()'s 200-document Firestore limit AND independent
-  // of "Zero Spend Counter" / key-rotation spendBaselineStartedAt resets!
-  if (
-    entry.estimatedCostUsd > 0 &&
-    !isTestOrQaUsageBucket(bucketId) &&
-    !isTestOrQaUsageBucket(entry.caseId)
-  ) {
-    await updateAtomicDailySpendCounter(utcDate, entry.estimatedCostUsd, nowIso);
+  // B5(3), B5(4) & Item 4: Maintain an O(1) atomic per-UTC-day running total for the daily spend cap,
+  // seeded on creation from any earlier-day usage_ledger spend without double-counting the current call.
+  if (countsTowardDailyCap) {
+    await updateAtomicDailySpendCounter(
+      utcDate,
+      entry.estimatedCostUsd,
+      nowIso,
+      preExistingTodayLedgerSpendUsd
+    );
   }
 }
 
@@ -938,11 +962,13 @@ const dailySpendCounterRepo = new DomainRepository<DailySpendCounterDoc>('server
 async function updateAtomicDailySpendCounter(
   utcDate: string,
   addedCostUsd: number,
-  nowIso: string
+  nowIso: string,
+  seedIfMissingUsd = 0
 ): Promise<void> {
   const docId = `daily_spend_${utcDate}`;
   await dailySpendCounterRepo.transact(docId, (curr) => {
-    const prevTotal = curr && typeof curr.totalSpendUsd === 'number' ? curr.totalSpendUsd : 0;
+    const prevTotal =
+      curr && typeof curr.totalSpendUsd === 'number' ? curr.totalSpendUsd : seedIfMissingUsd;
     const prevCalls = curr && typeof curr.callCount === 'number' ? curr.callCount : 0;
     const next: DailySpendCounterDoc = {
       id: docId,
