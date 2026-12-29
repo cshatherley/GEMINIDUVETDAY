@@ -15,8 +15,10 @@ import type { VerdictLockedPublic } from '../../../src/shared/types.js';
 import { DomainRepository } from '../../storage/store.js';
 import {
   CanonicalTruthPrivateSchema,
+  HiddenEvidenceVaultSchema,
   computeCanonicalTruthHash,
   type CanonicalTruthPrivate,
+  type HiddenEvidenceVault,
   type OpposingCounselPrivateBrief,
   type PersonaScopedKnowledge,
 } from './schema.js';
@@ -50,6 +52,9 @@ export function createTruthVaultRepositories(baseDir?: string) {
       baseDir,
     }
   );
+  const hiddenEvidenceRepo = new DomainRepository<HiddenEvidenceVault>('hidden_evidence_vault', {
+    baseDir,
+  });
 
   return {
     /**
@@ -208,6 +213,54 @@ export function createTruthVaultRepositories(baseDir?: string) {
       }
       const saved = await judgeAuditRepo.get(caseId);
       return saved ? Object.freeze(structuredClone(saved)) : null;
+    },
+
+    /**
+     * Section B: Server-only Hidden Evidence Vault (MATERIAL, INCIDENTAL, UNAVAILABLE).
+     * Never imported by Judge or Opposing Counsel modules.
+     */
+    async saveHiddenEvidenceVault(vault: HiddenEvidenceVault): Promise<HiddenEvidenceVault> {
+      const parsed = HiddenEvidenceVaultSchema.parse(vault);
+      await hiddenEvidenceRepo.put(parsed.caseId, parsed);
+      return parsed;
+    },
+
+    async getHiddenEvidenceVault(caseId: string): Promise<HiddenEvidenceVault | null> {
+      return hiddenEvidenceRepo.get(caseId);
+    },
+
+    async updateHiddenEvidenceVault(
+      caseId: string,
+      updater: (vault: HiddenEvidenceVault) => HiddenEvidenceVault
+    ): Promise<HiddenEvidenceVault> {
+      return hiddenEvidenceRepo.transact(caseId, (curr) => {
+        if (!curr) {
+          throw new Error(`Hidden Evidence Vault not found for case ${caseId}`);
+        }
+        const next = HiddenEvidenceVaultSchema.parse({
+          ...updater(curr),
+          updatedAt: new Date().toISOString(),
+        });
+        return { next, result: next };
+      });
+    },
+
+    /**
+     * Internal Referee capability: read frozen sealed truth ONLY to check consistency
+     * when writing an on-demand INCIDENTAL document/witness (B16). Never exposed to player,
+     * Opposing Counsel, or Blind Judge.
+     */
+    async readSealedTruthForRefereeConsistencyCheck(
+      caseId: string,
+      capability: { internalRefereeConsistencyCheck: true }
+    ): Promise<CanonicalTruthPrivate | null> {
+      if (!capability || capability.internalRefereeConsistencyCheck !== true) {
+        throw new SecurityIsolationViolationError(
+          `Internal Referee capability required for consistency check on case ${caseId}.`
+        );
+      }
+      const truth = await truthRepo.get(caseId);
+      return truth ? Object.freeze(structuredClone(truth)) : null;
     },
 
     /**

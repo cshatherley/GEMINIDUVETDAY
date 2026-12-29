@@ -36,6 +36,61 @@ export type CharacterCourtRole =
 export type VoiceReasoningEngine = 'FISH_CLAUDE' | 'OPENAI_LIVE';
 export type ThinkingProvider = 'CLAUDE' | 'GPT';
 
+export type CaseDifficulty = 'APPRENTICE' | 'BARRISTER' | 'KC';
+
+/**
+ * Central config for Clerk Enquiry request allowances (documents + extra witnesses combined).
+ */
+export const DIFFICULTY_REQUEST_ALLOWANCES: Record<CaseDifficulty, number> = {
+  APPRENTICE: 12,
+  BARRISTER: 8,
+  KC: 5,
+};
+
+export type CrimeCategorySelection =
+  | 'SURPRISE_ME'
+  | 'MURDER'
+  | 'POISONING'
+  | 'ARSON'
+  | 'ROBBERY'
+  | 'ART_THEFT_AND_FORGERY'
+  | 'BLACKMAIL'
+  | 'KIDNAPPING'
+  | 'SABOTAGE'
+  | 'SMUGGLING'
+  | 'FRAUD'
+  | 'MARITIME_OR_COUNTRY_HOUSE_DEATH'
+  | 'ECCENTRIC_ASSIZE_DISPUTE';
+
+export interface InvestigativeLeadPublic {
+  leadId: string;
+  label: string;
+  kind: 'DOCUMENT' | 'WITNESS' | 'RECORD' | 'PLACE_OR_OBJECT';
+  sourceType: 'DOSSIER' | 'INTERVIEW' | 'COURT';
+  sourceId: string;
+  sourceTitle: string;
+  exactQuote: string;
+  discoveredAt: string;
+  status: 'OPEN' | 'PENDING' | 'FULFILLED' | 'UNAVAILABLE';
+  fulfilledEvidenceId?: string;
+  fulfilledCharacterId?: string;
+  refusalReason?: string;
+}
+
+export interface ClerkRequestRecordPublic {
+  requestId: string;
+  leadId?: string;
+  requestedLabel: string;
+  playerReason: string;
+  isSomethingElse: boolean;
+  requestedAt: string;
+  resolvedAt?: string;
+  status: 'PENDING' | 'FULFILLED' | 'UNAVAILABLE' | 'FAILED_REFUNDED';
+  outcomeMessage?: string;
+  grantedEvidenceId?: string;
+  grantedCharacterId?: string;
+}
+
 export interface TalkingAvatarPublicConfig {
   avatarId: string; // Verified ID from ava1..ava29
   displayName: string;
@@ -60,6 +115,8 @@ export interface CharacterPublicProfile {
   canInterviewPreTrial: boolean;
   preTrialAccessReason: string;
   canCallAtTrial: boolean;
+  unlockedViaClerkEnquiry?: boolean;
+  privateToSide?: AdvocateRole;
   avatarConfig: TalkingAvatarPublicConfig;
 }
 
@@ -75,7 +132,7 @@ export interface EvidenceItemPublic {
   category: EvidenceCategory;
   sourceAttribution: string;
   documentDate: string; // Fictional in-world date/time
-  receivedStage: 'INITIAL_DISCLOSURE' | 'PRE_TRIAL_INTERVIEW' | 'TRIAL_RECORD';
+  receivedStage: 'INITIAL_DISCLOSURE' | 'PRE_TRIAL_INTERVIEW' | 'TRIAL_RECORD' | 'CLERK_ENQUIRY';
   provenanceSummary: string;
   authenticityRequirement: 'AGREED_DISCLOSURE' | 'REQUIRES_WITNESS_AUTH';
   authenticatingCharacterIds: string[];
@@ -89,6 +146,7 @@ export interface EvidenceItemPublic {
   exhibitStatus: ExhibitStatus;
   admittedAtTurn?: number;
   exclusionReason?: string;
+  privateToSide?: AdvocateRole; // Strictly isolated from Opposing Counsel until used/admitted in court (B23)
 }
 
 export interface PlayerAnnotation {
@@ -218,6 +276,8 @@ export interface CourtEventPublic {
     | 'EXHIBIT_EXCLUDED'
     | 'OBJECTION_RAISED'
     | 'OBJECTION_RULED'
+    | 'POINT_OF_ORDER_RAISED'
+    | 'POINT_OF_ORDER_RULED'
     | 'OPENING_DELIVERED'
     | 'CLOSING_DELIVERED'
     | 'VERDICT_COMMITTED';
@@ -347,6 +407,50 @@ export interface VerdictJustificationBreakdownPublic {
   }>;
 }
 
+export type UnusedEvidenceAuditGroup =
+  | 'HELD_BACK_ON_PURPOSE'
+  | 'NOT_NEEDED'
+  | 'MISSED'
+  | 'NEVER_UNCOVERED';
+
+export interface UnusedEvidenceClassificationEntry {
+  itemId: string;
+  title: string;
+  group: UnusedEvidenceAuditGroup;
+  reason: string;
+  clueLocation?: string;
+  penalized: boolean;
+}
+
+export interface HiddenEvidenceDebriefPublic {
+  whatReallyHappenedSummary: string;
+  whatWasProvedInCourtSummary: string;
+  materialItems: Array<{
+    itemId: string;
+    label: string;
+    targetKind: 'DOCUMENT' | 'WITNESS';
+    uncoveredByPlayer: boolean;
+    clueLocations: string[];
+  }>;
+  incidentalItemsRequested: Array<{
+    itemId: string;
+    label: string;
+    playerReason: string;
+  }>;
+  unavailableItemsRequested: Array<{
+    itemId: string;
+    label: string;
+    refusalReason: string;
+    playerReason: string;
+  }>;
+  unfollowedImportantLeads: Array<{
+    itemId: string;
+    label: string;
+    clueLocations: string[];
+  }>;
+  unusedEvidenceByGroup: UnusedEvidenceClassificationEntry[];
+}
+
 export interface PostVerdictRevealPublic {
   caseId: string;
   verdictId: string;
@@ -390,11 +494,13 @@ export interface PostVerdictRevealPublic {
     wasExaminedByPlayer: boolean;
     wasAdmittedInCourt: boolean;
     impactNote: string;
+    auditGroup?: UnusedEvidenceAuditGroup;
   }>;
   whereCourtDifferedFromTruth: string[];
   advocacyReviewNotes: string[];
   performanceScorecard?: LegalPerformanceScorecard;
   verdictJustificationBreakdown?: VerdictJustificationBreakdownPublic;
+  hiddenEvidenceDebrief?: HiddenEvidenceDebriefPublic;
 }
 
 export type TrialSubPhase =
@@ -463,6 +569,12 @@ export interface CasePublic {
   roleObjectives: string[];
   clientBriefing: string;
   difficultyLabel: 'APPRENTICESHIP' | 'ASSIZE_STANDARD' | 'SILK_COMPLEX';
+  difficulty?: CaseDifficulty;
+  crimeCategory?: CrimeCategorySelection;
+  requestAllowanceTotal?: number;
+  requestsUsed?: number;
+  investigativeLeads?: InvestigativeLeadPublic[];
+  clerkRequests?: ClerkRequestRecordPublic[];
   truthHashCommitment: string; // Public cryptographic commitment proving truth was frozen pre-game!
   currentStage: ProceduralStage;
   activeWitnessId: string | null;
