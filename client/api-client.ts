@@ -335,7 +335,12 @@ export const apiClient = {
     );
   },
 
-  startNewGame(params?: { requestedRole?: AdvocateRole; forceGuidedTutorial?: boolean }) {
+  startNewGame(params?: {
+    requestedRole?: AdvocateRole;
+    difficulty?: CasePublic['difficulty'];
+    crimeCategory?: CasePublic['crimeCategory'];
+    forceGuidedTutorial?: boolean;
+  }) {
     return requestJson<UmpireJobStatusPublic>('/api/umpire/new-game', {
       method: 'POST',
       body: JSON.stringify(params || {}),

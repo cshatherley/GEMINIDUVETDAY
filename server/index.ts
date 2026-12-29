@@ -707,6 +707,24 @@ export async function createAppServer(_overrides?: unknown) {
     try {
       const Schema = z.object({
         requestedRole: z.enum(['PROSECUTION', 'DEFENCE']).optional(),
+        difficulty: z.enum(['APPRENTICE', 'BARRISTER', 'KC']).optional(),
+        crimeCategory: z
+          .enum([
+            'SURPRISE_ME',
+            'MURDER',
+            'POISONING',
+            'ARSON',
+            'ROBBERY',
+            'ART_THEFT_AND_FORGERY',
+            'BLACKMAIL',
+            'KIDNAPPING',
+            'SABOTAGE',
+            'SMUGGLING',
+            'FRAUD',
+            'MARITIME_OR_COUNTRY_HOUSE_DEATH',
+            'ECCENTRIC_ASSIZE_DISPUTE',
+          ])
+          .optional(),
         forceGuidedTutorial: z.boolean().optional(),
         engine: z.enum(['FISH_CLAUDE', 'OPENAI_LIVE']).optional(),
       });
@@ -714,6 +732,8 @@ export async function createAppServer(_overrides?: unknown) {
       const status = await defaultUmpireService.startNewGameCompilation({
         playerId: req.player!.playerId,
         requestedRole: body.requestedRole,
+        difficulty: body.difficulty,
+        crimeCategory: body.crimeCategory,
         forceGuidedTutorial: body.forceGuidedTutorial,
         engine: body.engine || req.header('X-Court-Engine') || null,
       });

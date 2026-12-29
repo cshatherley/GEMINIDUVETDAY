@@ -4100,9 +4100,17 @@ function bindDomEvents(): void {
       state.loadingMessage = 'Dispatching The Umpire…';
       render();
       try {
+        const diffVal =
+          ((document.getElementById('sel-new-game-difficulty') as HTMLSelectElement | null)
+            ?.value as CasePublic['difficulty']) || 'BARRISTER';
+        const crimeVal =
+          ((document.getElementById('sel-new-game-crime') as HTMLSelectElement | null)
+            ?.value as CasePublic['crimeCategory']) || 'SURPRISE_ME';
         const job = await apiClient.startNewGame({
           requestedRole:
             state.selectedNewGameRole === 'AUTO' ? undefined : state.selectedNewGameRole,
+          difficulty: diffVal,
+          crimeCategory: crimeVal,
         });
         state.activeJob = job;
         state.view = 'COMPILING';

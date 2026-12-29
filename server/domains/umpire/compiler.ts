@@ -52,11 +52,21 @@ import { callClaudeNonJudgeJson } from '../voice/claude-nonjudge-client.js';
 import { callGptNonJudgeJson } from '../voice/gpt-nonjudge-client.js';
 import {
   VERIFIED_TALKING_AVATARS,
+  CASE_CONTENT_SAFETY_RULES,
   createDiversityManager,
   type CaseDomainSeed,
+  type CaseTruthOutcomeVariety,
+  type CrimeCategorySeed,
   type TruthProofTopology,
 } from './archetypes.js';
+import { verifyHiddenEvidenceCluesAndScorableFacts } from './hidden-evidence-verifier.js';
 import { generateScopedVisualAsset, synthesizeSpokenClip } from './media-pipeline.js';
+import { extractInvestigativeLeadsFromCase } from '../referee/clerk-enquiries.js';
+import {
+  DIFFICULTY_REQUEST_ALLOWANCES,
+  type CaseDifficulty,
+  type CrimeCategorySelection,
+} from '../../../src/shared/types.js';
 import {
   BLUEPRINT_JSON_SCHEMA,
   DOSSIER_BATCH_JSON_SCHEMA,
@@ -133,8 +143,12 @@ interface DossierDraft {
 
 interface InternalUmpireJobRecord extends UmpireJobStatusPublic {
   preferredEngine?: VoiceReasoningEngine;
+  difficulty?: CaseDifficulty;
+  crimeCategory?: CrimeCategorySelection;
   seed?: {
     domain: CaseDomainSeed;
+    crimeCategorySeed?: CrimeCategorySeed;
+    truthOutcomeTarget?: CaseTruthOutcomeVariety;
     topology: TruthProofTopology;
     playerRole: AdvocateRole;
     priorTitlesToAvoid: string[];
@@ -362,6 +376,7 @@ export function createUmpireCompilationService(options?: {
           playerId: job.playerId,
           isGuidedTutorial: job.isGuidedTutorial,
           requestedRole: job.requestedRole,
+          requestedCrimeCategory: job.crimeCategory,
         });
         job = await updateJobStage(jobId, { seed });
       }
@@ -390,7 +405,8 @@ export function createUmpireCompilationService(options?: {
               systemPrompt: [
                 `You are The Umpire, Master Case Architect for "The Record Stands" (fictional High Court of Assize of New Albion, contemporary British-inspired common-law legal drama).`,
                 `Construct a serious, gripping, non-graphic, adult-intelligent fictional criminal trial blueprint.`,
-                `NEVER reproduce real criminal cases or real people. NEVER use gratuitous violence or graphic harm.`,
+                CASE_CONTENT_SAFETY_RULES,
+                `NEVER reproduce real criminal cases or real people. NEVER default to generic office procurement or corporate data-leak plots — ground the case vividly in the assigned crime category and physical setting.`,
                 `Crucial design mandate: Construct the OBJECTIVE HIDDEN TRUTH first, including nuanced human motives, subtle physical/digital traces, and genuine evidentiary ambiguity so reasonable arguments exist for BOTH Crown Prosecution and Defence.`,
                 `STRICT ARRAY COUNTS: "castDraft" MUST contain 6 separate objects with exact slots: "ACCUSED" (courtRole "CLIENT_ACCUSED", calledBy "DEFENCE"), "WITNESS_1" (courtRole "PROSECUTION_WITNESS", calledBy "PROSECUTION"), "WITNESS_2" (courtRole "NEUTRAL_EXPERT_OR_WITNESS", calledBy "PROSECUTION"), "WITNESS_3" (courtRole "DEFENCE_WITNESS", calledBy "DEFENCE"), "OPPOSING_KC" (courtRole "OPPOSING_COUNSEL", calledBy "NONE"), and "JUDGE" (courtRole "PRESIDING_JUDGE", calledBy "COURT"). "canonicalTimeline" MUST contain 5 to 6 events. "canonicalFacts" MUST contain 5 to 6 facts.`,
                 job!.isGuidedTutorial
@@ -1132,7 +1148,21 @@ export function createUmpireCompilationService(options?: {
           seed.playerRole === 'DEFENCE'
             ? bp.clientBriefingForDefence
             : bp.clientBriefingForProsecution,
-        difficultyLabel: job.isGuidedTutorial ? 'APPRENTICESHIP' : 'ASSIZE_STANDARD',
+        difficultyLabel:
+          job.difficulty === 'KC'
+            ? 'SILK_COMPLEX'
+            : job.difficulty === 'APPRENTICE' || job.isGuidedTutorial
+              ? 'APPRENTICESHIP'
+              : 'ASSIZE_STANDARD',
+        difficulty: job.difficulty || (job.isGuidedTutorial ? 'APPRENTICE' : 'BARRISTER'),
+        crimeCategory: job.crimeCategory || seed.crimeCategorySeed?.category || 'SURPRISE_ME',
+        requestAllowanceTotal:
+          DIFFICULTY_REQUEST_ALLOWANCES[
+            job.difficulty || (job.isGuidedTutorial ? 'APPRENTICE' : 'BARRISTER')
+          ],
+        requestsUsed: 0,
+        investigativeLeads: [],
+        clerkRequests: [],
         truthHashCommitment: previewHash,
         currentStage: 'BRIEFING',
         activeWitnessId: null,
@@ -1205,20 +1235,54 @@ export function createUmpireCompilationService(options?: {
         await truthVault.savePersonaKnowledge(persona);
       }
       await truthVault.saveOpposingBrief(job.opposingDraft!);
+
+      // B26: Verify scorable canonical facts at compile time & initialize HiddenEvidenceVault
+      const clueReport = verifyHiddenEvidenceCluesAndScorableFacts({
+        truth: sealedTruth,
+        startingDossier: casePublic.dossier,
+        startingPersonas: job.personasDraft!,
+        hiddenVault: null,
+        requestAllowance: casePublic.requestAllowanceTotal,
+      });
+      const initialHiddenVault = await truthVault.saveHiddenEvidenceVault({
+        caseId,
+        schemaVersion: 1,
+        items: [],
+        scorableFactsVerified: clueReport.uncluedFactIds.length === 0,
+        uncluedFactIdsExcluded: clueReport.uncluedFactIds,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      casePublic.investigativeLeads = extractInvestigativeLeadsFromCase({
+        casePublic,
+        hiddenVault: initialHiddenVault,
+      });
+
       await casesRepo.put(caseId, casePublic);
 
       const accusedProfile = castProfiles.find((c) => c.courtRole === 'CLIENT_ACCUSED');
-      await diversity.recordFingerprint({
-        caseId,
-        playerId: job.playerId,
-        domainId: seed.domain.domainId,
-        topologyId: seed.topology.topologyId,
-        playerRole: seed.playerRole,
-        caseTitle: casePublic.caseTitle,
-        accusedName: accusedProfile?.fullName || casePublic.caseTitle,
-        truthHash: sealedTruth.truthHash,
-        createdAt: nowIso,
-      });
+      await diversity.recordFingerprint(
+        {
+          caseId,
+          playerId: job.playerId,
+          domainId: seed.domain.domainId,
+          topologyId: seed.topology.topologyId,
+          playerRole: seed.playerRole,
+          caseTitle: casePublic.caseTitle,
+          accusedName: accusedProfile?.fullName || casePublic.caseTitle,
+          truthHash: sealedTruth.truthHash,
+          createdAt: nowIso,
+        },
+        seed.crimeCategorySeed
+          ? {
+              crimeCategory: seed.crimeCategorySeed.category,
+              setting: seed.crimeCategorySeed.setting,
+              culpritArchetype: seed.crimeCategorySeed.culpritArchetype,
+              truthOutcome: seed.truthOutcomeTarget || 'ACTUALLY_INNOCENT',
+              decidingEvidenceType: seed.crimeCategorySeed.decidingEvidenceType,
+            }
+          : undefined
+      );
 
       await updateJobStage(jobId, {
         stage: 'READY',
@@ -1248,6 +1312,8 @@ export function createUmpireCompilationService(options?: {
     async startNewGameCompilation(params: {
       playerId: string;
       requestedRole?: AdvocateRole;
+      difficulty?: CaseDifficulty;
+      crimeCategory?: CrimeCategorySelection;
       forceGuidedTutorial?: boolean;
       engine?: VoiceReasoningEngine | string | null;
     }): Promise<UmpireJobStatusPublic> {
@@ -1289,6 +1355,8 @@ export function createUmpireCompilationService(options?: {
         caseNumberForPlayer,
         isGuidedTutorial,
         requestedRole: params.requestedRole,
+        difficulty: params.difficulty,
+        crimeCategory: params.crimeCategory,
         stage: 'QUEUED',
         progressPercent: 5,
         statusHeadline: 'Umpire assigned — opening fresh chambers file…',
