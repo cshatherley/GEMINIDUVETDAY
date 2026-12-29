@@ -17,8 +17,11 @@ import crypto from 'node:crypto';
 import { FishAudioClient } from 'fish-audio';
 import OpenAI from 'openai';
 import {
+  buildSilentMp3FramesBuffer,
   extractCleanMpegFrames,
   isSpeechSegmentAudioComplete,
+  rewordCourtroomHomographs,
+  splitJudgmentReasonsAndFinalVerdict,
   splitTextIntoSpeechSegments,
   stripAllStageDirections,
   unwrapJudgmentMarkdownPreservingAllWords,
@@ -188,6 +191,16 @@ export async function generateScopedVisualAsset(params: {
         return { publicUrl: `/generated-assets/${filename}`, generatedLive: true };
       }
     } catch (err) {
+      await recordProviderUsage({
+        caseId: params.caseId,
+        jobId: params.jobId,
+        provider: 'openai',
+        operation: 'generate_visual_exhibit_failed',
+        model: SERVER_CONFIG.models.imageModel,
+        mediaCount: 0,
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startMs,
+      }).catch(() => undefined);
       console.warn(
         '[MediaPipeline] Image generation fallback triggered:',
         err instanceof Error ? err.message : 'error'
@@ -210,14 +223,13 @@ export async function generateScopedVisualAsset(params: {
  * Synthesizes distinct spoken audio via Fish Audio `s3-pro` (`FishAudioClient`)
  * with clean fallback to OpenAI `tts-1-hd` if Fish Audio rejects or times out.
  *
- * Item #1 & #40 (Completion Integrity):
- * - ZERO character truncation limit (removed `.slice(0, 3800)` completely).
- * - Splits long speeches & Written Judgments along natural paragraph/sentence boundaries.
- * - Verifies every synthesized segment's MPEG Layer III frames and expected minimum duration
- *   relative to spoken word count; retries any incomplete/missing segment individually
- *   without duplicating already-completed segments.
- * - Strips ID3v1/ID3v2 and Xing/Info metadata headers when stitching multi-segment MP3 frames
- *   so HTML5 `<audio>` and Web Audio play seamlessly through the final verdict line.
+ * Section A (#1, #2, #4, #6) & Item #40 (Completion Integrity):
+ * - ZERO character truncation limit.
+ * - Uses Fish `s3-pro` at `mp3_bitrate: 192`, `latency: 'normal'` (highest audio quality),
+ *   `normalize: true`, `language: 'en'`, and British voice fallbacks.
+ * - For `PRESIDING_JUDGE` verdicts, delivers all reasons first, stitches a genuine ~1.4s silent
+ *   MPEG frame pause, and pronounces the final verdict line last.
+ * - Records every paid call (including failed calls) against the usage ledger.
  */
 export async function synthesizeSpokenClip(params: {
   caseId?: string;
@@ -233,11 +245,12 @@ export async function synthesizeSpokenClip(params: {
   providerUsed?: 'fish' | 'openai';
   segmentCount?: number;
   totalDurationSec?: number;
+  reasonsEndSec?: number;
 }> {
   const isJudicialSpeech = params.voiceRole === 'PRESIDING_JUDGE';
   const spokenText = isJudicialSpeech
     ? unwrapJudgmentMarkdownPreservingAllWords(params.text)
-    : stripAllStageDirections(params.text);
+    : rewordCourtroomHomographs(stripAllStageDirections(params.text));
   if (params.skipExternalForUnitTest || !spokenText) {
     return {};
   }
@@ -292,9 +305,40 @@ export async function synthesizeSpokenClip(params: {
     }
   }
 
-  const segments = splitTextIntoSpeechSegments(spokenText, 1450, {
-    preserveAllWords: isJudicialSpeech,
-  });
+  // Section A (#6): When synthesizing a full judicial verdict, split reasons from final verdict line
+  // so we insert a suspenseful ~1.4s pause right before the final verdict pronouncement!
+  const tailHasVerdict =
+    isJudicialSpeech &&
+    spokenText.length > 260 &&
+    /\bverdict\b[\s:—-]*(?:not\s+guilty|guilty)\b/i.test(spokenText.slice(-300));
+  let segments: string[];
+  let insertVerdictPauseBeforeIndex = -1;
+
+  if (tailHasVerdict) {
+    const inferredOutcome: 'GUILTY' | 'NOT_GUILTY' = /\bnot\s+guilty\b/i.test(
+      spokenText.slice(-300)
+    )
+      ? 'NOT_GUILTY'
+      : 'GUILTY';
+    const split = splitJudgmentReasonsAndFinalVerdict(spokenText, inferredOutcome);
+    const reasonSegs = splitTextIntoSpeechSegments(split.reasonsText, 1450, {
+      preserveAllWords: true,
+    });
+    const verdictSegs = splitTextIntoSpeechSegments(split.finalVerdictLine, 1450, {
+      preserveAllWords: true,
+    });
+    if (reasonSegs.length > 0 && verdictSegs.length > 0) {
+      insertVerdictPauseBeforeIndex = reasonSegs.length;
+      segments = [...reasonSegs, ...verdictSegs];
+    } else {
+      segments = splitTextIntoSpeechSegments(spokenText, 1450, { preserveAllWords: true });
+    }
+  } else {
+    segments = splitTextIntoSpeechSegments(spokenText, 1450, {
+      preserveAllWords: isJudicialSpeech,
+    });
+  }
+
   if (segments.length === 0) {
     return {};
   }
@@ -308,16 +352,17 @@ export async function synthesizeSpokenClip(params: {
 
   await assertWithinDailySpendLimit();
 
+  // Verified British default voices when no explicit cast fishVoiceReferenceId was passed
   const fishVoiceByRole: Record<typeof params.voiceRole, string> = {
-    UMPIRE_CLERK: '283c705d24334216964ff9ec67c6b987', // Ethan (measured Chief Clerk)
-    PRESIDING_JUDGE: 'c4e84d4cd97b4153bcd78560460f1c61', // Patricia (judicial gravitas)
-    OPPOSING_COUNSEL: 'b905eff67d954eb7bbe0754e6e62b3ea', // Marco (courtroom advocate)
-    AUDIO_EXHIBIT: 'a47bfeff3bc1493cb92a04c8fe4eb762', // Owen (recorded exhibit voice)
-    WITNESS: '1c8ce946e6c847e6a3b32a88cce2a1e4', // Clara (default witness if unspecified)
+    UMPIRE_CLERK: '9a3a69c63dbc4774ac41b03945229dc8', // Alistair (Standard British Clerk)
+    PRESIDING_JUDGE: 'fbc1029c018041d4b17f2c1e57222dff', // Richard (British Assize Bench)
+    OPPOSING_COUNSEL: '0efe38923c0b445ab09382e851ae1e30', // Sophia (Southern British Counsel)
+    AUDIO_EXHIBIT: '08b4100b4c3747fe84ed8b57d26a95ba', // James (Manchester British)
+    WITNESS: '705690224f264386b87fb598083ab022', // Megan (London Estuary British)
   };
   const openAiVoiceMap: Record<typeof params.voiceRole, 'onyx' | 'nova' | 'echo' | 'fable' | 'shimmer'> = {
     UMPIRE_CLERK: 'fable',
-    PRESIDING_JUDGE: 'nova',
+    PRESIDING_JUDGE: 'fable',
     OPPOSING_COUNSEL: 'onyx',
     AUDIO_EXHIBIT: 'echo',
     WITNESS: 'shimmer',
@@ -331,6 +376,9 @@ export async function synthesizeSpokenClip(params: {
       })
     : null;
   const openAiClient = openAiKey ? new OpenAI({ apiKey: openAiKey, timeout: 55_000 }) : null;
+
+  let failedFishAttempts = 0;
+  let failedOpenAiAttempts = 0;
 
   const synthesizeValidatedSegment = async (
     segmentText: string,
@@ -353,7 +401,14 @@ export async function synthesizeSpokenClip(params: {
               text: segmentText,
               reference_id: params.fishVoiceReferenceId || fishVoiceByRole[params.voiceRole],
               format: 'mp3',
-              mp3_bitrate: 128,
+              mp3_bitrate: 192,
+              latency: 'normal',
+              normalize: true,
+              language: 'en',
+              prosody: {
+                speed: isJudicialSpeech ? 0.97 : 0.99,
+                normalize_loudness: true,
+              },
             },
             SERVER_CONFIG.models.fishTtsModel
           );
@@ -376,8 +431,10 @@ export async function synthesizeSpokenClip(params: {
               latencyMs: Date.now() - segStart,
             };
           }
+          failedFishAttempts += 1;
           lastError = `Fish segment ${segIdx + 1}/${segments.length} incomplete (${extracted.durationSec.toFixed(2)}s, ${buf.length}B)`;
         } catch (err) {
+          failedFishAttempts += 1;
           lastError = err instanceof Error ? err.message : 'Fish segment error';
         }
       }
@@ -414,8 +471,10 @@ export async function synthesizeSpokenClip(params: {
               latencyMs: Date.now() - segStart,
             };
           }
+          failedOpenAiAttempts += 1;
           lastError = `OpenAI TTS segment ${segIdx + 1}/${segments.length} incomplete (${extracted.durationSec.toFixed(2)}s, ${buf.length}B)`;
         } catch (err) {
+          failedOpenAiAttempts += 1;
           lastError = err instanceof Error ? err.message : 'OpenAI TTS segment error';
         }
       }
@@ -442,12 +501,35 @@ export async function synthesizeSpokenClip(params: {
       completedSegments.push({ ...res, charLen: segText.length });
     }
 
-    const finalMp3Buf =
-      completedSegments.length === 1
-        ? completedSegments[0]!.rawMp3
-        : Buffer.concat(completedSegments.map((s) => s.cleanFrames));
+    let finalMp3Buf: Buffer;
+    let totalDurationSec = completedSegments.reduce((acc, s) => acc + s.durationSec, 0);
+    let reasonsEndSec: number | undefined;
 
-    const totalDurationSec = completedSegments.reduce((acc, s) => acc + s.durationSec, 0);
+    if (
+      insertVerdictPauseBeforeIndex > 0 &&
+      insertVerdictPauseBeforeIndex < completedSegments.length
+    ) {
+      const prePause = completedSegments.slice(0, insertVerdictPauseBeforeIndex);
+      const postPause = completedSegments.slice(insertVerdictPauseBeforeIndex);
+      const pause = buildSilentMp3FramesBuffer(
+        1.4,
+        prePause[prePause.length - 1]?.cleanFrames
+      );
+      reasonsEndSec = Number(
+        (prePause.reduce((acc, s) => acc + s.durationSec, 0) + pause.durationSec).toFixed(2)
+      );
+      totalDurationSec += pause.durationSec;
+      finalMp3Buf = Buffer.concat([
+        ...prePause.map((s) => s.cleanFrames),
+        pause.frames,
+        ...postPause.map((s) => s.cleanFrames),
+      ]);
+    } else {
+      finalMp3Buf =
+        completedSegments.length === 1
+          ? completedSegments[0]!.rawMp3
+          : Buffer.concat(completedSegments.map((s) => s.cleanFrames));
+    }
 
     if (
       !isValidMp3Buffer(finalMp3Buf) ||
@@ -485,6 +567,18 @@ export async function synthesizeSpokenClip(params: {
         estimatedCostUsd: Number(((fishChars / 1_000_000) * 15).toFixed(5)),
         latencyMs: totalLatencyMs,
       });
+    } else if (failedFishAttempts > 0) {
+      await recordProviderUsage({
+        caseId: params.caseId,
+        jobId: params.jobId,
+        provider: 'fish',
+        operation: `tts_${params.voiceRole.toLowerCase()}_failed`,
+        model: SERVER_CONFIG.models.fishTtsModel,
+        mediaCount: 0,
+        durationSec: 0,
+        estimatedCostUsd: 0,
+        latencyMs: 0,
+      }).catch(() => undefined);
     }
     if (openAiChars > 0) {
       await recordProviderUsage({
@@ -498,6 +592,18 @@ export async function synthesizeSpokenClip(params: {
         estimatedCostUsd: Number(((openAiChars / 1000) * 0.03).toFixed(5)),
         latencyMs: totalLatencyMs,
       });
+    } else if (failedOpenAiAttempts > 0) {
+      await recordProviderUsage({
+        caseId: params.caseId,
+        jobId: params.jobId,
+        provider: 'openai',
+        operation: `tts_backup_${params.voiceRole.toLowerCase()}_failed`,
+        model: 'tts-1-hd',
+        mediaCount: 0,
+        durationSec: 0,
+        estimatedCostUsd: 0,
+        latencyMs: 0,
+      }).catch(() => undefined);
     }
 
     const dominantProvider: 'fish' | 'openai' = fishChars >= openAiChars ? 'fish' : 'openai';
@@ -506,8 +612,35 @@ export async function synthesizeSpokenClip(params: {
       providerUsed: dominantProvider,
       segmentCount: completedSegments.length,
       totalDurationSec: Number(totalDurationSec.toFixed(2)),
+      ...(reasonsEndSec !== undefined ? { reasonsEndSec } : {}),
     };
   } catch (err) {
+    if (failedFishAttempts > 0) {
+      await recordProviderUsage({
+        caseId: params.caseId,
+        jobId: params.jobId,
+        provider: 'fish',
+        operation: `tts_${params.voiceRole.toLowerCase()}_failed`,
+        model: SERVER_CONFIG.models.fishTtsModel,
+        mediaCount: 0,
+        durationSec: 0,
+        estimatedCostUsd: 0,
+        latencyMs: 0,
+      }).catch(() => undefined);
+    }
+    if (failedOpenAiAttempts > 0) {
+      await recordProviderUsage({
+        caseId: params.caseId,
+        jobId: params.jobId,
+        provider: 'openai',
+        operation: `tts_backup_${params.voiceRole.toLowerCase()}_failed`,
+        model: 'tts-1-hd',
+        mediaCount: 0,
+        durationSec: 0,
+        estimatedCostUsd: 0,
+        latencyMs: 0,
+      }).catch(() => undefined);
+    }
     console.warn(
       '[MediaPipeline] Full spoken clip synthesis failed completion integrity:',
       err instanceof Error ? err.message : 'error'

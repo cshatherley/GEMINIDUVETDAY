@@ -628,6 +628,7 @@ export function createCourtEngine(baseDir?: string) {
       speakerName: string;
       speakerRole: TranscriptUtterance['speakerRole'];
       text: string;
+      spokenAudioUrl?: string;
       referencedEvidenceIds?: string[];
     }): Promise<{ caseState: CasePublic; utterance: TranscriptUtterance }> {
       return casesRepo.transact(params.caseId, (curr) => {
@@ -654,6 +655,7 @@ export function createCourtEngine(baseDir?: string) {
             ? sanitizePlayerSubmittedText(params.text)
             : stripAllStageDirections(params.text),
           ...(isPlayer ? { rawSubmittedText: params.text.trim() } : {}),
+          ...(params.spokenAudioUrl ? { spokenAudioUrl: params.spokenAudioUrl } : {}),
           referencedEvidenceIds: validRefs,
           struckFromRecord: false,
           isAdvocacyOnly: false,

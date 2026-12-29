@@ -14,6 +14,8 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { FishAudioClient, type DuplexStream, type DuplexTextRules } from 'fish-audio';
 import type { LiveAvatar } from '@talkingavatar/sdk/server';
 import { WebSocket as WsSocket } from 'ws';
@@ -30,6 +32,7 @@ import {
   DailySpendLimitExceededError,
   recordProviderUsage,
 } from '../../security/session-auth.js';
+import { persistGeneratedMediaBlob } from '../../storage/store.js';
 import type { createCourtEngine } from '../court-engine/state-machine.js';
 import { evaluateBoundedOpponentObjection } from '../opposition/opposing-counsel.js';
 import {
@@ -45,6 +48,50 @@ import {
 } from './claude-nonjudge-client.js';
 import { streamGptDuplexWitnessReply } from './gpt-nonjudge-client.js';
 import { buildCaseSttKeyterms } from './stt-transcriber.js';
+
+/**
+ * Section A (#5): Zero-cost durable WAV archiver for live Fish Duplex 24 kHz PCM16 speech so
+ * every live witness answer has a persistent `spokenAudioUrl` for instant replay across refreshes.
+ */
+async function saveDuplexReplyWavClip(
+  replyId: string,
+  pcmChunks: Buffer[],
+  sampleRate = 24000
+): Promise<string | undefined> {
+  const dataByteLen = pcmChunks.reduce((acc, b) => acc + b.byteLength, 0);
+  if (dataByteLen < 960) return undefined; // < 20ms
+
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + dataByteLen, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 22); // Mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(dataByteLen, 40);
+
+  const wavBuf = Buffer.concat([header, ...pcmChunks], 44 + dataByteLen);
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${replyId}:${wavBuf.length}:${crypto.randomBytes(4).toString('hex')}`)
+    .digest('hex')
+    .slice(0, 14);
+  const filename = `audio_live_${hash}.wav`;
+  const outDir = path.resolve(SERVER_CONFIG.generatedAssetsDir);
+  await fs.mkdir(outDir, { recursive: true });
+  const tmpPath = path.join(outDir, `${filename}.tmp`);
+  const targetPath = path.join(outDir, filename);
+  await fs.writeFile(tmpPath, wavBuf);
+  await fs.rename(tmpPath, targetPath);
+  await persistGeneratedMediaBlob(filename, 'audio/wav', wavBuf).catch(() => undefined);
+  return `/generated-assets/${filename}`;
+}
 
 /**
  * Pushable AsyncIterable<Buffer> that resolves immediately when `end()` is called
@@ -173,12 +220,16 @@ function isLikelyEchoOrAmbientNoiseFragment(
 interface InFlightReplyHandle {
   replyId: string;
   eagerId?: string;
+  approvedByCommittedTurn: boolean;
+  sentFirstReplyFrame: boolean;
   userQuestion: string;
   recordUserTextOverride?: string;
   confrontedEvidenceId?: string;
   abortController: AbortController;
   generatedCandidateText: string;
   spokenChars: number;
+  pcmChunks: Buffer[];
+  userPcmChunks: Buffer[];
   persisted: boolean;
 }
 
@@ -257,6 +308,7 @@ export async function runFishLive3DuplexSession(params: {
   let awaitingFirstReplyAudioPacket = false;
   let clientPlaybackActive = false;
   let clientPlaybackEndedAtMs = 0;
+  let currentUserTurnPcmChunks: Buffer[] = [];
 
   // Coalesce 20ms (960B) Fish PCM packets into smooth 80ms (3840B) WebSocket frames for 20+ min mobile call stability
   let coalescedChunks: Buffer[] = [];
@@ -432,17 +484,22 @@ export async function runFishLive3DuplexSession(params: {
     confrontedEvidenceId?: string;
     forToken?: string;
     isSpeculativeEager: boolean;
+    userPcmChunks?: Buffer[];
   }): Promise<void> {
     if (closed || !duplexStream) return;
     const handle: InFlightReplyHandle = {
       replyId: opts.replyId,
       eagerId: opts.isSpeculativeEager ? opts.forToken : undefined,
+      approvedByCommittedTurn: !opts.isSpeculativeEager,
+      sentFirstReplyFrame: false,
       userQuestion: opts.userQuestion,
       recordUserTextOverride: opts.recordUserTextOverride,
       confrontedEvidenceId: opts.confrontedEvidenceId,
       abortController: new AbortController(),
       generatedCandidateText: '',
       spokenChars: 0,
+      pcmChunks: [],
+      userPcmChunks: opts.userPcmChunks ? [...opts.userPcmChunks] : [],
       persisted: false,
     };
     repliesById.set(opts.replyId, handle);
@@ -462,12 +519,20 @@ export async function runFishLive3DuplexSession(params: {
       const onTextChunk = async (chunk: string) => {
         if (closed || !duplexStream || handle.abortController.signal.aborted) return;
         handle.generatedCandidateText += chunk;
+        // Official Fish Duplex protocol: pass `for` ONLY on the first `reply.text` frame
+        // (and omit `for` if a speculative eager turn was already approved by `turn.committed` before frame 1!).
+        const isFirstFrame = !handle.sentFirstReplyFrame;
+        handle.sentFirstReplyFrame = true;
+        const shouldAttachFor =
+          isFirstFrame &&
+          Boolean(opts.forToken) &&
+          (!opts.isSpeculativeEager || !handle.approvedByCommittedTurn);
         await duplexStream.replyText(
           opts.replyId,
           chunk,
-          opts.forToken ? { for: opts.forToken } : undefined
+          shouldAttachFor ? { for: opts.forToken } : undefined
         );
-        if (!opts.isSpeculativeEager) {
+        if (handle.approvedByCommittedTurn) {
           params.sendClient({
             type: 'transcript_delta',
             speaker: 'CHARACTER',
@@ -503,10 +568,16 @@ export async function runFishLive3DuplexSession(params: {
 
       if (!closed && duplexStream && !handle.abortController.signal.aborted) {
         handle.generatedCandidateText = fullGeneratedText;
+        const isFirstFrame = !handle.sentFirstReplyFrame;
+        handle.sentFirstReplyFrame = true;
+        const shouldAttachFor =
+          isFirstFrame &&
+          Boolean(opts.forToken) &&
+          (!opts.isSpeculativeEager || !handle.approvedByCommittedTurn);
         await duplexStream.replyText(
           opts.replyId,
           '',
-          opts.forToken ? { for: opts.forToken, last: true } : { last: true }
+          shouldAttachFor ? { for: opts.forToken, last: true } : { last: true }
         );
       }
     } catch (err) {
@@ -529,7 +600,9 @@ export async function runFishLive3DuplexSession(params: {
         params.sendClient({ type: 'flush_audio' });
 
         console.warn('[FishLive3Bridge] Witness thinking stream error:', err);
-        if (!opts.isSpeculativeEager) {
+        // Section A (#8): Send the recoverable error whenever the turn was committed/approved
+        // (including an early `isSpeculativeEager` reply after `turn.committed` approved it!).
+        if (handle.approvedByCommittedTurn) {
           if (
             err instanceof CaseProviderUnavailableError ||
             err instanceof DailySpendLimitExceededError
@@ -652,11 +725,20 @@ export async function runFishLive3DuplexSession(params: {
     userQuestion: string,
     heardWitnessText: string,
     replyId: string,
-    explicitExhibitId?: string
+    explicitExhibitId?: string,
+    pcmChunks?: Buffer[],
+    userPcmChunks?: Buffer[]
   ): Promise<void> {
     persistChain = persistChain
       .then(() =>
-        persistCompletedTurn(userQuestion, heardWitnessText, replyId, explicitExhibitId)
+        persistCompletedTurn(
+          userQuestion,
+          heardWitnessText,
+          replyId,
+          explicitExhibitId,
+          pcmChunks,
+          userPcmChunks
+        )
       )
       .catch((err) => {
         console.warn('[FishLive3Bridge] Queued turn persistence error:', err);
@@ -668,13 +750,23 @@ export async function runFishLive3DuplexSession(params: {
     userQuestion: string,
     heardWitnessText: string,
     replyId: string,
-    explicitExhibitId?: string
+    explicitExhibitId?: string,
+    pcmChunks?: Buffer[],
+    userPcmChunks?: Buffer[]
   ): Promise<void> {
     const cleanQ = userQuestion.trim();
     const cleanA = heardWitnessText.trim();
     if (!cleanQ && !cleanA) return;
 
     const turnExhibitId = explicitExhibitId || latestConfrontedExhibitId;
+    const savedQuestionAudioUrl =
+      cleanQ && userPcmChunks && userPcmChunks.length > 0
+        ? await saveDuplexReplyWavClip(`${replyId}_q`, userPcmChunks, 24000).catch(() => undefined)
+        : undefined;
+    const savedWitnessAudioUrl =
+      cleanA && pcmChunks && pcmChunks.length > 0
+        ? await saveDuplexReplyWavClip(replyId, pcmChunks, 24000).catch(() => undefined)
+        : undefined;
 
     // Update isolated per-call Claude conversation memory ONLY with what was actually heard!
     if (cleanQ) {
@@ -701,6 +793,7 @@ export async function runFishLive3DuplexSession(params: {
             speakerName: `${updatedCase.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
             speakerRole: 'PLAYER_COUNSEL',
             text: cleanQ,
+            ...(savedQuestionAudioUrl ? { spokenAudioUrl: savedQuestionAudioUrl } : {}),
             referencedEvidenceIds: refs,
           });
           updatedCase = r.caseState;
@@ -713,6 +806,7 @@ export async function runFishLive3DuplexSession(params: {
             speakerName: params.profile.fullName,
             speakerRole: params.profile.courtRole,
             text: cleanA,
+            ...(savedWitnessAudioUrl ? { spokenAudioUrl: savedWitnessAudioUrl } : {}),
             referencedEvidenceIds: refs,
           });
           updatedCase = r.caseState;
@@ -726,6 +820,7 @@ export async function runFishLive3DuplexSession(params: {
             speakerName: `${updatedCase.playerRole === 'DEFENCE' ? 'Defence' : 'Crown'} Counsel`,
             speakerRole: 'PLAYER_COUNSEL',
             text: cleanQ,
+            ...(savedQuestionAudioUrl ? { spokenAudioUrl: savedQuestionAudioUrl } : {}),
             referencedEvidenceIds: refs,
             isAdvocacyOnly: false,
           });
@@ -758,6 +853,7 @@ export async function runFishLive3DuplexSession(params: {
             speakerName: params.profile.fullName,
             speakerRole: params.profile.courtRole,
             text: cleanA,
+            ...(savedWitnessAudioUrl ? { spokenAudioUrl: savedWitnessAudioUrl } : {}),
             referencedEvidenceIds: refs,
             isAdvocacyOnly: false,
           });
@@ -785,6 +881,8 @@ export async function runFishLive3DuplexSession(params: {
       console.warn('[FishLive3Bridge] Turn persistence warning:', err);
     }
   }
+
+  let latestActiveSpeakingReplyId: string | null = null;
 
   // Pump Fish Live 3 Duplex events asynchronously (NEVER await LLM work inside this loop!)
   void (async () => {
@@ -837,6 +935,14 @@ export async function runFishLive3DuplexSession(params: {
                 event.data.byteOffset,
                 event.data.byteLength
               );
+              const targetReplyId =
+                Array.from(activeSpeakingReplyIds).pop() || latestActiveSpeakingReplyId;
+              if (targetReplyId) {
+                const h = repliesById.get(targetReplyId);
+                if (h && h.pcmChunks.length < 3500) {
+                  h.pcmChunks.push(copy);
+                }
+              }
               coalescedChunks.push(copy);
               coalescedByteLen += copy.byteLength;
               // Flush every ~80ms (3840 bytes @ 24kHz PCM16) or within 25ms tail timer
@@ -919,6 +1025,7 @@ export async function runFishLive3DuplexSession(params: {
               !finalText ||
               isLikelyEchoOrAmbientNoiseFragment(finalText, bleedNow)
             ) {
+              currentUserTurnPcmChunks = [];
               if (stateBox.activeSpeculativeEager) {
                 stateBox.activeSpeculativeEager.abortController.abort();
                 void duplexStream!.cancelReply(stateBox.activeSpeculativeEager.replyId).catch(() => undefined);
@@ -927,6 +1034,9 @@ export async function runFishLive3DuplexSession(params: {
               }
               break;
             }
+
+            const committedUserPcm = currentUserTurnPcmChunks;
+            currentUserTurnPcmChunks = [];
 
             // Record exact end-of-user-speech timestamp and arm ONE-SHOT turnaround measurement!
             params.onSpeechInputTimestamp(Date.now());
@@ -954,7 +1064,10 @@ export async function runFishLive3DuplexSession(params: {
             stateBox.activeSpeculativeEager = null;
 
             if (eagerMatch) {
+              // Section A (#8): Mark speculative eager turn as officially approved!
+              eagerMatch.approvedByCommittedTurn = true;
               eagerMatch.userQuestion = finalText;
+              eagerMatch.userPcmChunks = committedUserPcm;
               if (eagerMatch.generatedCandidateText) {
                 params.sendClient({
                   type: 'transcript_delta',
@@ -992,6 +1105,7 @@ export async function runFishLive3DuplexSession(params: {
                   userQuestion: finalText,
                   forToken: event.turn_id,
                   isSpeculativeEager: false,
+                  userPcmChunks: committedUserPcm,
                 });
               })();
             }
@@ -1001,6 +1115,7 @@ export async function runFishLive3DuplexSession(params: {
           case 'reply.started': {
             params.resetIdleTimer();
             activeSpeakingReplyIds.add(event.reply_id);
+            latestActiveSpeakingReplyId = event.reply_id;
             break;
           }
 
@@ -1122,7 +1237,9 @@ export async function runFishLive3DuplexSession(params: {
                 userQ,
                 heardA,
                 event.reply_id,
-                handle?.confrontedEvidenceId
+                handle?.confrontedEvidenceId,
+                handle?.pcmChunks,
+                handle?.userPcmChunks
               );
             }
             break;
@@ -1178,6 +1295,9 @@ export async function runFishLive3DuplexSession(params: {
 
       if (msg.type === 'audio_chunk' && typeof msg.pcm24kBase64 === 'string') {
         const buf = Buffer.from(msg.pcm24kBase64, 'base64');
+        if (!clientPlaybackActive && hasPcm16AudibleEnergy(buf, 18) && currentUserTurnPcmChunks.length < 2500) {
+          currentUserTurnPcmChunks.push(buf);
+        }
         pcmQueue.push(buf);
       } else if (msg.type === 'playback_active') {
         const wasPlaying = clientPlaybackActive;
@@ -1352,7 +1472,9 @@ export async function runFishLive3DuplexSession(params: {
               userQ,
               heardA,
               h.replyId,
-              h.confrontedEvidenceId
+              h.confrontedEvidenceId,
+              h.pcmChunks,
+              h.userPcmChunks
             );
           }
         }
