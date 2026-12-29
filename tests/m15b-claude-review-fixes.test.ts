@@ -69,6 +69,11 @@ async function withMockAnthropicServer<T>(
     req.on('end', () => {
       try {
         const parsed = JSON.parse(raw || '{}');
+        if (Array.isArray(parsed.system)) {
+          parsed.system = parsed.system
+            .map((b: { text?: string }) => (typeof b?.text === 'string' ? b.text : ''))
+            .join('\n');
+        }
         const reply = handler(parsed);
         if (reply.status && reply.status >= 400) {
           res.writeHead(reply.status, { 'Content-Type': 'application/json' });

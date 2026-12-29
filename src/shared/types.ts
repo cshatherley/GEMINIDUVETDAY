@@ -34,6 +34,7 @@ export type CharacterCourtRole =
   | 'REFEREE_CLERK';
 
 export type VoiceReasoningEngine = 'FISH_CLAUDE' | 'OPENAI_LIVE';
+export type ThinkingProvider = 'CLAUDE' | 'GPT';
 
 export interface TalkingAvatarPublicConfig {
   avatarId: string; // Verified ID from ava1..ava29
@@ -272,7 +273,7 @@ export interface VerdictLockedPublic {
   fullWrittenJudgment: string;
   spokenAudioUrl?: string;
   inputRecordHash: string;
-  provider: 'anthropic';
+  provider: 'anthropic' | 'openai';
   model: string;
   committedAt: string;
   immutableLock: true;
@@ -441,6 +442,7 @@ export interface EffectiveTrialTurnStatus {
 export interface CasePublic {
   caseId: string;
   caseReferenceCode?: string; // Deterministic human-readable Docket Ref e.g. ALB-7K4M-9P2X
+  thinkingProvider?: ThinkingProvider; // Immutable per-case provider lock ('CLAUDE' | 'GPT'); legacy cases default to 'CLAUDE'
   caseNumberForPlayer: number;
   isGuidedTutorial: boolean;
   isReplayMode: boolean;
@@ -795,6 +797,7 @@ export type UmpireCompilationStage =
 export interface UmpireJobStatusPublic {
   jobId: string;
   playerId: string;
+  thinkingProvider?: ThinkingProvider;
   caseNumberForPlayer: number;
   isGuidedTutorial: boolean;
   requestedRole?: AdvocateRole;

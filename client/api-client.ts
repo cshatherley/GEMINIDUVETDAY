@@ -18,12 +18,14 @@ import type {
   PostVerdictRevealPublic,
   SpeechChunkGapWarning,
   SpeechMishearingSuggestion,
+  ThinkingProvider,
   UmpireJobStatusPublic,
   VerdictLockedPublic,
   VoiceReasoningEngine,
 } from '../src/shared/types.js';
 
 import type {
+  AdminRuntimeSettingsPublic,
   DeveloperCaseInspectionBundle,
   DetailedUsageTelemetry,
 } from '../src/shared/dev-types.js';
@@ -314,6 +316,23 @@ export const apiClient = {
   getDeveloperUsage(caseId?: string) {
     const q = caseId ? `?caseId=${encodeURIComponent(caseId)}` : '';
     return requestJson<{ usageTelemetry: DetailedUsageTelemetry }>(`/api/dev/usage${q}`);
+  },
+
+  getAdminSettings() {
+    return requestJson<{ adminSettings: AdminRuntimeSettingsPublic }>('/api/dev/admin-settings');
+  },
+
+  saveAdminSettings(params: {
+    defaultThinkingProvider?: ThinkingProvider;
+    dailySpendLimitUsd?: number;
+  }) {
+    return requestJson<{ ok: boolean; adminSettings: AdminRuntimeSettingsPublic }>(
+      '/api/dev/admin-settings',
+      {
+        method: 'POST',
+        body: JSON.stringify(params),
+      }
+    );
   },
 
   startNewGame(params?: { requestedRole?: AdvocateRole; forceGuidedTutorial?: boolean }) {

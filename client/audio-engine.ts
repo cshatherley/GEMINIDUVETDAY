@@ -604,9 +604,7 @@ export class CourtAudioAndAvatarController {
       }, 20_000);
       params.onStatus(
         'CONNECTING_MODEL',
-        selectedEngine === 'FISH_CLAUDE'
-          ? 'Connecting to Fish Live 3 + Claude (full-duplex)…'
-          : 'Connecting to OpenAI GPT-Live-1.1 (low eagerness)…'
+        'Connecting live courtroom voice…'
       );
     };
 
@@ -618,15 +616,11 @@ export class CourtAudioAndAvatarController {
 
         if (type === 'voice_ready') {
           this.attachMicStreaming(ctx, socket, params.onVoiceLevel);
-          const readyVoiceLabel =
-            typeof msg.voiceId === 'string' && msg.voiceId
-              ? ` · Voice: ${msg.voiceId}`
-              : '';
           params.onStatus(
             'LISTENING',
             this.pushToTalkMode
-              ? `Hold "Push to Speak" when asking a question${readyVoiceLabel}`
-              : `Listening (${msg.engine === 'FISH_CLAUDE' ? 'Fish Live 3 + Claude Full-Duplex' : 'GPT-Live-1.1 Patient Guard'}${readyVoiceLabel})`
+              ? 'Hold "Push to Speak" when asking a question'
+              : 'Listening — live two-way voice active'
           );
         } else if (type === 'avatar_ready') {
           const endpoint = String(msg.endpoint || '');

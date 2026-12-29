@@ -18,6 +18,7 @@ import type {
   DeveloperCaseInspectionBundle,
   DeveloperWitnessInspection,
 } from '../../../src/shared/dev-types.js';
+import { resolveCaseThinkingProvider } from '../../config.js';
 import { getDetailedUsageTelemetry } from '../../security/session-auth.js';
 import {
   buildCourtRecordProjection,
@@ -225,6 +226,7 @@ export async function buildDeveloperCaseInspectionBundle(params: {
   return {
     caseId: casePublic.caseId,
     caseTitle: casePublic.caseTitle,
+    thinkingProvider: resolveCaseThinkingProvider(casePublic),
     playerRole: casePublic.playerRole,
     currentStage: casePublic.currentStage,
     truthIntegrityVerified: integrity.intact,

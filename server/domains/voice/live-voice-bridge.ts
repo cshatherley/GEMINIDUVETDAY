@@ -20,11 +20,16 @@ import { LiveAvatar } from '@talkingavatar/sdk/server';
 import { WebSocketServer, WebSocket as WsSocket } from 'ws';
 import {
   SERVER_CONFIG,
+  getDedicatedGameProviderKey,
   getProviderKey,
+  resolveCaseThinkingProvider,
   resolveVoiceReasoningEngine,
 } from '../../config.js';
 import type { VoiceReasoningEngine } from '../../../src/shared/types.js';
 import {
+  CaseProviderUnavailableError,
+  DailySpendLimitExceededError,
+  assertWithinDailySpendLimit,
   recordProviderUsage,
   verifySignedSessionToken,
 } from '../../security/session-auth.js';
@@ -41,6 +46,7 @@ import {
   generateCompleteCharacterTextReply,
   stripStageDirectionsForSpeech,
 } from './claude-nonjudge-client.js';
+import { generateCompleteGptCharacterTextReply } from './gpt-nonjudge-client.js';
 import { runFishLive3DuplexSession } from './fish-live3-bridge.js';
 
 // 100ms of 24kHz 16-bit mono PCM silence = 2400 samples * 2 bytes = 4800 zero bytes
@@ -255,32 +261,67 @@ export function attachLiveVoiceWebSocketServer(params: {
       return;
     }
 
-    const requestedEngine = reqUrl.searchParams.get('engine');
-    const selectedEngine: VoiceReasoningEngine = resolveVoiceReasoningEngine(requestedEngine);
-    const openAiKey = getProviderKey('OPENAI_API_KEY');
-    const fishKey = getProviderKey('FISH_API_KEY');
-    const anthropicKey = getProviderKey('ANTHROPIC_API_KEY');
-
-    if (selectedEngine === 'FISH_CLAUDE') {
-      if (!fishKey || !anthropicKey) {
+    try {
+      await assertWithinDailySpendLimit();
+    } catch (err) {
+      if (err instanceof DailySpendLimitExceededError) {
         sendClient({
           type: 'error',
-          code: 'FISH_CLAUDE_UNAVAILABLE',
-          message:
-            'Fish Live 3 + Claude credentials are not configured; switch engine to OpenAI GPT-Live-1.1 or use text mode.',
+          code: err.code,
+          message: err.message,
         });
-        clientWs.close(1011, 'Fish/Anthropic key missing');
+        clientWs.close(1008, 'Daily spend limit reached');
         return;
       }
-    } else if (!openAiKey) {
-      sendClient({
-        type: 'error',
-        code: 'OPENAI_UNAVAILABLE',
-        message:
-          'OpenAI GPT-Live-1.1 credentials are not configured; switch engine to Fish Live 3 + Claude or use text mode.',
-      });
-      clientWs.close(1011, 'OpenAI key missing');
-      return;
+      throw err;
+    }
+
+    const caseProvider = resolveCaseThinkingProvider(casePublic);
+    const requestedEngine = reqUrl.searchParams.get('engine');
+    const selectedEngine: VoiceReasoningEngine = resolveVoiceReasoningEngine(requestedEngine);
+    const openAiKey = getDedicatedGameProviderKey('OPENAI_API_KEY');
+    const fishKey = getProviderKey('FISH_API_KEY');
+    const anthropicKey = getDedicatedGameProviderKey('ANTHROPIC_API_KEY');
+
+    if (selectedEngine === 'FISH_CLAUDE') {
+      if (!fishKey) {
+        sendClient({
+          type: 'error',
+          code: 'FISH_VOICE_UNAVAILABLE',
+          message: 'Fish Live 3 voice credentials are not configured; use text mode or configure FISH_API_KEY.',
+        });
+        clientWs.close(1011, 'Fish key missing');
+        return;
+      }
+      const requiredThinkingKey = caseProvider === 'GPT' ? openAiKey : anthropicKey;
+      if (!requiredThinkingKey) {
+        sendClient({
+          type: 'error',
+          code: 'CASE_THINKING_PROVIDER_UNAVAILABLE',
+          message: `This case is permanently locked to ${caseProvider} thinking, whose API credentials are currently unavailable. Automatic provider switching is disabled.`,
+        });
+        clientWs.close(1011, 'Case thinking provider key missing');
+        return;
+      }
+    } else {
+      if (caseProvider !== 'GPT') {
+        sendClient({
+          type: 'error',
+          code: 'CASE_THINKING_PROVIDER_MISMATCH',
+          message: 'This case was started on Claude and stays permanently on Claude for all witness thinking; use Fish Live 3 voice or text mode.',
+        });
+        clientWs.close(1008, 'Case locked to Claude');
+        return;
+      }
+      if (!openAiKey) {
+        sendClient({
+          type: 'error',
+          code: 'CASE_THINKING_PROVIDER_UNAVAILABLE',
+          message: 'This case is locked to GPT thinking, whose OpenAI API credentials are unavailable.',
+        });
+        clientWs.close(1011, 'OpenAI key missing');
+        return;
+      }
     }
 
     const voiceSessionId = `vs_${crypto.randomBytes(8).toString('hex')}`;
@@ -1118,6 +1159,20 @@ export async function askCharacterViaTextFallback(params: {
     outputModality: 'TEXT_INTERVIEW',
   });
 
+  // Verify daily spend limit & locked case provider availability BEFORE appending player question to transcript
+  await assertWithinDailySpendLimit();
+  const caseProvider = resolveCaseThinkingProvider(casePublic);
+  const requiredKey =
+    caseProvider === 'GPT'
+      ? getDedicatedGameProviderKey('OPENAI_API_KEY')
+      : getDedicatedGameProviderKey('ANTHROPIC_API_KEY');
+  if (!requiredKey) {
+    throw new CaseProviderUnavailableError(
+      caseProvider,
+      `This case is permanently locked to ${caseProvider} thinking, whose API credentials are currently unavailable. Automatic cross-provider switching is disabled.`
+    );
+  }
+
   // Check if Opposing Counsel objects BEFORE witness answers in open court!
   let objectionRuling:
     | {
@@ -1201,9 +1256,18 @@ export async function askCharacterViaTextFallback(params: {
       : questionText;
 
   let replyText = `I can only speak to what I personally observed: ${knowledge.verifiedPersonalObservations[0]}`;
-  const selectedEngine = resolveVoiceReasoningEngine(params.engine);
 
-  if (selectedEngine === 'FISH_CLAUDE' && getProviderKey('ANTHROPIC_API_KEY')) {
+  if (caseProvider === 'GPT') {
+    const gptOut = await generateCompleteGptCharacterTextReply({
+      caseId,
+      characterId,
+      systemPrompt: liveFrontendInstructions,
+      history: historyBeforeTurn,
+      currentUserQuestion: formattedUserPrompt,
+      maxTokens: 1250,
+    });
+    if (gptOut) replyText = gptOut;
+  } else {
     const claudeOut = await generateCompleteCharacterTextReply({
       caseId,
       systemPrompt: liveFrontendInstructions,
@@ -1212,42 +1276,6 @@ export async function askCharacterViaTextFallback(params: {
       maxTokens: 1250,
     });
     if (claudeOut) replyText = claudeOut;
-  } else {
-    const openAiKey = getProviderKey('OPENAI_API_KEY');
-    if (openAiKey) {
-      const client = new OpenAI({ apiKey: openAiKey, timeout: 55_000 });
-      const startMs = Date.now();
-      const resp = await client.chat.completions.create({
-        model: SERVER_CONFIG.models.umpireFastModel,
-        temperature: 0.65,
-        max_completion_tokens: 1250,
-        messages: [
-          { role: 'system', content: liveFrontendInstructions },
-          ...historyBeforeTurn.slice(-160),
-          { role: 'user', content: formattedUserPrompt },
-        ],
-      });
-      replyText = resp.choices[0]?.message?.content?.trim() || replyText;
-      await recordProviderUsage({
-        caseId,
-        provider: 'openai',
-        operation: 'persona_text_fallback_turn',
-        model: SERVER_CONFIG.models.umpireFastModel,
-        inputTokens: resp.usage?.prompt_tokens ?? 0,
-        outputTokens: resp.usage?.completion_tokens ?? 0,
-        estimatedCostUsd: 0.001,
-        latencyMs: Date.now() - startMs,
-      });
-    } else if (getProviderKey('ANTHROPIC_API_KEY')) {
-      const claudeOut = await generateCompleteCharacterTextReply({
-        caseId,
-        systemPrompt: liveFrontendInstructions,
-        history: historyBeforeTurn,
-        currentUserQuestion: formattedUserPrompt,
-        maxTokens: 1250,
-      });
-      if (claudeOut) replyText = claudeOut;
-    }
   }
 
   replyText = stripStageDirectionsForSpeech(replyText);

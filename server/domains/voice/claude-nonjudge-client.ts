@@ -17,12 +17,110 @@ import {
   mergeContinuationWithoutDuplication,
   stripAllStageDirections,
 } from '../../../src/shared/completion-utils.js';
-import { SERVER_CONFIG, getProviderKey } from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+import { SERVER_CONFIG, getDedicatedGameProviderKey } from '../../config.js';
+import {
+  CaseProviderUnavailableError,
+  DailySpendLimitExceededError,
+  assertWithinDailySpendLimit,
+  recordProviderUsage,
+} from '../../security/session-auth.js';
 
 export interface ConversationTurnMessage {
   role: 'user' | 'assistant';
   content: string;
+}
+
+function requireDedicatedClaudeKey(): string {
+  const apiKey = getDedicatedGameProviderKey('ANTHROPIC_API_KEY');
+  if (!apiKey) {
+    throw new CaseProviderUnavailableError(
+      'CLAUDE',
+      'Claude API credentials are unavailable for this case. Because cases stay permanently on the provider they started with, automatic fallback to GPT is disabled.'
+    );
+  }
+  return apiKey;
+}
+
+function wrapClaudeError(err: unknown, abortSignal?: AbortSignal): never {
+  if (
+    err instanceof CaseProviderUnavailableError ||
+    err instanceof DailySpendLimitExceededError ||
+    err instanceof LlmOutputTruncatedError
+  ) {
+    throw err;
+  }
+  if (abortSignal?.aborted) {
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  throw new CaseProviderUnavailableError(
+    'CLAUDE',
+    `Claude thinking service request failed (${msg}). Automatic fallback to GPT is disabled to preserve case consistency.`
+  );
+}
+
+function buildCachedSystemBlocks(
+  systemText: string
+): Array<{ type: 'text'; text: string; cache_control: { type: 'ephemeral' } }> {
+  return [
+    {
+      type: 'text',
+      text: systemText,
+      cache_control: { type: 'ephemeral' },
+    },
+  ];
+}
+
+interface AnthropicUsageAccumulator {
+  uncachedInputTokens: number;
+  cacheReadInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+}
+
+function addAnthropicUsage(acc: AnthropicUsageAccumulator, usage: unknown): void {
+  if (!usage || typeof usage !== 'object') return;
+  const u = usage as {
+    input_tokens?: number | null;
+    output_tokens?: number | null;
+    cache_read_input_tokens?: number | null;
+    cache_creation_input_tokens?: number | null;
+  };
+  acc.uncachedInputTokens += u.input_tokens ?? 0;
+  acc.outputTokens += u.output_tokens ?? 0;
+  acc.cacheReadInputTokens += u.cache_read_input_tokens ?? 0;
+  acc.cacheWriteInputTokens += u.cache_creation_input_tokens ?? 0;
+}
+
+function finalizeAnthropicCost(
+  acc: AnthropicUsageAccumulator,
+  inRatePerM: number,
+  outRatePerM: number
+): {
+  totalInputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+} {
+  const totalInputTokens =
+    acc.uncachedInputTokens + acc.cacheReadInputTokens + acc.cacheWriteInputTokens;
+  const costUsd = Number(
+    (
+      (acc.uncachedInputTokens * inRatePerM +
+        acc.cacheReadInputTokens * inRatePerM * 0.1 +
+        acc.cacheWriteInputTokens * inRatePerM * 1.25 +
+        acc.outputTokens * outRatePerM) /
+      1_000_000
+    ).toFixed(6)
+  );
+  return {
+    totalInputTokens,
+    cachedInputTokens: acc.cacheReadInputTokens,
+    cacheWriteInputTokens: acc.cacheWriteInputTokens,
+    outputTokens: acc.outputTokens,
+    costUsd,
+  };
 }
 
 function extractJsonObject<T>(rawText: string): T {
@@ -137,7 +235,7 @@ export function createStreamingStageDirectionStripper(): {
   };
 }
 
-export function buildFishLive3SpokenFormattingDirective(rules?: DuplexTextRules): string {
+export function buildFishLive3SpokenFormattingDirective(rules?: DuplexTextRules | null): string {
   const lines = [
     'SPOKEN FULL-DUPLEX VOICE FORMATTING RULES (FISH LIVE 3):',
     '- Output ONLY the natural spoken words coming out of your mouth. NEVER write stage directions, asterisks (*...*), brackets, markdown, bullet lists, or speaker prefixes.',
@@ -176,13 +274,11 @@ export async function streamClaudeDuplexWitnessReply(params: {
   abortSignal: AbortSignal;
   onTextChunk: (chunk: string) => Promise<void>;
 }): Promise<{ fullGeneratedText: string }> {
-  const apiKey = getProviderKey('ANTHROPIC_API_KEY');
-  if (!apiKey) {
-    throw new Error('ANTHROPIC_API_KEY is not configured for Fish Live 3 + Claude mode.');
-  }
+  await assertWithinDailySpendLimit();
+  const apiKey = requireDedicatedClaudeKey();
 
   const client = new Anthropic({ apiKey, timeout: 45_000, maxRetries: 1 });
-  const systemBlocks = [
+  const systemText = [
     params.basePersonaInstructions,
     buildFishLive3SpokenFormattingDirective(params.textRules),
     ...(params.shownExhibitDigests && params.shownExhibitDigests.length > 0
@@ -191,6 +287,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
         ]
       : []),
   ].join('\n\n');
+  const cachedSystem = buildCachedSystemBlocks(systemText);
 
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
     ...params.history.slice(-160),
@@ -201,60 +298,66 @@ export async function streamClaudeDuplexWitnessReply(params: {
   const stageStripper = createStreamingStageDirectionStripper();
   let fullSpokenText = '';
   let pendingClause = '';
-
-  const stream = client.messages.stream(
-    {
-      model: SERVER_CONFIG.models.claudeCharacterFastModel,
-      max_tokens: 1800,
-      thinking: { type: 'disabled' },
-      system: systemBlocks,
-      messages,
-    },
-    { signal: params.abortSignal }
-  );
-
-  for await (const ev of stream) {
-    if (params.abortSignal.aborted) break;
-    if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
-      const rawPiece = ev.delta.text;
-      if (!rawPiece) continue;
-      const cleanPiece = stageStripper.pushDelta(rawPiece);
-      if (!cleanPiece) continue;
-
-      fullSpokenText += cleanPiece;
-      pendingClause += cleanPiece;
-
-      // Flush on natural word/clause boundaries (<= 900 bytes, well inside Fish 4096-byte limit)
-      if (
-        pendingClause.length >= 24 &&
-        (/[\s.,?!]$/.test(pendingClause) || Buffer.byteLength(pendingClause, 'utf8') >= 600)
-      ) {
-        const toSend = pendingClause;
-        pendingClause = '';
-        await params.onTextChunk(toSend);
-      }
-    }
-  }
-
-  const flushedTail = stageStripper.flushRemainder();
-  if (flushedTail) {
-    fullSpokenText += flushedTail;
-    pendingClause += flushedTail;
-  }
-
-  let totalInTok = 0;
-  let totalOutTok = 0;
+  const usageAcc: AnthropicUsageAccumulator = {
+    uncachedInputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+  };
   let hitMaxTokens = false;
 
-  if (!params.abortSignal.aborted) {
-    try {
-      const finalMsg = await stream.finalMessage();
-      totalInTok += finalMsg.usage?.input_tokens ?? 0;
-      totalOutTok += finalMsg.usage?.output_tokens ?? 0;
-      hitMaxTokens = finalMsg.stop_reason === 'max_tokens';
-    } catch {
-      // ignore if aborted
+  try {
+    const stream = client.messages.stream(
+      {
+        model: SERVER_CONFIG.models.claudeCharacterFastModel,
+        max_tokens: 1800,
+        thinking: { type: 'disabled' },
+        system: cachedSystem,
+        messages,
+      },
+      { signal: params.abortSignal }
+    );
+
+    for await (const ev of stream) {
+      if (params.abortSignal.aborted) break;
+      if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
+        const rawPiece = ev.delta.text;
+        if (!rawPiece) continue;
+        const cleanPiece = stageStripper.pushDelta(rawPiece);
+        if (!cleanPiece) continue;
+
+        fullSpokenText += cleanPiece;
+        pendingClause += cleanPiece;
+
+        // Flush on natural word/clause boundaries (<= 900 bytes, well inside Fish 4096-byte limit)
+        if (
+          pendingClause.length >= 24 &&
+          (/[\s.,?!]$/.test(pendingClause) || Buffer.byteLength(pendingClause, 'utf8') >= 600)
+        ) {
+          const toSend = pendingClause;
+          pendingClause = '';
+          await params.onTextChunk(toSend);
+        }
+      }
     }
+
+    const flushedTail = stageStripper.flushRemainder();
+    if (flushedTail) {
+      fullSpokenText += flushedTail;
+      pendingClause += flushedTail;
+    }
+
+    if (!params.abortSignal.aborted) {
+      try {
+        const finalMsg = await stream.finalMessage();
+        addAnthropicUsage(usageAcc, finalMsg.usage);
+        hitMaxTokens = finalMsg.stop_reason === 'max_tokens';
+      } catch {
+        // ignore if aborted
+      }
+    }
+  } catch (err) {
+    wrapClaudeError(err, params.abortSignal);
   }
 
   // Review Point 2: Continue ONLY on max_tokens or clearly unfinished text (never alter finished answers!)
@@ -273,7 +376,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
           model: SERVER_CONFIG.models.claudeCharacterFastModel,
           max_tokens: 450,
           thinking: { type: 'disabled' },
-          system: systemBlocks,
+          system: cachedSystem,
           messages: [
             ...messages,
             { role: 'assistant', content: fullSpokenText.trimEnd() },
@@ -286,8 +389,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
         },
         { signal: params.abortSignal }
       );
-      totalInTok += tailResp.usage?.input_tokens ?? 0;
-      totalOutTok += tailResp.usage?.output_tokens ?? 0;
+      addAnthropicUsage(usageAcc, tailResp.usage);
       hitMaxTokens = tailResp.stop_reason === 'max_tokens';
       const tailBlock = tailResp.content.find((b) => b.type === 'text');
       const tailClean = stripStageDirectionsForSpeech(
@@ -314,15 +416,18 @@ export async function streamClaudeDuplexWitnessReply(params: {
     pendingClause = '';
   }
 
-  if (totalInTok > 0 || totalOutTok > 0) {
+  const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
+  if (summary.totalInputTokens > 0 || summary.outputTokens > 0) {
     void recordProviderUsage({
       caseId: params.caseId,
       provider: 'anthropic',
       operation: 'fish_live3_claude_witness_turn',
       model: SERVER_CONFIG.models.claudeCharacterFastModel,
-      inputTokens: totalInTok,
-      outputTokens: totalOutTok,
-      estimatedCostUsd: Number(((totalInTok * 1.0 + totalOutTok * 5.0) / 1_000_000).toFixed(6)),
+      inputTokens: summary.totalInputTokens,
+      cachedInputTokens: summary.cachedInputTokens,
+      cacheWriteInputTokens: summary.cacheWriteInputTokens,
+      outputTokens: summary.outputTokens,
+      estimatedCostUsd: summary.costUsd,
       latencyMs: Date.now() - startMs,
     }).catch(() => undefined);
   }
@@ -343,32 +448,41 @@ export async function generateCompleteCharacterTextReply(params: {
   currentUserQuestion: string;
   maxTokens?: number;
 }): Promise<string> {
-  const apiKey = getProviderKey('ANTHROPIC_API_KEY');
-  if (!apiKey) {
-    throw new Error('ANTHROPIC_API_KEY is not configured.');
-  }
+  await assertWithinDailySpendLimit();
+  const apiKey = requireDedicatedClaudeKey();
 
   const client = new Anthropic({ apiKey, timeout: 60_000, maxRetries: 1 });
   const startMs = Date.now();
+  const cachedSystem = buildCachedSystemBlocks(params.systemPrompt);
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
     ...params.history.slice(-160),
     { role: 'user', content: params.currentUserQuestion },
   ];
+  const usageAcc: AnthropicUsageAccumulator = {
+    uncachedInputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+  };
 
-  const resp = await client.messages.create({
-    model: SERVER_CONFIG.models.claudeCharacterFastModel,
-    max_tokens: params.maxTokens || 1800,
-    thinking: { type: 'disabled' },
-    system: params.systemPrompt,
-    messages,
-  });
+  let resp;
+  try {
+    resp = await client.messages.create({
+      model: SERVER_CONFIG.models.claudeCharacterFastModel,
+      max_tokens: params.maxTokens || 1800,
+      thinking: { type: 'disabled' },
+      system: cachedSystem,
+      messages,
+    });
+  } catch (err) {
+    wrapClaudeError(err);
+  }
 
   const textBlock = resp.content.find((b) => b.type === 'text');
   let outText = stripAllStageDirections(
     textBlock && textBlock.type === 'text' ? textBlock.text : ''
   );
-  let inTok = resp.usage?.input_tokens ?? 0;
-  let outTok = resp.usage?.output_tokens ?? 0;
+  addAnthropicUsage(usageAcc, resp.usage);
   let hitMax = resp.stop_reason === 'max_tokens';
 
   for (
@@ -383,7 +497,7 @@ export async function generateCompleteCharacterTextReply(params: {
         model: SERVER_CONFIG.models.claudeCharacterFastModel,
         max_tokens: 600,
         thinking: { type: 'disabled' },
-        system: params.systemPrompt,
+        system: cachedSystem,
         messages: [
           ...messages,
           { role: 'assistant', content: outText },
@@ -394,8 +508,7 @@ export async function generateCompleteCharacterTextReply(params: {
           },
         ],
       });
-      inTok += cont.usage?.input_tokens ?? 0;
-      outTok += cont.usage?.output_tokens ?? 0;
+      addAnthropicUsage(usageAcc, cont.usage);
       hitMax = cont.stop_reason === 'max_tokens';
       const contBlock = cont.content.find((b) => b.type === 'text');
       const tail = stripAllStageDirections(
@@ -409,14 +522,17 @@ export async function generateCompleteCharacterTextReply(params: {
     }
   }
 
+  const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
   await recordProviderUsage({
     caseId: params.caseId,
     provider: 'anthropic',
     operation: 'persona_text_fallback_turn',
     model: SERVER_CONFIG.models.claudeCharacterFastModel,
-    inputTokens: inTok,
-    outputTokens: outTok,
-    estimatedCostUsd: Number(((inTok * 1.0 + outTok * 5.0) / 1_000_000).toFixed(6)),
+    inputTokens: summary.totalInputTokens,
+    cachedInputTokens: summary.cachedInputTokens,
+    cacheWriteInputTokens: summary.cacheWriteInputTokens,
+    outputTokens: summary.outputTokens,
+    estimatedCostUsd: summary.costUsd,
     latencyMs: Date.now() - startMs,
   });
 
@@ -438,27 +554,37 @@ export async function callClaudeNonJudgeText(params: {
   maxTokens?: number;
   allowIncompleteFragment?: boolean;
 }): Promise<string> {
-  const apiKey = getProviderKey('ANTHROPIC_API_KEY');
-  if (!apiKey) {
-    throw new Error('ANTHROPIC_API_KEY is not configured.');
-  }
+  await assertWithinDailySpendLimit();
+  const apiKey = requireDedicatedClaudeKey();
 
   const client = new Anthropic({ apiKey, timeout: 65_000, maxRetries: 1 });
   const startMs = Date.now();
-  const resp = await client.messages.create({
-    model: SERVER_CONFIG.models.claudeCharacterFastModel,
-    max_tokens: params.maxTokens || 2400,
-    thinking: { type: 'disabled' },
-    system: params.systemPrompt,
-    messages: [{ role: 'user', content: params.userPrompt }],
-  });
+  const cachedSystem = buildCachedSystemBlocks(params.systemPrompt);
+  const usageAcc: AnthropicUsageAccumulator = {
+    uncachedInputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+  };
+
+  let resp;
+  try {
+    resp = await client.messages.create({
+      model: SERVER_CONFIG.models.claudeCharacterFastModel,
+      max_tokens: params.maxTokens || 2400,
+      thinking: { type: 'disabled' },
+      system: cachedSystem,
+      messages: [{ role: 'user', content: params.userPrompt }],
+    });
+  } catch (err) {
+    wrapClaudeError(err);
+  }
 
   const textBlock = resp.content.find((b) => b.type === 'text');
   let outText = stripAllStageDirections(
     textBlock && textBlock.type === 'text' ? textBlock.text : ''
   );
-  let inTok = resp.usage?.input_tokens ?? 0;
-  let outTok = resp.usage?.output_tokens ?? 0;
+  addAnthropicUsage(usageAcc, resp.usage);
   let hitMax = resp.stop_reason === 'max_tokens';
   let recoveryErrored = false;
 
@@ -475,7 +601,7 @@ export async function callClaudeNonJudgeText(params: {
         model: SERVER_CONFIG.models.claudeCharacterFastModel,
         max_tokens: 1000,
         thinking: { type: 'disabled' },
-        system: params.systemPrompt,
+        system: cachedSystem,
         messages: [
           { role: 'user', content: params.userPrompt },
           { role: 'assistant', content: outText },
@@ -486,8 +612,7 @@ export async function callClaudeNonJudgeText(params: {
           },
         ],
       });
-      inTok += cont.usage?.input_tokens ?? 0;
-      outTok += cont.usage?.output_tokens ?? 0;
+      addAnthropicUsage(usageAcc, cont.usage);
       hitMax = cont.stop_reason === 'max_tokens';
       const contBlock = cont.content.find((b) => b.type === 'text');
       const tail = stripAllStageDirections(
@@ -501,14 +626,17 @@ export async function callClaudeNonJudgeText(params: {
     }
   }
 
+  const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
   await recordProviderUsage({
     caseId: params.caseId,
     provider: 'anthropic',
     operation: params.operation,
     model: SERVER_CONFIG.models.claudeCharacterFastModel,
-    inputTokens: inTok,
-    outputTokens: outTok,
-    estimatedCostUsd: Number(((inTok * 1.0 + outTok * 5.0) / 1_000_000).toFixed(6)),
+    inputTokens: summary.totalInputTokens,
+    cachedInputTokens: summary.cachedInputTokens,
+    cacheWriteInputTokens: summary.cacheWriteInputTokens,
+    outputTokens: summary.outputTokens,
+    estimatedCostUsd: summary.costUsd,
     latencyMs: Date.now() - startMs,
   });
 
@@ -551,10 +679,8 @@ export async function callClaudeNonJudgeJson<T>(params: {
   maxTokens?: number;
   jsonSchema?: Record<string, unknown>;
 }): Promise<{ parsed: T; costUsd: number }> {
-  const apiKey = getProviderKey('ANTHROPIC_API_KEY');
-  if (!apiKey) {
-    throw new Error('ANTHROPIC_API_KEY is not configured.');
-  }
+  await assertWithinDailySpendLimit();
+  const apiKey = requireDedicatedClaudeKey();
 
   const isArchitect = params.tier === 'ARCHITECT';
   const model = isArchitect
@@ -564,53 +690,64 @@ export async function callClaudeNonJudgeJson<T>(params: {
   const client = new Anthropic({ apiKey, timeout: 180_000, maxRetries: 2 });
   const startMs = Date.now();
   const sysText = `${params.systemPrompt}\n\nCRITICAL: Return ONLY a valid raw JSON object matching the requested schema. Do not wrap in markdown fences or commentary.`;
+  const cachedSystem = buildCachedSystemBlocks(sysText);
+  const usageAcc: AnthropicUsageAccumulator = {
+    uncachedInputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+  };
 
-  const resp = isArchitect
-    ? await client.messages
-        .stream({
+  let resp;
+  try {
+    resp = isArchitect
+      ? await client.messages
+          .stream({
+            model,
+            max_tokens: params.maxTokens || 22_000,
+            output_config: {
+              effort: 'low',
+              ...(params.jsonSchema
+                ? {
+                    format: {
+                      type: 'json_schema' as const,
+                      schema: params.jsonSchema,
+                    },
+                  }
+                : {}),
+            },
+            system: cachedSystem,
+            messages: [{ role: 'user', content: params.userPrompt }],
+          })
+          .finalMessage()
+      : await client.messages.create({
           model,
-          max_tokens: params.maxTokens || 22_000,
-          output_config: {
-            effort: 'low',
-            ...(params.jsonSchema
-              ? {
+          max_tokens: params.maxTokens || 4_000,
+          thinking: { type: 'disabled' },
+          ...(params.jsonSchema
+            ? {
+                output_config: {
                   format: {
                     type: 'json_schema' as const,
                     schema: params.jsonSchema,
                   },
-                }
-              : {}),
-          },
-          system: sysText,
-          messages: [{ role: 'user', content: params.userPrompt }],
-        })
-        .finalMessage()
-    : await client.messages.create({
-        model,
-        max_tokens: params.maxTokens || 4_000,
-        thinking: { type: 'disabled' },
-        ...(params.jsonSchema
-          ? {
-              output_config: {
-                format: {
-                  type: 'json_schema' as const,
-                  schema: params.jsonSchema,
                 },
-              },
-            }
-          : {}),
-        system: sysText,
-        messages: [{ role: 'user', content: params.userPrompt }],
-      });
+              }
+            : {}),
+          system: cachedSystem,
+          messages: [{ role: 'user', content: params.userPrompt }],
+        });
+  } catch (err) {
+    wrapClaudeError(err);
+  }
 
   const textBlock = resp.content.find((b) => b.type === 'text');
   const rawText = textBlock && textBlock.type === 'text' ? textBlock.text : '{}';
 
-  const inTok = resp.usage?.input_tokens ?? 0;
-  const outTok = resp.usage?.output_tokens ?? 0;
+  addAnthropicUsage(usageAcc, resp.usage);
   const inRate = isArchitect ? 3.0 : 1.0;
   const outRate = isArchitect ? 15.0 : 5.0;
-  const costUsd = Number(((inTok * inRate + outTok * outRate) / 1_000_000).toFixed(5));
+  const summary = finalizeAnthropicCost(usageAcc, inRate, outRate);
 
   await recordProviderUsage({
     caseId: params.caseId,
@@ -618,9 +755,11 @@ export async function callClaudeNonJudgeJson<T>(params: {
     provider: 'anthropic',
     operation: params.operation,
     model,
-    inputTokens: inTok,
-    outputTokens: outTok,
-    estimatedCostUsd: costUsd,
+    inputTokens: summary.totalInputTokens,
+    cachedInputTokens: summary.cachedInputTokens,
+    cacheWriteInputTokens: summary.cacheWriteInputTokens,
+    outputTokens: summary.outputTokens,
+    estimatedCostUsd: summary.costUsd,
     latencyMs: Date.now() - startMs,
   });
 
@@ -630,9 +769,9 @@ export async function callClaudeNonJudgeJson<T>(params: {
     resp.stop_reason === 'schema_enforcement_failed'
   ) {
     throw new LlmOutputTruncatedError(
-      `Claude response ended with stop_reason="${resp.stop_reason}" after ${outTok} output tokens during ${params.operation}.`
+      `Claude response ended with stop_reason="${resp.stop_reason}" after ${summary.outputTokens} output tokens during ${params.operation}.`
     );
   }
 
-  return { parsed: extractJsonObject<T>(rawText), costUsd };
+  return { parsed: extractJsonObject<T>(rawText), costUsd: summary.costUsd };
 }

@@ -19,8 +19,11 @@ import {
   mergeContinuationWithoutDuplication,
   stripAllStageDirections,
 } from '../../../src/shared/completion-utils.js';
-import { SERVER_CONFIG, getProviderKey } from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+import { SERVER_CONFIG, getDedicatedGameProviderKey } from '../../config.js';
+import {
+  assertWithinDailySpendLimit,
+  recordProviderUsage,
+} from '../../security/session-auth.js';
 import type { JudgeSessionInput } from '../projections/case-projections.js';
 import type { VerdictLockedPublic } from '../../../src/shared/types.js';
 
@@ -154,12 +157,19 @@ export interface AnthropicClientLike {
     create(params: {
       model: string;
       max_tokens: number;
-      system: string;
+      system:
+        | string
+        | Array<{ type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }>;
       messages: Array<{ role: 'user' | 'assistant'; content: string }>;
     }): Promise<{
       content: Array<{ type: string; text?: string }>;
       stop_reason?: string | null;
-      usage?: { input_tokens?: number; output_tokens?: number };
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_read_input_tokens?: number | null;
+        cache_creation_input_tokens?: number | null;
+      };
     }>;
   };
 }
@@ -167,7 +177,7 @@ export interface AnthropicClientLike {
 /**
  * Deliberates and produces a validated decision via Anthropic ONLY.
  * Accepts an optional injected `anthropicClientOverride` strictly for deterministic unit tests;
- * in production, instantiates a fresh, clean `@anthropic-ai/sdk` client using `ANTHROPIC_API_KEY`.
+ * in production, instantiates a fresh, clean `@anthropic-ai/sdk` client using dedicated `ANTHROPIC_API_KEY`.
  */
 export async function renderBlindJudicialVerdict(params: {
   caseId: string;
@@ -177,10 +187,14 @@ export async function renderBlindJudicialVerdict(params: {
 }): Promise<VerdictLockedPublic> {
   const { caseId, judgeInput, anthropicClientOverride, overrideApiKeyForTest } = params;
 
+  if (!anthropicClientOverride) {
+    await assertWithinDailySpendLimit();
+  }
+
   const apiKey =
     overrideApiKeyForTest !== undefined
       ? overrideApiKeyForTest
-      : getProviderKey('ANTHROPIC_API_KEY');
+      : getDedicatedGameProviderKey('ANTHROPIC_API_KEY');
 
   if (!anthropicClientOverride && (!apiKey || !apiKey.trim())) {
     throw new JudgeServiceUnavailableError(
@@ -198,6 +212,13 @@ export async function renderBlindJudicialVerdict(params: {
     }) as unknown as AnthropicClientLike);
 
   const { systemPrompt, userMessageContent } = buildAnthropicJudgePromptMessages(judgeInput);
+  // Keep string system prompt when injected mock is supplied so M1.4 mocks pass untouched; use ephemeral prompt caching in production
+  const systemArg:
+    | string
+    | Array<{ type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }> =
+    anthropicClientOverride
+      ? systemPrompt
+      : [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
 
   outboundAuditLog.push({
     auditId: `jaudit_${crypto.randomBytes(6).toString('hex')}`,
@@ -223,7 +244,7 @@ export async function renderBlindJudicialVerdict(params: {
       resp = await client.messages.create({
         model,
         max_tokens: 16000,
-        system: systemPrompt,
+        system: systemArg,
         messages: [{ role: 'user', content: userTurnContent }],
       });
     } catch (err) {
@@ -234,7 +255,9 @@ export async function renderBlindJudicialVerdict(params: {
       );
     }
 
-    let inTok = resp.usage?.input_tokens ?? 0;
+    let uncachedInTok = resp.usage?.input_tokens ?? 0;
+    let cacheReadTok = resp.usage?.cache_read_input_tokens ?? 0;
+    let cacheWriteTok = resp.usage?.cache_creation_input_tokens ?? 0;
     let outTok = resp.usage?.output_tokens ?? 0;
     const textBlock = resp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
     if (!textBlock?.text) {
@@ -249,7 +272,7 @@ export async function renderBlindJudicialVerdict(params: {
       const contResp = await client.messages.create({
         model,
         max_tokens: 6000,
-        system: systemPrompt,
+        system: systemArg,
         messages: [
           { role: 'user', content: userTurnContent },
           { role: 'assistant', content: rawJsonText },
@@ -260,7 +283,9 @@ export async function renderBlindJudicialVerdict(params: {
           },
         ],
       });
-      inTok += contResp.usage?.input_tokens ?? 0;
+      uncachedInTok += contResp.usage?.input_tokens ?? 0;
+      cacheReadTok += contResp.usage?.cache_read_input_tokens ?? 0;
+      cacheWriteTok += contResp.usage?.cache_creation_input_tokens ?? 0;
       outTok += contResp.usage?.output_tokens ?? 0;
       hitMax = contResp.stop_reason === 'max_tokens';
       const contBlock = contResp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
@@ -283,7 +308,7 @@ export async function renderBlindJudicialVerdict(params: {
         const tailResp = await client.messages.create({
           model,
           max_tokens: 900,
-          system: systemPrompt,
+          system: systemArg,
           messages: [
             { role: 'user', content: userTurnContent },
             {
@@ -292,7 +317,9 @@ export async function renderBlindJudicialVerdict(params: {
             },
           ],
         });
-        inTok += tailResp.usage?.input_tokens ?? 0;
+        uncachedInTok += tailResp.usage?.input_tokens ?? 0;
+        cacheReadTok += tailResp.usage?.cache_read_input_tokens ?? 0;
+        cacheWriteTok += tailResp.usage?.cache_creation_input_tokens ?? 0;
         outTok += tailResp.usage?.output_tokens ?? 0;
         const tailBlock = tailResp.content.find((b) => b.type === 'text' && typeof b.text === 'string');
         if (tailBlock?.text?.trim()) {
@@ -318,14 +345,22 @@ export async function renderBlindJudicialVerdict(params: {
     }
 
     const latencyMs = Date.now() - startMs;
-    const estUsd = (inTok * 3 + outTok * 15) / 1_000_000;
+    const totalInTok = uncachedInTok + cacheReadTok + cacheWriteTok;
+    const estUsd = Number(
+      (
+        (uncachedInTok * 3 + cacheReadTok * 0.3 + cacheWriteTok * 3.75 + outTok * 15) /
+        1_000_000
+      ).toFixed(6)
+    );
     if (!anthropicClientOverride) {
       await recordProviderUsage({
         caseId,
         provider: 'anthropic',
         operation: 'blind_judge_verdict',
         model,
-        inputTokens: inTok,
+        inputTokens: totalInTok,
+        cachedInputTokens: cacheReadTok,
+        cacheWriteInputTokens: cacheWriteTok,
         outputTokens: outTok,
         estimatedCostUsd: estUsd,
         latencyMs,

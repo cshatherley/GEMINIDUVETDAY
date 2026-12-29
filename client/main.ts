@@ -29,12 +29,16 @@ import {
   type PostVerdictRevealPublic,
   type SpeechChunkGapWarning,
   type SpeechMishearingSuggestion,
+  type ThinkingProvider,
   type UmpireJobStatusPublic,
   type VoiceReasoningEngine,
   type WitnessPrepQuestion,
   type WitnessQuestionScope,
 } from '../src/shared/types.js';
-import type { DeveloperCaseInspectionBundle } from '../src/shared/dev-types.js';
+import type {
+  AdminRuntimeSettingsPublic,
+  DeveloperCaseInspectionBundle,
+} from '../src/shared/dev-types.js';
 import {
   apiClient,
   ApiHttpError,
@@ -111,6 +115,7 @@ interface AppState {
   devSelectedWitnessId: string | null;
   devAuditFilter: 'ALL' | 'BUGS_ONLY' | 'LIES_AND_MISTAKES';
   devInspection: DeveloperCaseInspectionBundle | null;
+  adminSettings: AdminRuntimeSettingsPublic | null;
   devLoading: boolean;
 
   selectedEngine: VoiceReasoningEngine;
@@ -303,6 +308,7 @@ const state: AppState = {
   devSelectedWitnessId: null,
   devAuditFilter: 'ALL',
   devInspection: null,
+  adminSettings: null,
   devLoading: false,
 
   selectedEngine: getSavedEngineMode(),
@@ -530,11 +536,29 @@ async function refreshDeveloperInspection(silent = true): Promise<void> {
     if (err instanceof ApiHttpError && err.status === 403) {
       state.devAuthorized = false;
       state.devInspection = null;
+      state.adminSettings = null;
       setSavedDevToken('');
     }
   } finally {
     state.devLoading = false;
     render();
+  }
+}
+
+async function refreshAdminSettings(): Promise<void> {
+  if (!state.devAuthorized) {
+    state.adminSettings = null;
+    return;
+  }
+  try {
+    const out = await apiClient.getAdminSettings();
+    state.adminSettings = out.adminSettings;
+  } catch (err) {
+    if (err instanceof ApiHttpError && err.status === 403) {
+      state.devAuthorized = false;
+      state.adminSettings = null;
+      setSavedDevToken('');
+    }
   }
 }
 
@@ -555,6 +579,9 @@ async function bootstrap(): Promise<void> {
     state.vaultStatus = sess.vaultStatus || null;
     state.usageSummary = sess.usage || null;
     state.devAuthorized = Boolean(sess.developerAuthorized);
+    if (state.devAuthorized) {
+      await refreshAdminSettings();
+    }
     if (sess.defaultEngine && !hasExplicitSavedEngineMode()) {
       state.selectedEngine = sess.defaultEngine;
       setSavedEngineMode(sess.defaultEngine);
@@ -2191,10 +2218,18 @@ function renderSpeakTab(c: CasePublic): string {
                 ? 'LOCKED · MIC CLOSED'
                 : esc(audioCtrl.liveCallOpen ? state.voiceCallStatus : state.voiceCallStatus === 'LISTENING' ? 'IDLE' : state.voiceCallStatus)
             }</span>
-            <span class="badge badge-brass">${state.selectedEngine === 'FISH_CLAUDE' ? 'Fish Live 3 + Claude' : 'OpenAI GPT-Live-1.1'}</span>
+            ${
+              state.devAuthorized
+                ? `<span class="badge badge-brass">${
+                    state.selectedEngine === 'FISH_CLAUDE'
+                      ? `Fish Live 3 + ${esc(c.thinkingProvider || 'CLAUDE')}`
+                      : 'OpenAI GPT-Live-1.1'
+                  }</span>`
+                : ''
+            }
             ${avatarStatusBadgeHtml}
             ${
-              state.lastAudioLatencyMs !== null
+              state.devAuthorized && state.lastAudioLatencyMs !== null
                 ? `<span class="badge" title="Measured turnaround from speech end to first witness audio packet">Reply ${state.lastAudioLatencyMs}ms</span>`
                 : ''
             }
@@ -2213,14 +2248,18 @@ function renderSpeakTab(c: CasePublic): string {
             : ''
         }
 
-        <div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-top:0.45rem;" role="group" aria-label="Select Live Voice Engine">
-          <button type="button" class="filter-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE" style="flex:1;justify-content:center;">
-            Fish Live 3 + Claude
-          </button>
-          <button type="button" class="filter-chip ${state.selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE" style="flex:1;justify-content:center;">
-            OpenAI GPT-Live-1.1
-          </button>
-        </div>
+        ${
+          state.devAuthorized
+            ? `<div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-top:0.45rem;" role="group" aria-label="Select Live Voice Transport (Admin)">
+                <button type="button" class="filter-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE" style="flex:1;justify-content:center;">
+                  Fish Live 3 Duplex (${esc(c.thinkingProvider || 'CLAUDE')})
+                </button>
+                <button type="button" class="filter-chip ${state.selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE" style="flex:1;justify-content:center;">
+                  OpenAI GPT-Live-1.1
+                </button>
+               </div>`
+            : ''
+        }
 
         ${
           isExam && !canQuestionCurrentChar
@@ -2797,7 +2836,11 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
           <div class="vellum-meta" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
             <span><strong>IN THE HIGH COURT OF ASSIZE OF NEW ALBION</strong></span>
             <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
-              <span>IMMUTABLE LOCK · ${esc(c.verdict.provider.toUpperCase())} (${esc(c.verdict.model)})</span>
+              <span>${
+                state.devAuthorized
+                  ? `IMMUTABLE LOCK · ${esc(c.verdict.provider.toUpperCase())} (${esc(c.verdict.model)})`
+                  : 'IMMUTABLE JUDICIAL SEAL'
+              }</span>
               <button
                 id="btn-copy-verdict"
                 type="button"
@@ -3317,27 +3360,15 @@ function renderModal(): string {
 
   if (state.activeModal === 'SETTINGS') {
     const provEntries = Object.entries(state.providers);
+    const currentCaseProvider: ThinkingProvider | null = state.currentCase
+      ? state.currentCase.thinkingProvider || 'CLAUDE'
+      : null;
     return `
       <div class="modal-backdrop">
         <div class="modal-sheet">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.7rem;">
-            <h2 style="font-size:1.45rem;">Audio Mix &amp; Live Service Status</h2>
+            <h2 style="font-size:1.45rem;">${state.devAuthorized ? 'Audio Mix &amp; Admin AI Controls' : 'Audio Mix &amp; Chambers Settings'}</h2>
             <button type="button" class="btn btn-compact" data-close-modal="1">Done</button>
-          </div>
-
-          <div style="margin-bottom:0.95rem;padding-bottom:0.85rem;border-bottom:1px solid var(--border-subtle);">
-            <h3 style="font-size:1.1rem;margin-bottom:0.35rem;">Live Voice &amp; Reasoning Engine</h3>
-            <p style="font-size:0.82rem;color:var(--text-secondary);margin:0 0 0.5rem;">
-              Switch freely at any time. The Presiding Judge always deliberates on an isolated blind Anthropic session.
-            </p>
-            <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
-              <button type="button" class="role-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE" style="flex:1;">
-                Fish Live 3 + Claude
-              </button>
-              <button type="button" class="role-chip ${state.selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE" style="flex:1;">
-                OpenAI GPT-Live-1.1
-              </button>
-            </div>
           </div>
 
           <div style="margin-bottom:1rem;">
@@ -3355,19 +3386,37 @@ function renderModal(): string {
             </label>
           </div>
 
-          <h3 style="font-size:1.15rem;margin-bottom:0.4rem;">Authorized Live Providers</h3>
-          <div style="display:flex;flex-direction:column;gap:0.35rem;margin-bottom:0.9rem;">
-            ${provEntries
-              .map(
-                ([k, v]) => `
-              <div style="display:flex;justify-content:space-between;align-items:center;padding:0.45rem 0.6rem;background:var(--bg-elevated);border-radius:var(--radius-sm);font-size:0.84rem;">
-                <span><strong>${esc(k)}</strong> ${v.pinnedModel ? `· <span style="color:var(--text-muted);">${esc(v.pinnedModel)}</span>` : ''}</span>
-                <span class="badge ${v.configured ? 'badge-admitted' : 'badge-excluded'}">${v.configured ? 'ACTIVE' : 'UNSET'}</span>
-              </div>
-            `
-              )
-              .join('')}
-          </div>
+          ${
+            state.devAuthorized
+              ? `
+                <div style="margin-bottom:0.95rem;padding-top:0.85rem;border-top:1px solid var(--border-subtle);">
+                  <h3 style="font-size:1.1rem;margin-bottom:0.35rem;">Live Voice Transport (Admin)</h3>
+                  <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+                    <button type="button" class="role-chip ${state.selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE" style="flex:1;">
+                      Fish Live 3 Duplex (Default)
+                    </button>
+                    <button type="button" class="role-chip ${state.selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE" style="flex:1;">
+                      OpenAI GPT-Live-1.1
+                    </button>
+                  </div>
+                </div>
+
+                <h3 style="font-size:1.15rem;margin-bottom:0.4rem;">Authorized Live Providers</h3>
+                <div style="display:flex;flex-direction:column;gap:0.35rem;margin-bottom:0.9rem;">
+                  ${provEntries
+                    .map(
+                      ([k, v]) => `
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:0.45rem 0.6rem;background:var(--bg-elevated);border-radius:var(--radius-sm);font-size:0.84rem;">
+                      <span><strong>${esc(k)}</strong> ${v.pinnedModel ? `· <span style="color:var(--text-muted);">${esc(v.pinnedModel)}</span>` : ''}</span>
+                      <span class="badge ${v.configured ? 'badge-admitted' : 'badge-excluded'}">${v.configured ? 'ACTIVE' : 'UNSET'}</span>
+                    </div>
+                  `
+                    )
+                    .join('')}
+                </div>
+              `
+              : ''
+          }
 
           ${renderVaultAndDevSettingsBlock({
             devAuthorized: state.devAuthorized,
@@ -3375,6 +3424,8 @@ function renderModal(): string {
             vaultStatus: state.vaultStatus,
             usage: state.usageSummary,
             lastKeyVerifyReport: state.lastKeyVerifyReport,
+            adminSettings: state.adminSettings,
+            currentCaseProvider,
           })}
         </div>
       </div>
@@ -4093,10 +4144,17 @@ function bindDomEvents(): void {
   const btnRules = document.getElementById('btn-open-rules');
   if (btnRules) btnRules.onclick = () => { state.activeModal = 'RULES'; render(); };
 
+  const openSettingsModal = () => {
+    state.activeModal = 'SETTINGS';
+    render();
+    if (state.devAuthorized) {
+      void refreshAdminSettings().then(() => render());
+    }
+  };
   const btnSettings = document.getElementById('btn-open-settings');
-  if (btnSettings) btnSettings.onclick = () => { state.activeModal = 'SETTINGS'; render(); };
+  if (btnSettings) btnSettings.onclick = openSettingsModal;
   const btnVaultBanner = document.getElementById('btn-setup-vault-banner');
-  if (btnVaultBanner) btnVaultBanner.onclick = () => { state.activeModal = 'SETTINGS'; render(); };
+  if (btnVaultBanner) btnVaultBanner.onclick = openSettingsModal;
 
   document.querySelectorAll<HTMLElement>('[data-close-modal]').forEach((b) => {
     b.onclick = () => {
@@ -4206,6 +4264,53 @@ function bindDomEvents(): void {
   const btnResetSpendDev = document.getElementById('btn-dev-reset-spend');
   if (btnResetSpendDev) btnResetSpendDev.onclick = () => void handleResetSpendOnly();
 
+  // Admin-Only Thinking Provider (CLAUDE vs GPT) & Daily Spend Limit Controls
+  document.querySelectorAll<HTMLElement>('[data-admin-provider-pick]').forEach((btn) => {
+    btn.onclick = async () => {
+      const nextProv = btn.dataset.adminProviderPick as ThinkingProvider | undefined;
+      if (!nextProv || state.adminSettings?.defaultThinkingProvider === nextProv) return;
+      try {
+        const res = await apiClient.saveAdminSettings({ defaultThinkingProvider: nextProv });
+        state.adminSettings = res.adminSettings;
+        showToast(
+          `Admin Thinking Provider set to ${nextProv} for new briefs. Existing cases remain locked to their starting provider.`,
+          'SUCCESS'
+        );
+        render();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to update thinking provider', 'WARN');
+      }
+    };
+  });
+
+  const formAdminDailyLimit = document.getElementById(
+    'form-admin-daily-limit'
+  ) as HTMLFormElement | null;
+  if (formAdminDailyLimit) {
+    formAdminDailyLimit.onsubmit = async (e) => {
+      e.preventDefault();
+      const raw = (
+        document.getElementById('input-admin-daily-limit') as HTMLInputElement | null
+      )?.value;
+      const limitVal = Number(raw);
+      if (!Number.isFinite(limitVal) || limitVal < 0.1 || limitVal > 500) {
+        showToast('Enter a daily spend limit between $0.10 and $500.00.', 'WARN');
+        return;
+      }
+      try {
+        const res = await apiClient.saveAdminSettings({ dailySpendLimitUsd: limitVal });
+        state.adminSettings = res.adminSettings;
+        showToast(
+          `Daily spend limit updated to $${res.adminSettings.dailySpendLimitUsd.toFixed(2)}/day UTC.`,
+          'SUCCESS'
+        );
+        render();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to save daily spend limit', 'WARN');
+      }
+    };
+  }
+
   // Developer Debug Mode Unlock / Lock / Panel Controls
   const formUnlockDev = document.getElementById('form-unlock-dev-mode') as HTMLFormElement | null;
   if (formUnlockDev) {
@@ -4221,11 +4326,11 @@ function bindDomEvents(): void {
         state.devAuthorized = true;
         state.devPanelVisible = true;
         state.devPanelExpanded = true;
-        state.activeModal = null;
+        await refreshAdminSettings();
         if (state.currentCase) {
           await refreshDeveloperInspection(false);
         }
-        showToast('Developer Debug Mode unlocked — sealed ground truth & live audit active.', 'SUCCESS');
+        showToast('Developer & Admin Bench unlocked — thinking provider, spend cap & live audit active.', 'SUCCESS');
         render();
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Invalid Developer Access Code', 'WARN');
@@ -4240,6 +4345,7 @@ function bindDomEvents(): void {
       setSavedDevToken('');
       state.devAuthorized = false;
       state.devInspection = null;
+      state.adminSettings = null;
       state.devPanelExpanded = false;
       showToast('Exited Developer Debug Mode — returned to sealed player view.', 'INFO');
       render();

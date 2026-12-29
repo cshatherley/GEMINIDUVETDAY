@@ -21,9 +21,14 @@ import type { CasePublic, CharacterPublicProfile } from '../../../src/shared/typ
 import {
   SERVER_CONFIG,
   getProviderKey,
+  resolveCaseThinkingProvider,
   resolveFishLive3VoiceForCharacter,
 } from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+import {
+  CaseProviderUnavailableError,
+  DailySpendLimitExceededError,
+  recordProviderUsage,
+} from '../../security/session-auth.js';
 import type { createCourtEngine } from '../court-engine/state-machine.js';
 import { evaluateBoundedOpponentObjection } from '../opposition/opposing-counsel.js';
 import {
@@ -37,6 +42,7 @@ import {
   streamClaudeDuplexWitnessReply,
   type ConversationTurnMessage,
 } from './claude-nonjudge-client.js';
+import { streamGptDuplexWitnessReply } from './gpt-nonjudge-client.js';
 import { buildCaseSttKeyterms } from './stt-transcriber.js';
 
 /**
@@ -357,6 +363,7 @@ export async function runFishLive3DuplexSession(params: {
   }
 
   async function buildFreshLivePersonaContext(): Promise<{
+    caseProvider: 'CLAUDE' | 'GPT';
     instructions: string;
     history: ConversationTurnMessage[];
   }> {
@@ -366,6 +373,7 @@ export async function runFishLive3DuplexSession(params: {
     ]);
     if (!latestCase || !latestKnowledge) {
       return {
+        caseProvider: resolveCaseThinkingProvider(latestCase),
         instructions: params.basePersonaInstructions,
         history: conversationHistory,
       };
@@ -405,6 +413,7 @@ export async function runFishLive3DuplexSession(params: {
       params.characterId
     );
     return {
+      caseProvider: resolveCaseThinkingProvider(latestCase),
       instructions: liveFrontendInstructions,
       history: latestHistory.length >= conversationHistory.length ? latestHistory : conversationHistory,
     };
@@ -444,33 +453,47 @@ export async function runFishLive3DuplexSession(params: {
           ? `[Referring to Exhibit ${opts.confrontedEvidenceId || latestConfrontedExhibitId} currently placed before you] `
           : '';
 
-      const { fullGeneratedText } = await streamClaudeDuplexWitnessReply({
-        caseId: params.caseId,
-        basePersonaInstructions: freshCtx.instructions,
-        textRules: sessionTextRules,
-        history: freshCtx.history,
-        currentUserQuestion: `${activeExhibitTag}${opts.userQuestion}`,
-        abortSignal: handle.abortController.signal,
-        onTextChunk: async (chunk) => {
-          if (closed || !duplexStream || handle.abortController.signal.aborted) return;
-          handle.generatedCandidateText += chunk;
-          await duplexStream.replyText(
-            opts.replyId,
-            chunk,
-            opts.forToken ? { for: opts.forToken } : undefined
-          );
-          if (!opts.isSpeculativeEager) {
-            params.sendClient({
-              type: 'transcript_delta',
-              speaker: 'CHARACTER',
+      const onTextChunk = async (chunk: string) => {
+        if (closed || !duplexStream || handle.abortController.signal.aborted) return;
+        handle.generatedCandidateText += chunk;
+        await duplexStream.replyText(
+          opts.replyId,
+          chunk,
+          opts.forToken ? { for: opts.forToken } : undefined
+        );
+        if (!opts.isSpeculativeEager) {
+          params.sendClient({
+            type: 'transcript_delta',
+            speaker: 'CHARACTER',
+            characterId: params.characterId,
+            speakerName: params.profile.fullName,
+            delta: chunk,
+            cumulative: handle.generatedCandidateText,
+          });
+        }
+      };
+
+      const { fullGeneratedText } =
+        freshCtx.caseProvider === 'GPT'
+          ? await streamGptDuplexWitnessReply({
+              caseId: params.caseId,
               characterId: params.characterId,
-              speakerName: params.profile.fullName,
-              delta: chunk,
-              cumulative: handle.generatedCandidateText,
+              basePersonaInstructions: freshCtx.instructions,
+              textRules: sessionTextRules,
+              history: freshCtx.history,
+              currentUserQuestion: `${activeExhibitTag}${opts.userQuestion}`,
+              abortSignal: handle.abortController.signal,
+              onTextChunk,
+            })
+          : await streamClaudeDuplexWitnessReply({
+              caseId: params.caseId,
+              basePersonaInstructions: freshCtx.instructions,
+              textRules: sessionTextRules,
+              history: freshCtx.history,
+              currentUserQuestion: `${activeExhibitTag}${opts.userQuestion}`,
+              abortSignal: handle.abortController.signal,
+              onTextChunk,
             });
-          }
-        },
-      });
 
       if (!closed && duplexStream && !handle.abortController.signal.aborted) {
         handle.generatedCandidateText = fullGeneratedText;
@@ -482,7 +505,18 @@ export async function runFishLive3DuplexSession(params: {
       }
     } catch (err) {
       if (!handle.abortController.signal.aborted && !closed) {
-        console.warn('[FishLive3Bridge] Claude stream error:', err);
+        console.warn('[FishLive3Bridge] Witness thinking stream error:', err);
+        if (
+          !opts.isSpeculativeEager &&
+          (err instanceof CaseProviderUnavailableError ||
+            err instanceof DailySpendLimitExceededError)
+        ) {
+          params.sendClient({
+            type: 'error',
+            code: err.code,
+            message: err.message,
+          });
+        }
       }
     }
   }

@@ -20,17 +20,23 @@ import { z } from 'zod';
 
 import {
   SERVER_CONFIG,
+  getDedicatedGameProviderKey,
   getProviderAvailabilitySummary,
   getProviderKey,
+  resolveCaseThinkingProvider,
   resolveFishLive3VoiceForCharacter,
   resolveVoiceReasoningEngine,
   type ProviderRuntimeOverrides,
 } from './config.js';
 import {
+  CaseProviderUnavailableError,
+  DailySpendLimitExceededError,
+  assertWithinDailySpendLimit,
   authenticateRequest,
   buildPlayerAccountSummary,
   checkRateLimit,
   computeCaseReferenceCode,
+  getAdminRuntimeSettingsPublic,
   getDetailedUsageTelemetry,
   getPrimaryChambersPlayerId,
   getUsageSummary,
@@ -43,6 +49,7 @@ import {
   recordProviderUsage,
   requireDeveloperSession,
   resetUsageSpendBaseline,
+  saveAdminRuntimeSettings,
   saveEncryptedRuntimeKeys,
   signInOrCreateCounselAccount,
   verifyDeveloperAccessCode,
@@ -75,9 +82,14 @@ import {
   buildAnthropicJudgePromptMessages,
   renderBlindJudicialVerdict,
 } from './domains/judge/anthropic-judge.js';
+import {
+  buildGptJudgePromptMessages,
+  renderBlindGptJudicialVerdict,
+} from './domains/judge/gpt-judge.js';
 import { createPostVerdictRevealService } from './domains/reveal/post-verdict.js';
 import { synthesizeSpokenClip } from './domains/umpire/media-pipeline.js';
 import { generateCompleteCharacterTextReply } from './domains/voice/claude-nonjudge-client.js';
+import { generateCompleteGptCharacterTextReply } from './domains/voice/gpt-nonjudge-client.js';
 import {
   askCharacterViaTextFallback,
   attachLiveVoiceWebSocketServer,
@@ -601,6 +613,30 @@ export async function createAppServer(_overrides?: unknown) {
     }
   });
 
+  // Admin-Only Thinking Provider (CLAUDE vs GPT) & Daily Spend Limit Settings (Invisible to ordinary players!)
+  app.get('/api/dev/admin-settings', requireDeveloperSession, async (_req, res, next) => {
+    try {
+      const adminSettings = await getAdminRuntimeSettingsPublic();
+      res.json({ adminSettings });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/dev/admin-settings', requireDeveloperSession, async (req, res, next) => {
+    try {
+      const Schema = z.object({
+        defaultThinkingProvider: z.enum(['CLAUDE', 'GPT']).optional(),
+        dailySpendLimitUsd: z.number().min(0.1).max(500).optional(),
+      });
+      const body = Schema.parse(req.body || {});
+      const adminSettings = await saveAdminRuntimeSettings(body);
+      res.json({ ok: true, adminSettings });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Umpire New Game Compilation Routes (Section 3.0)
   app.post('/api/umpire/new-game', async (req, res, next) => {
     try {
@@ -1045,48 +1081,26 @@ export async function createAppServer(_overrides?: unknown) {
       ? `[${params.counselName} in Open Court places Exhibit ${params.putExhibitId}${putExhibitTitle ? ` ("${putExhibitTitle}")` : ''} before you] ${params.spokenQuestion}`
       : `[${params.counselName} in Open Court] ${params.spokenQuestion}`;
 
-    const selectedEngine = resolveVoiceReasoningEngine(params.engine);
-    if (
-      (selectedEngine === 'FISH_CLAUDE' || !getProviderKey('OPENAI_API_KEY')) &&
-      getProviderKey('ANTHROPIC_API_KEY')
-    ) {
-      const reply = await generateCompleteCharacterTextReply({
-        caseId: casePublic.caseId,
-        systemPrompt: liveFrontendInstructions,
-        history,
-        currentUserQuestion: userPrompt,
-        maxTokens: 1250,
-      });
-      if (reply) return stripAllStageDirections(reply);
-    }
-
-    const openAiKey = getProviderKey('OPENAI_API_KEY');
-    if (openAiKey) {
-      const client = new OpenAI({ apiKey: openAiKey, timeout: 45_000 });
-      const startMs = Date.now();
-      const resp = await client.chat.completions.create({
-        model: SERVER_CONFIG.models.umpireFastModel,
-        temperature: 0.6,
-        max_completion_tokens: 1250,
-        messages: [
-          { role: 'system', content: liveFrontendInstructions },
-          ...history.slice(-160),
-          { role: 'user', content: userPrompt },
-        ],
-      });
-      await recordProviderUsage({
-        caseId: casePublic.caseId,
-        provider: 'openai',
-        operation: 'witness_court_answer_to_opponent',
-        model: SERVER_CONFIG.models.umpireFastModel,
-        inputTokens: resp.usage?.prompt_tokens ?? 0,
-        outputTokens: resp.usage?.completion_tokens ?? 0,
-        estimatedCostUsd: 0.001,
-        latencyMs: Date.now() - startMs,
-      });
-      const txt = stripAllStageDirections(resp.choices[0]?.message?.content?.trim() || '');
-      if (txt) return txt;
-    }
+    const caseProvider = resolveCaseThinkingProvider(casePublic);
+    const reply =
+      caseProvider === 'GPT'
+        ? await generateCompleteGptCharacterTextReply({
+            caseId: casePublic.caseId,
+            characterId: witnessId,
+            systemPrompt: liveFrontendInstructions,
+            history,
+            currentUserQuestion: userPrompt,
+            maxTokens: 1250,
+            operation: 'witness_court_answer_to_opponent',
+          })
+        : await generateCompleteCharacterTextReply({
+            caseId: casePublic.caseId,
+            systemPrompt: liveFrontendInstructions,
+            history,
+            currentUserQuestion: userPrompt,
+            maxTokens: 1250,
+          });
+    if (reply) return stripAllStageDirections(reply);
 
     return pk.verifiedPersonalObservations[0] || `I stand by my signed statement.`;
   }
@@ -2246,11 +2260,19 @@ export async function createAppServer(_overrides?: unknown) {
         truthHashCommitment: c.truthHashCommitment,
         rawSubmittedPlayerClosing: c.rawPlayerClosingSubmitted,
       });
-      const promptMsgs = buildAnthropicJudgePromptMessages(judgeInput);
+      const caseProvider = resolveCaseThinkingProvider(c);
+      const promptMsgs =
+        caseProvider === 'GPT'
+          ? buildGptJudgePromptMessages(judgeInput)
+          : buildAnthropicJudgePromptMessages(judgeInput);
       await defaultTruthVault.saveDeveloperJudgeDeliberationInput({
         caseId: c.caseId,
         capturedAt: new Date().toISOString(),
-        model: SERVER_CONFIG.models.judgeAnthropicModel,
+        provider: caseProvider === 'GPT' ? 'openai' : 'anthropic',
+        model:
+          caseProvider === 'GPT'
+            ? SERVER_CONFIG.models.judgeGptModel
+            : SERVER_CONFIG.models.judgeAnthropicModel,
         inputRecordHash: judgeInput.inputRecordHash,
         verificationPassed: recordVerification.passed,
         verificationChecks: recordVerification.checks,
@@ -2265,11 +2287,17 @@ export async function createAppServer(_overrides?: unknown) {
         );
       }
 
-      // Deliberate strictly via Anthropic (`claude-sonnet-5-6`) — pauses with 503 if unavailable
-      const decision = await renderBlindJudicialVerdict({
-        caseId: c.caseId,
-        judgeInput,
-      });
+      // Deliberate strictly via the case's locked provider (`gpt-6.2-sol` or `claude-sonnet-5-6`) — pauses with 503 if unavailable
+      const decision =
+        caseProvider === 'GPT'
+          ? await renderBlindGptJudicialVerdict({
+              caseId: c.caseId,
+              judgeInput,
+            })
+          : await renderBlindJudicialVerdict({
+              caseId: c.caseId,
+              judgeInput,
+            });
 
       // Review Point 3: LOCK THE WRITTEN VERDICT FIRST before attempting any voice/TTS call!
       const locked = await defaultCourtEngine.commitAndLockVerdict(c.caseId, decision);
@@ -2418,7 +2446,8 @@ export async function createAppServer(_overrides?: unknown) {
         sdp: z.string().min(20),
       });
       const body = Schema.parse(req.body);
-      const openAiKey = getProviderKey('OPENAI_API_KEY');
+      await assertWithinDailySpendLimit();
+      const openAiKey = getDedicatedGameProviderKey('OPENAI_API_KEY');
       if (!openAiKey) {
         res.status(503).json({ error: 'OPENAI_UNAVAILABLE' });
         return;
@@ -2426,6 +2455,12 @@ export async function createAppServer(_overrides?: unknown) {
 
       const c = await defaultCourtEngine.getCase(body.caseId);
       if (!c) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
+      if (resolveCaseThinkingProvider(c) !== 'GPT') {
+        throw new CaseProviderUnavailableError(
+          'CLAUDE',
+          'This case was started on Claude and stays permanently on Claude for all witness thinking.'
+        );
+      }
       const profile = c.cast.find((p) => p.characterId === body.characterId);
       if (!profile) throw new LegalRuleError('CHARACTER_NOT_FOUND', 'Character not found.');
 
@@ -2507,9 +2542,28 @@ export async function createAppServer(_overrides?: unknown) {
         res.status(403).json({ error: 'SECURITY_ISOLATION_VIOLATION', message: err.message });
         return;
       }
-      if (err instanceof JudgeServiceUnavailableError) {
+      if (err instanceof DailySpendLimitExceededError) {
+        res.status(429).json({
+          error: err.code,
+          todaySpendUsd: err.todaySpendUsd,
+          dailyLimitUsd: err.dailyLimitUsd,
+          message: err.message,
+        });
+        return;
+      }
+      if (err instanceof CaseProviderUnavailableError) {
         res.status(503).json({
-          error: 'JUDGE_ANTHROPIC_UNAVAILABLE',
+          error: err.code,
+          provider: err.provider,
+          recoverable: true,
+          message: err.message,
+        });
+        return;
+      }
+      if (err instanceof JudgeServiceUnavailableError) {
+        const isGptJudge = /\b(?:gpt|openai)\b/i.test(err.message);
+        res.status(503).json({
+          error: isGptJudge ? 'JUDGE_GPT_UNAVAILABLE' : 'JUDGE_ANTHROPIC_UNAVAILABLE',
           recoverable: true,
           message: err.message,
         });

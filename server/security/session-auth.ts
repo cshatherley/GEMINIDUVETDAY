@@ -11,9 +11,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
-import type { DetailedUsageTelemetry, UsageBucketBreakdown } from '../../src/shared/dev-types.js';
+import type {
+  AdminRuntimeSettingsPublic,
+  DetailedUsageTelemetry,
+  UsageBucketBreakdown,
+} from '../../src/shared/dev-types.js';
 import type { PlayerAccountSummaryPublic } from '../../src/shared/types.js';
-import { SERVER_CONFIG, setRuntimeVaultKeys, type ProviderRuntimeOverrides } from '../config.js';
+import {
+  SERVER_CONFIG,
+  getAdminThinkingProvider,
+  getDailySpendLimitUsd,
+  setAdminThinkingProvider,
+  setDailySpendLimitUsd,
+  setRuntimeVaultKeys,
+  type ProviderRuntimeOverrides,
+} from '../config.js';
 import { DomainRepository } from '../storage/store.js';
 
 const SESSION_SECRET =
@@ -557,6 +569,8 @@ export interface UsageLedgerRecord {
     operation: string;
     model: string;
     inputTokens?: number;
+    cachedInputTokens?: number;
+    cacheWriteInputTokens?: number;
     outputTokens?: number;
     durationSec?: number;
     mediaCount?: number;
@@ -637,6 +651,8 @@ export async function recordProviderUsage(entry: {
   operation: string;
   model: string;
   inputTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
   outputTokens?: number;
   durationSec?: number;
   mediaCount?: number;
@@ -819,16 +835,47 @@ export async function getDetailedUsageTelemetry(
 }
 
 // ============================================================================
-// Encrypted Server-Only Provider Vault & Spend Baseline Metadata
+// Encrypted Server-Only Provider Vault, Admin Thinking Provider & Daily Spend Cap
 // ============================================================================
+export class DailySpendLimitExceededError extends Error {
+  public readonly statusCode = 429;
+  public readonly code = 'DAILY_SPEND_LIMIT_REACHED';
+  public readonly todaySpendUsd: number;
+  public readonly dailyLimitUsd: number;
+  constructor(todayUsd: number, limitUsd: number) {
+    super(
+      `Daily AI spending limit ($${limitUsd.toFixed(2)}/day) has been reached for today ($${todayUsd.toFixed(2)} spent). Your case progress is safely saved; an administrator can raise the daily limit in Developer / Admin Settings.`
+    );
+    this.name = 'DailySpendLimitExceededError';
+    this.todaySpendUsd = todayUsd;
+    this.dailyLimitUsd = limitUsd;
+  }
+}
+
+export class CaseProviderUnavailableError extends Error {
+  public readonly statusCode = 503;
+  public readonly code = 'CASE_THINKING_PROVIDER_UNAVAILABLE';
+  public readonly provider: 'CLAUDE' | 'GPT';
+  constructor(provider: 'CLAUDE' | 'GPT', reason?: string) {
+    const label = provider === 'GPT' ? 'OpenAI GPT' : 'Anthropic Claude';
+    super(
+      `This case is pinned to ${label}, which is currently unavailable${reason ? ` (${reason})` : ''}. To preserve case consistency, the game never switches AI providers mid-case. Your progress is safely saved — please retry or restore ${label} API access.`
+    );
+    this.name = 'CaseProviderUnavailableError';
+    this.provider = provider;
+  }
+}
+
 interface EncryptedVaultDoc {
-  id: 'runtime_keys' | 'vault_meta';
+  id: 'runtime_keys' | 'vault_meta' | 'admin_settings';
   ivHex?: string;
   tagHex?: string;
   cipherHex?: string;
   updatedAt: string;
   rotatedProviders?: Record<string, string>;
   spendBaselineStartedAt?: string | null;
+  defaultThinkingProvider?: 'CLAUDE' | 'GPT';
+  dailySpendLimitUsd?: number;
 }
 
 const serverVaultRepo = new DomainRepository<EncryptedVaultDoc>('server_vault');
@@ -962,10 +1009,116 @@ export async function getVaultRotationStatus(): Promise<{
   }
 }
 
+export async function getTodaySpendUsd(): Promise<number> {
+  try {
+    const todayPrefix = new Date().toISOString().slice(0, 10); // YYYY-MM-DD UTC
+    const baselineIso = await getUsageSpendBaseline();
+    const baselineMs = baselineIso ? new Date(baselineIso).getTime() : 0;
+    const all = await usageRepo.listAll();
+    let total = 0;
+    for (const rec of all) {
+      // Exclude isolated automated test buckets from blocking gameplay daily spend
+      if (rec.id.startsWith('test_') || rec.id.startsWith('qa_fixture_only_')) continue;
+      for (const e of rec.entries) {
+        if (!e.timestamp || !e.timestamp.startsWith(todayPrefix)) continue;
+        if (baselineMs && new Date(e.timestamp).getTime() < baselineMs) continue;
+        total += e.estimatedCostUsd || 0;
+      }
+    }
+    return Number(total.toFixed(5));
+  } catch {
+    return 0;
+  }
+}
+
+export async function assertWithinDailySpendLimit(): Promise<void> {
+  const limitUsd = getDailySpendLimitUsd();
+  if (!Number.isFinite(limitUsd) || limitUsd <= 0) return;
+  const todayUsd = await getTodaySpendUsd();
+  if (todayUsd >= limitUsd) {
+    throw new DailySpendLimitExceededError(todayUsd, limitUsd);
+  }
+}
+
+export async function getAdminRuntimeSettingsPublic(): Promise<AdminRuntimeSettingsPublic> {
+  let updatedAt: string | null = null;
+  try {
+    const doc = await serverVaultRepo.get('admin_settings');
+    if (doc) {
+      updatedAt = doc.updatedAt || null;
+      if (doc.defaultThinkingProvider === 'CLAUDE' || doc.defaultThinkingProvider === 'GPT') {
+        setAdminThinkingProvider(doc.defaultThinkingProvider);
+      }
+      if (typeof doc.dailySpendLimitUsd === 'number' && doc.dailySpendLimitUsd >= 0.1) {
+        setDailySpendLimitUsd(doc.dailySpendLimitUsd);
+      }
+    }
+  } catch {
+    // keep in-memory defaults
+  }
+  const todaySpendUsd = await getTodaySpendUsd();
+  const dailySpendLimitUsd = getDailySpendLimitUsd();
+  return {
+    defaultThinkingProvider: getAdminThinkingProvider(),
+    dailySpendLimitUsd,
+    todaySpendUsd,
+    remainingDailyBudgetUsd: Number(Math.max(0, dailySpendLimitUsd - todaySpendUsd).toFixed(4)),
+    updatedAt,
+    modelsByProvider: {
+      CLAUDE: {
+        strongModel: SERVER_CONFIG.models.claudeUmpireArchitectModel,
+        fastWitnessModel: SERVER_CONFIG.models.claudeCharacterFastModel,
+        voiceLayer: `Fish Live 3 (${SERVER_CONFIG.models.fishLiveModel}) + ${SERVER_CONFIG.models.fishTtsModel}`,
+      },
+      GPT: {
+        strongModel: SERVER_CONFIG.models.gptStrongModel,
+        fastWitnessModel: SERVER_CONFIG.models.gptFastWitnessModel,
+        voiceLayer: `Fish Live 3 (${SERVER_CONFIG.models.fishLiveModel}) + ${SERVER_CONFIG.models.fishTtsModel}`,
+      },
+    },
+  };
+}
+
+export async function saveAdminRuntimeSettings(params: {
+  defaultThinkingProvider?: 'CLAUDE' | 'GPT';
+  dailySpendLimitUsd?: number;
+}): Promise<AdminRuntimeSettingsPublic> {
+  if (params.defaultThinkingProvider === 'CLAUDE' || params.defaultThinkingProvider === 'GPT') {
+    setAdminThinkingProvider(params.defaultThinkingProvider);
+  }
+  if (typeof params.dailySpendLimitUsd === 'number' && params.dailySpendLimitUsd >= 0.1) {
+    setDailySpendLimitUsd(params.dailySpendLimitUsd);
+  }
+  const nowIso = new Date().toISOString();
+  await serverVaultRepo.put('admin_settings', {
+    id: 'admin_settings',
+    updatedAt: nowIso,
+    defaultThinkingProvider: getAdminThinkingProvider(),
+    dailySpendLimitUsd: getDailySpendLimitUsd(),
+  });
+  return getAdminRuntimeSettingsPublic();
+}
+
 export async function loadEncryptedRuntimeKeysOnBoot(): Promise<void> {
   const parsed = await readDecryptedVaultPayload();
   if (parsed.DEVELOPER_ACCESS_CODE) {
     customVaultDeveloperCode = parsed.DEVELOPER_ACCESS_CODE;
   }
   setRuntimeVaultKeys(parsed);
+  try {
+    const adminDoc = await serverVaultRepo.get('admin_settings');
+    if (adminDoc) {
+      if (
+        adminDoc.defaultThinkingProvider === 'CLAUDE' ||
+        adminDoc.defaultThinkingProvider === 'GPT'
+      ) {
+        setAdminThinkingProvider(adminDoc.defaultThinkingProvider);
+      }
+      if (typeof adminDoc.dailySpendLimitUsd === 'number' && adminDoc.dailySpendLimitUsd >= 0.1) {
+        setDailySpendLimitUsd(adminDoc.dailySpendLimitUsd);
+      }
+    }
+  } catch {
+    // ignore if admin_settings doc not created yet
+  }
 }

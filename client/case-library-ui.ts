@@ -297,7 +297,7 @@ function renderNewCaseCommissionSection(params: {
   selectedNewGameRole: 'AUTO' | AdvocateRole;
   selectedEngine: VoiceReasoningEngine;
 }): string {
-  const { totalHistoryCount, selectedNewGameRole, selectedEngine } = params;
+  const { totalHistoryCount, selectedNewGameRole, selectedEngine: _selectedEngine } = params;
 
   return `
     <div class="chamber-card" data-testid="library-new-case-card">
@@ -309,19 +309,10 @@ function renderNewCaseCommissionSection(params: {
             : 'Dispatches the Umpire to construct a brand-new factual ledger, dossier, visual exhibits & live witness cast (~3–10 mins) without disturbing your saved briefs.'
         }
       </p>
-      <div class="role-selector-row" role="group" aria-label="Preferred Counsel Role">
+      <div class="role-selector-row" role="group" aria-label="Preferred Counsel Role" style="margin-bottom:0.65rem;">
         <button type="button" class="role-chip ${selectedNewGameRole === 'AUTO' ? 'active' : ''}" data-role-pick="AUTO">Balanced Auto</button>
         <button type="button" class="role-chip ${selectedNewGameRole === 'DEFENCE' ? 'active' : ''}" data-role-pick="DEFENCE">Defence Counsel</button>
         <button type="button" class="role-chip ${selectedNewGameRole === 'PROSECUTION' ? 'active' : ''}" data-role-pick="PROSECUTION">Crown Counsel</button>
-      </div>
-      <div style="margin:0.55rem 0 0.65rem;">
-        <div style="font-family:var(--font-mono);font-size:0.72rem;color:var(--text-muted);margin-bottom:0.3rem;">
-          LIVE VOICE &amp; REASONING ENGINE
-        </div>
-        <div class="role-selector-row" role="group" aria-label="Live Voice and Reasoning Engine">
-          <button type="button" class="role-chip ${selectedEngine === 'FISH_CLAUDE' ? 'active' : ''}" data-engine-pick="FISH_CLAUDE">Fish Live 3 + Claude</button>
-          <button type="button" class="role-chip ${selectedEngine === 'OPENAI_LIVE' ? 'active' : ''}" data-engine-pick="OPENAI_LIVE">OpenAI GPT-Live-1.1</button>
-        </div>
       </div>
       <button id="btn-new-game" class="btn btn-brass btn-block" type="button">
         New Game — Dispatch Umpire Compiler

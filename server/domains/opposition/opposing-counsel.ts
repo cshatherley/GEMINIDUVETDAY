@@ -6,11 +6,9 @@
  * ZERO access to `CanonicalTruthPrivate`, `PlayerNotebook`, or Referee hints!
  */
 
-import OpenAI from 'openai';
 import {
   getJudicialFormsOfAddress,
   isStructurallyCompleteProse,
-  mergeContinuationWithoutDuplication,
   sanitizeBenchFormsOfAddress,
   stripAllStageDirections,
 } from '../../../src/shared/completion-utils.js';
@@ -20,18 +18,21 @@ import type {
   EvidenceItemPublic,
   VoiceReasoningEngine,
 } from '../../../src/shared/types.js';
+import { resolveCaseThinkingProvider } from '../../config.js';
 import {
-  SERVER_CONFIG,
-  getProviderKey,
-  resolveVoiceReasoningEngine,
-} from '../../config.js';
-import { recordProviderUsage } from '../../security/session-auth.js';
+  CaseProviderUnavailableError,
+  DailySpendLimitExceededError,
+} from '../../security/session-auth.js';
 import { buildOpposingCounselProjection } from '../projections/case-projections.js';
 import type { OpposingCounselPrivateBrief } from '../truth-vault/schema.js';
 import {
   callClaudeNonJudgeJson,
   callClaudeNonJudgeText,
 } from '../voice/claude-nonjudge-client.js';
+import {
+  callGptNonJudgeJson,
+  callGptNonJudgeText,
+} from '../voice/gpt-nonjudge-client.js';
 
 function cleanAdvocacySpeech(raw: string, presidingJudgeName: string): string {
   return sanitizeBenchFormsOfAddress(stripAllStageDirections(raw), presidingJudgeName);
@@ -83,86 +84,13 @@ export function buildTailoredExhibitFoundation(params: {
   return `${addr.directVocative}, ${sideLabel} tenders ${params.doc.evidenceId} ("${params.doc.title}"${dateClause}), ${authBasis}, ${purpose} under Assize Code § 3.`;
 }
 
-async function completeOpenAiProseWithRecovery(params: {
-  caseId: string;
-  operation: string;
-  systemPrompt: string;
-  userPrompt: string;
-  maxTokens: number;
-  temperature?: number;
-}): Promise<string | null> {
-  const apiKey = getProviderKey('OPENAI_API_KEY');
-  if (!apiKey) return null;
-
-  const client = new OpenAI({ apiKey, timeout: 60_000 });
-  const startMs = Date.now();
-  const resp = await client.chat.completions.create({
-    model: SERVER_CONFIG.models.opposingCounselModel,
-    temperature: params.temperature ?? 0.6,
-    max_completion_tokens: params.maxTokens,
-    messages: [
-      { role: 'system', content: params.systemPrompt },
-      { role: 'user', content: params.userPrompt },
-    ],
-  });
-
-  let accumulated = stripAllStageDirections(resp.choices[0]?.message?.content?.trim() || '');
-  let finishReason = resp.choices[0]?.finish_reason;
-  let totalIn = resp.usage?.prompt_tokens ?? 0;
-  let totalOut = resp.usage?.completion_tokens ?? 0;
-
-  if (
-    accumulated &&
-    (finishReason === 'length' || !isStructurallyCompleteProse(accumulated))
-  ) {
-    try {
-      const tailAnchor = accumulated.slice(-260);
-      const cont = await client.chat.completions.create({
-        model: SERVER_CONFIG.models.opposingCounselModel,
-        temperature: 0.4,
-        max_completion_tokens: 900,
-        messages: [
-          { role: 'system', content: params.systemPrompt },
-          { role: 'user', content: params.userPrompt },
-          { role: 'assistant', content: accumulated },
-          {
-            role: 'user',
-            content: `Your speech stopped early right at: "${tailAnchor}". Output ONLY the remaining continuation from that exact cut-off point (completing any cut-off word) to a natural concluding sentence. Do NOT repeat earlier paragraphs.`,
-          },
-        ],
-      });
-      const delta = stripAllStageDirections(cont.choices[0]?.message?.content?.trim() || '');
-      totalIn += cont.usage?.prompt_tokens ?? 0;
-      totalOut += cont.usage?.completion_tokens ?? 0;
-      finishReason = cont.choices[0]?.finish_reason;
-      if (delta) {
-        accumulated = mergeContinuationWithoutDuplication(accumulated, delta);
-      }
-    } catch {
-      // Preserve primary speech text if continuation recovery fails
-    }
-  }
-
-  await recordProviderUsage({
-    caseId: params.caseId,
-    provider: 'openai',
-    operation: params.operation,
-    model: SERVER_CONFIG.models.opposingCounselModel,
-    inputTokens: totalIn,
-    outputTokens: totalOut,
-    estimatedCostUsd: Number(((totalIn * 2.5 + totalOut * 10) / 1_000_000).toFixed(6)),
-    latencyMs: Date.now() - startMs,
-  });
-
-  return accumulated || null;
-}
-
 export async function generateOpposingOpeningAddress(
   casePublic: CasePublic,
   brief: OpposingCounselPrivateBrief,
-  engine?: VoiceReasoningEngine | string | null
+  _engine?: VoiceReasoningEngine | string | null
 ): Promise<string> {
   const proj = buildOpposingCounselProjection(casePublic, brief);
+  const caseProvider = resolveCaseThinkingProvider(casePublic);
   const addr = getJudicialFormsOfAddress(proj.presidingJudgeName);
   const sysPrompt = [
     `You are ${brief.fullName}, ${proj.opposingRole} Counsel in the High Court of Assize of New Albion (${brief.advocacyStyle}).`,
@@ -170,30 +98,26 @@ export async function generateOpposingOpeningAddress(
     `Deliver a crisp, persuasive 5-7 sentence spoken Opening Address based ONLY on the exhibits you actually intend and are able to adduce in court and your case theory. Never invent unlisted documents or cite private interviews not in your bundle. Output ONLY your spoken words (no asterisks or stage directions) and end with a complete concluding sentence.`,
   ].join('\n');
 
-  if (
-    resolveVoiceReasoningEngine(engine) === 'FISH_CLAUDE' &&
-    getProviderKey('ANTHROPIC_API_KEY')
-  ) {
-    const out = await callClaudeNonJudgeText({
-      caseId: casePublic.caseId,
-      operation: 'opposing_opening_address',
-      systemPrompt: sysPrompt,
-      userPrompt: JSON.stringify(proj),
-      maxTokens: 1400,
-    });
-    if (out) return cleanAdvocacySpeech(out, proj.presidingJudgeName);
-  }
+  const out =
+    caseProvider === 'GPT'
+      ? await callGptNonJudgeText({
+          caseId: casePublic.caseId,
+          operation: 'opposing_opening_address',
+          tier: 'STRONG',
+          systemPrompt: sysPrompt,
+          userPrompt: JSON.stringify(proj),
+          maxTokens: 1400,
+        })
+      : await callClaudeNonJudgeText({
+          caseId: casePublic.caseId,
+          operation: 'opposing_opening_address',
+          systemPrompt: sysPrompt,
+          userPrompt: JSON.stringify(proj),
+          maxTokens: 1400,
+        });
 
-  const openAiOut = await completeOpenAiProseWithRecovery({
-    caseId: casePublic.caseId,
-    operation: 'opposing_opening_address',
-    systemPrompt: sysPrompt,
-    userPrompt: JSON.stringify(proj),
-    maxTokens: 1400,
-    temperature: 0.65,
-  });
-  if (openAiOut) {
-    return cleanAdvocacySpeech(openAiOut, proj.presidingJudgeName);
+  if (out) {
+    return cleanAdvocacySpeech(out, proj.presidingJudgeName);
   }
 
   return cleanAdvocacySpeech(
@@ -389,81 +313,61 @@ export async function generateOpposingExaminationAction(params: {
     };
   };
 
-  if (
-    resolveVoiceReasoningEngine(params.engine) === 'FISH_CLAUDE' &&
-    getProviderKey('ANTHROPIC_API_KEY')
-  ) {
-    try {
-      const { parsed } = await callClaudeNonJudgeJson<{
-        spokenQuestion?: string;
-        putExhibitIdToWitness?: string | null;
-        tenderEvidenceId?: string | null;
-        tenderFoundation?: string;
-        concludePhase?: boolean;
-      }>({
-        caseId: params.casePublic.caseId,
-        operation: 'opposing_examination_turn',
-        tier: 'FAST',
-        systemPrompt: sysPrompt,
-        userPrompt: JSON.stringify(proj),
-        maxTokens: 650,
-      });
-      return finalizeParsed(parsed);
-    } catch {
-      // fall through
-    }
-  }
+  const caseProvider = resolveCaseThinkingProvider(params.casePublic);
+  const { parsed } =
+    caseProvider === 'GPT'
+      ? await callGptNonJudgeJson<{
+          spokenQuestion?: string;
+          putExhibitIdToWitness?: string | null;
+          tenderEvidenceId?: string | null;
+          tenderFoundation?: string | null;
+          concludePhase?: boolean;
+        }>({
+          caseId: params.casePublic.caseId,
+          operation: 'opposing_examination_turn',
+          tier: 'FAST',
+          systemPrompt: sysPrompt,
+          userPrompt: JSON.stringify(proj),
+          maxTokens: 650,
+          schemaName: 'opposing_exam_turn',
+          jsonSchema: {
+            type: 'object',
+            properties: {
+              spokenQuestion: { type: 'string' },
+              putExhibitIdToWitness: { type: ['string', 'null'] },
+              tenderEvidenceId: { type: ['string', 'null'] },
+              tenderFoundation: { type: ['string', 'null'] },
+              concludePhase: { type: 'boolean' },
+            },
+            required: [
+              'spokenQuestion',
+              'putExhibitIdToWitness',
+              'tenderEvidenceId',
+              'tenderFoundation',
+              'concludePhase',
+            ],
+            additionalProperties: false,
+          },
+        })
+      : await callClaudeNonJudgeJson<{
+          spokenQuestion?: string;
+          putExhibitIdToWitness?: string | null;
+          tenderEvidenceId?: string | null;
+          tenderFoundation?: string | null;
+          concludePhase?: boolean;
+        }>({
+          caseId: params.casePublic.caseId,
+          operation: 'opposing_examination_turn',
+          tier: 'FAST',
+          systemPrompt: sysPrompt,
+          userPrompt: JSON.stringify(proj),
+          maxTokens: 650,
+        });
 
-  const apiKey = getProviderKey('OPENAI_API_KEY');
-  if (!apiKey) {
-    if (params.mode === 'RE_EXAMINATION') {
-      return { spokenQuestion: `No re-examination, ${honorific}.`, concludePhase: true };
-    }
-    return finalizeParsed({
-      spokenQuestion:
-        params.mode === 'CROSS'
-          ? `${params.activeWitnessName}, looking squarely at the disclosed timeline, how do you reconcile your present testimony with the contemporaneous records?`
-          : `${params.activeWitnessName}, please tell ${honorific} in your own words what you observed on ${params.casePublic.incidentDate}.`,
-      tenderEvidenceId: suggestedTenderDoc?.evidenceId ?? null,
-    });
-  }
-
-  const client = new OpenAI({ apiKey, timeout: 40_000 });
-  const startMs = Date.now();
-  const resp = await client.chat.completions.create({
-    model: SERVER_CONFIG.models.opposingCounselModel,
-    response_format: { type: 'json_object' },
-    temperature: 0.55,
-    max_completion_tokens: 650,
-    messages: [
-      { role: 'system', content: sysPrompt },
-      { role: 'user', content: JSON.stringify(proj) },
-    ],
+  return finalizeParsed({
+    ...parsed,
+    tenderFoundation: parsed.tenderFoundation ?? undefined,
   });
-
-  await recordProviderUsage({
-    caseId: params.casePublic.caseId,
-    provider: 'openai',
-    operation: 'opposing_examination_turn',
-    model: SERVER_CONFIG.models.opposingCounselModel,
-    inputTokens: resp.usage?.prompt_tokens ?? 0,
-    outputTokens: resp.usage?.completion_tokens ?? 0,
-    estimatedCostUsd: 0.003,
-    latencyMs: Date.now() - startMs,
-  });
-
-  try {
-    const parsed = JSON.parse(resp.choices[0]?.message?.content || '{}') as {
-      spokenQuestion?: string;
-      putExhibitIdToWitness?: string | null;
-      tenderEvidenceId?: string | null;
-      tenderFoundation?: string;
-      concludePhase?: boolean;
-    };
-    return finalizeParsed(parsed);
-  } catch {
-    return finalizeParsed({});
-  }
 }
 
 /**
@@ -1361,34 +1265,44 @@ export async function generateOpposingClosingSpeech(
 
   const userPayload = JSON.stringify(strictClosingPayload);
 
+  const caseProvider = resolveCaseThinkingProvider(casePublic);
   const generateDraft = async (extraInstruction?: string): Promise<string | null> => {
     const effectiveSys = extraInstruction
       ? `${sysPrompt}\n\nMANDATORY CORRECTION ON REWRITE:\n${extraInstruction}`
       : sysPrompt;
 
-    if (
-      resolveVoiceReasoningEngine(engine) === 'FISH_CLAUDE' &&
-      getProviderKey('ANTHROPIC_API_KEY')
-    ) {
-      const out = await callClaudeNonJudgeText({
-        caseId: casePublic.caseId,
-        operation: extraInstruction ? 'opposing_closing_speech_repair' : 'opposing_closing_speech',
-        systemPrompt: effectiveSys,
-        userPrompt: userPayload,
-        maxTokens: 2400,
-      });
-      if (out) return cleanAdvocacySpeech(out, proj.presidingJudgeName);
+    try {
+      const out =
+        caseProvider === 'GPT'
+          ? await callGptNonJudgeText({
+              caseId: casePublic.caseId,
+              operation: extraInstruction
+                ? 'opposing_closing_speech_repair'
+                : 'opposing_closing_speech',
+              tier: 'STRONG',
+              systemPrompt: effectiveSys,
+              userPrompt: userPayload,
+              maxTokens: 2400,
+            })
+          : await callClaudeNonJudgeText({
+              caseId: casePublic.caseId,
+              operation: extraInstruction
+                ? 'opposing_closing_speech_repair'
+                : 'opposing_closing_speech',
+              systemPrompt: effectiveSys,
+              userPrompt: userPayload,
+              maxTokens: 2400,
+            });
+      return out ? cleanAdvocacySpeech(out, proj.presidingJudgeName) : null;
+    } catch (err) {
+      if (
+        err instanceof CaseProviderUnavailableError ||
+        err instanceof DailySpendLimitExceededError
+      ) {
+        throw err;
+      }
+      return null;
     }
-
-    const openAiOut = await completeOpenAiProseWithRecovery({
-      caseId: casePublic.caseId,
-      operation: extraInstruction ? 'opposing_closing_speech_repair' : 'opposing_closing_speech',
-      systemPrompt: effectiveSys,
-      userPrompt: userPayload,
-      maxTokens: 2400,
-      temperature: 0.5,
-    });
-    return openAiOut ? cleanAdvocacySpeech(openAiOut, proj.presidingJudgeName) : null;
   };
 
   let currentDraft = await generateDraft();
@@ -1406,6 +1320,6 @@ export async function generateOpposingClosingSpeech(
     return currentDraft;
   }
 
-  // Review Point 5: Rewrites still failed validation (or provider unavailable) — return deterministic safe closing built strictly from admitted evidence!
+  // Review Point 5: Rewrites still failed validation — return deterministic safe closing built strictly from admitted evidence!
   return buildSafeAdmittedOnlyFallbackClosing(casePublic, proj);
 }
