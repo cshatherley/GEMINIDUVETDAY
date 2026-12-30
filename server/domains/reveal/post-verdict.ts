@@ -39,12 +39,72 @@ function scoreToHonorificGrade(
   return 'FLAWED RECORD CRAFT';
 }
 
+const TACTICAL_WITHHOLDING_CUE_REGEX =
+  /\b(?:hold(?:ing)?\s+back|withhold(?:ing)?|do\s+not\s+(?:tender|admit|call|use)|don't\s+(?:tender|admit|call|use)|skip(?:ping)?|avoid(?:ing)?|risky|backfire|trap|dangerous|ammunition|cross-?exam|tactical|leave\s+(?:it\s+)?out|keep\s+(?:it\s+)?off|not\s+needed)\b/i;
+
+function detectTacticalWithholdingFromNotesAndInterviews(
+  casePublic: CasePublic,
+  evidenceId: string,
+  title: string
+): string | null {
+  const idLower = evidenceId.toLowerCase();
+  const titleWords = title
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !['witness', 'statement', 'report', 'record', 'document'].includes(w));
+
+  const mentionsExhibit = (text: string): boolean => {
+    const lower = text.toLowerCase();
+    if (lower.includes(idLower)) return true;
+    return titleWords.length >= 2 && titleWords.slice(0, 2).every((w) => lower.includes(w));
+  };
+
+  for (const ann of casePublic.notebook.annotations || []) {
+    if (
+      (ann.evidenceId === evidenceId || mentionsExhibit(ann.noteText)) &&
+      TACTICAL_WITHHOLDING_CUE_REGEX.test(ann.noteText)
+    ) {
+      return `Your pinned note on ${evidenceId} recorded a tactical reason to hold it back ("${ann.noteText.slice(0, 90)}").`;
+    }
+  }
+
+  for (const noteBlock of [
+    casePublic.notebook.caseTheorySummary || '',
+    casePublic.notebook.closingPrepNotes || '',
+    ...(casePublic.notebook.liveWitnessNotes || []).map((n) => n.text),
+    ...Object.values(casePublic.notebook.witnessFreeformScratchpad || {}),
+    ...(casePublic.notebook.witnessQuestions || []).map((q) => q.questionText),
+  ]) {
+    if (noteBlock && mentionsExhibit(noteBlock) && TACTICAL_WITHHOLDING_CUE_REGEX.test(noteBlock)) {
+      return `Your preparation notes expressly noted a tactical reason not to put ${evidenceId} before the Court.`;
+    }
+  }
+
+  for (const iv of casePublic.interviews || []) {
+    const discussedInInterview = (iv.utterances || []).some(
+      (u) =>
+        u.speakerRole === 'PLAYER_COUNSEL' &&
+        ((u.referencedEvidenceIds || []).includes(evidenceId) || mentionsExhibit(u.text))
+    );
+    if (discussedInInterview) {
+      const hasTacticalCue = (iv.utterances || []).some(
+        (u) => u.speakerRole === 'PLAYER_COUNSEL' && TACTICAL_WITHHOLDING_CUE_REGEX.test(u.text)
+      );
+      if (hasTacticalCue) {
+        return `You tested ${evidenceId} during pre-trial interview with ${iv.characterName} and elected not to place it on the Court Record.`;
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * B25: Fair 4-Group Classification for unused / unadmitted evidence:
- * 1. HELD_BACK_ON_PURPOSE — double-edged, opposing-side, or red-herring items read & intentionally withheld (ZERO penalty)
+ * 1. HELD_BACK_ON_PURPOSE — double-edged, opposing-side, red-herring, or player/notes-confirmed tactical holds (ZERO penalty)
  * 2. NOT_NEEDED — incidental Clerk Enquiry items or redundant corroborating context (ZERO penalty)
- * 3. MISSED — unambiguously helpful role-favorable available evidence overlooked or unadmitted
- * 4. NEVER_UNCOVERED — clued MATERIAL hidden items never requested via Clerk Enquiries
+ * 3. MISSED — unambiguously helpful role-favorable available evidence overlooked or confirmed missed
+ * 4. NEVER_UNCOVERED — clued MATERIAL hidden items never requested via Clerk Enquiries (unclued items excluded!)
  */
 export function classifyUnusedEvidenceFourGroups(params: {
   casePublic: CasePublic;
@@ -57,6 +117,8 @@ export function classifyUnusedEvidenceFourGroups(params: {
   const admittedSet = new Set(
     casePublic.dossier.filter((d) => d.exhibitStatus === 'ADMITTED').map((d) => d.evidenceId)
   );
+  const excludedFactIds = new Set(hiddenVault?.uncluedFactIdsExcluded || []);
+  const clarifications = casePublic.tacticalWithholdingClarifications || {};
   const linkById = new Map(truth.evidenceTruthLinks.map((l) => [l.evidenceId, l]));
   const entries: UnusedEvidenceClassificationEntry[] = [];
 
@@ -110,21 +172,71 @@ export function classifyUnusedEvidenceFourGroups(params: {
         penalized: false,
       });
     } else if (link.trueRole === primaryFavorableRole || link.trueRole === 'AMBIGUOUS_DUAL_USE') {
-      entries.push({
-        itemId: doc.evidenceId,
-        title: doc.title,
-        group: 'MISSED',
-        reason: wasRead
-          ? `Helpful ${casePublic.playerRole.toLowerCase()} exhibit read in Chambers but never admitted into the Court Record: ${cleanProse(link.hiddenExplanation)}`
-          : `Helpful ${casePublic.playerRole.toLowerCase()} exhibit left unread in your file: ${cleanProse(link.hiddenExplanation)}`,
-        penalized: true,
-      });
+      if (wasRead) {
+        const playerChoice = clarifications[doc.evidenceId];
+        if (playerChoice === 'HELD_BACK_ON_PURPOSE') {
+          entries.push({
+            itemId: doc.evidenceId,
+            title: doc.title,
+            group: 'HELD_BACK_ON_PURPOSE',
+            reason: `You confirmed you deliberately held ${doc.evidenceId} back on tactical grounds. Zero penalty.`,
+            penalized: false,
+          });
+          continue;
+        }
+        if (playerChoice === 'MISSED') {
+          entries.push({
+            itemId: doc.evidenceId,
+            title: doc.title,
+            group: 'MISSED',
+            reason: `Helpful ${casePublic.playerRole.toLowerCase()} exhibit read in Chambers and confirmed missed during trial: ${cleanProse(link.hiddenExplanation)}`,
+            penalized: true,
+          });
+          continue;
+        }
+        const notesOrInterviewReason = detectTacticalWithholdingFromNotesAndInterviews(
+          casePublic,
+          doc.evidenceId,
+          doc.title
+        );
+        if (notesOrInterviewReason) {
+          entries.push({
+            itemId: doc.evidenceId,
+            title: doc.title,
+            group: 'HELD_BACK_ON_PURPOSE',
+            reason: `${notesOrInterviewReason} Zero penalty.`,
+            penalized: false,
+          });
+          continue;
+        }
+        // Review Item 11: Read but unused helpful exhibit with no clear cue in notes/interviews —
+        // ask the player before penalizing as MISSED!
+        entries.push({
+          itemId: doc.evidenceId,
+          title: doc.title,
+          group: 'HELD_BACK_ON_PURPOSE',
+          reason: `Read in Chambers but not tendered in court. Confirm below whether you held ${doc.evidenceId} back on purpose or missed it.`,
+          penalized: false,
+          needsPlayerClarification: true,
+        });
+      } else {
+        entries.push({
+          itemId: doc.evidenceId,
+          title: doc.title,
+          group: 'MISSED',
+          reason: `Helpful ${casePublic.playerRole.toLowerCase()} exhibit left unread in your file: ${cleanProse(link.hiddenExplanation)}`,
+          penalized: true,
+        });
+      }
     }
   }
 
   // Group 4: Clued MATERIAL hidden items never requested via Clerk Enquiries
+  // Review Item 10: Exclude any unclued material items/facts listed in uncluedFactIdsExcluded!
   for (const item of hiddenVault?.items || []) {
     if (item.category !== 'MATERIAL') continue;
+    if (excludedFactIds.has(item.itemId)) continue;
+    if (item.clueLocations.length === 0) continue;
     const uncovered = item.unlockedBySides.includes(casePublic.playerRole);
     if (!uncovered) {
       const clueLoc =
@@ -159,8 +271,8 @@ export function computeLegalPerformanceScorecard(params: {
   const excludedSet = new Set(
     casePublic.dossier.filter((d) => d.exhibitStatus === 'EXCLUDED').map((d) => d.evidenceId)
   );
+  const excludedFactIds = new Set(hiddenVault?.uncluedFactIdsExcluded || []);
 
-  const linkById = new Map(truth.evidenceTruthLinks.map((l) => [l.evidenceId, l]));
   const unusedClassified = classifyUnusedEvidenceFourGroups({
     casePublic,
     truth,
@@ -168,27 +280,44 @@ export function computeLegalPerformanceScorecard(params: {
     cleanProse,
   });
   const heldBackOnPurposeIds = new Set(
-    unusedClassified.filter((e) => e.group === 'HELD_BACK_ON_PURPOSE').map((e) => e.itemId)
+    unusedClassified
+      .filter((e) => e.group === 'HELD_BACK_ON_PURPOSE')
+      .map((e) => e.itemId)
   );
 
-  // Core truth-bearing items (independent of side)
+  // Review Item 10: Exclude any evidence link whose linked canonical facts are exclusively in uncluedFactIdsExcluded
+  const isEvidenceExcludedForFairness = (evidenceId: string): boolean => {
+    if (excludedFactIds.size === 0) return false;
+    if (excludedFactIds.has(evidenceId)) return true;
+    const supportingFacts = truth.canonicalFacts.filter((f) =>
+      f.supportingEvidenceIds.includes(evidenceId)
+    );
+    return (
+      supportingFacts.length > 0 &&
+      supportingFacts.every((f) => excludedFactIds.has(f.factId))
+    );
+  };
+
+  // Core truth-bearing items (independent of side, excluding unclued fairness exclusions)
   const coreLinks = truth.evidenceTruthLinks.filter(
     (l) =>
-      l.trueRole === 'KEY_INCULPATORY_PROOF' ||
-      l.trueRole === 'KEY_EXCULPATORY_ANCHOR' ||
-      l.trueRole === 'AMBIGUOUS_DUAL_USE'
+      !isEvidenceExcludedForFairness(l.evidenceId) &&
+      (l.trueRole === 'KEY_INCULPATORY_PROOF' ||
+        l.trueRole === 'KEY_EXCULPATORY_ANCHOR' ||
+        l.trueRole === 'AMBIGUOUS_DUAL_USE')
   );
   const coreReadCount = coreLinks.filter((l) => readSet.has(l.evidenceId)).length;
 
-  // B25: Role-favorable core items for evidentiary admission craft.
-  // Double-edged AMBIGUOUS_DUAL_USE exhibits that Counsel READ and intentionally withheld
-  // are classified as HELD_BACK_ON_PURPOSE and NEVER penalized in the denominator!
+  // B25 & Item 11: Role-favorable core items for evidentiary admission craft.
+  // Items classified as HELD_BACK_ON_PURPOSE (including read-but-unused pending player clarification
+  // or confirmed via notes/interviews) are NEVER penalized in the denominator!
   const primaryRole =
     casePublic.playerRole === 'PROSECUTION' ? 'KEY_INCULPATORY_PROOF' : 'KEY_EXCULPATORY_ANCHOR';
   const favorableCoreLinks = truth.evidenceTruthLinks.filter(
     (l) =>
-      l.trueRole === primaryRole ||
-      (l.trueRole === 'AMBIGUOUS_DUAL_USE' && !heldBackOnPurposeIds.has(l.evidenceId))
+      !isEvidenceExcludedForFairness(l.evidenceId) &&
+      !heldBackOnPurposeIds.has(l.evidenceId) &&
+      (l.trueRole === primaryRole || l.trueRole === 'AMBIGUOUS_DUAL_USE')
   );
   const targetAdmissionPool =
     favorableCoreLinks.length > 0
@@ -226,7 +355,14 @@ export function computeLegalPerformanceScorecard(params: {
   ) {
     notebookPts += 2;
   }
-  const dim1Earned = clampPoints(coreReadPts + breadthReadPts + notebookPts, 20);
+  // Review Item 11: Credit sensible lines of investigative inquiry via Clerk Enquiries
+  // even when a reasonable enquiry turns out to be incidental or unavailable!
+  const sensibleClerkEnquiries = (casePublic.clerkRequests || []).filter(
+    (r) => r.playerReason && r.playerReason.trim().length >= 12
+  );
+  const inquiryBonusPts =
+    sensibleClerkEnquiries.length >= 2 ? 2 : sensibleClerkEnquiries.length === 1 ? 1 : 0;
+  const dim1Earned = clampPoints(coreReadPts + breadthReadPts + notebookPts + inquiryBonusPts, 20);
 
   // -------------------------------------------------------------------------
   // Dimension 2: Evidentiary Record & Foundation Craft (0..25)
@@ -476,6 +612,11 @@ export function computeLegalPerformanceScorecard(params: {
       `Thorough Chambers preparation: you inspected every core probative exhibit in the disclosure bundle (${coreLinks.map((l) => l.evidenceId).join(', ')}).`
     );
   }
+  if (sensibleClerkEnquiries.length > 0) {
+    whatPlayerDidWell.push(
+      `Pursued ${sensibleClerkEnquiries.length} sensible investigative line(s) of enquiry through the Clerk (${sensibleClerkEnquiries.map((r) => r.requestedLabel).slice(0, 3).join(', ')}), credited regardless of whether each record proved decisive.`
+    );
+  }
   const admittedFavorableIds = targetAdmissionPool
     .filter((l) => admittedSet.has(l.evidenceId))
     .map((l) => l.evidenceId);
@@ -553,10 +694,10 @@ export function computeLegalPerformanceScorecard(params: {
     );
   }
 
-  // Missed Evidence
+  // Missed Evidence (excluding intentionally withheld / pending-clarification exhibits)
   const missedEvidence: LegalPerformanceScorecard['missedEvidence'] = [];
   for (const link of coreLinks) {
-    if (!admittedSet.has(link.evidenceId)) {
+    if (!admittedSet.has(link.evidenceId) && !heldBackOnPurposeIds.has(link.evidenceId)) {
       const doc = casePublic.dossier.find((d) => d.evidenceId === link.evidenceId);
       const statusAtClose: LegalPerformanceScorecard['missedEvidence'][number]['statusAtClose'] =
         excludedSet.has(link.evidenceId)
@@ -574,9 +715,10 @@ export function computeLegalPerformanceScorecard(params: {
     }
   }
 
-  // Missed Contradictions
+  // Missed Contradictions (Review Item 10: exclude uncluedFactIdsExcluded!)
   const missedContradictions: LegalPerformanceScorecard['missedContradictions'] = [];
   for (const fact of truth.canonicalFacts) {
+    if (excludedFactIds.has(fact.factId)) continue;
     if (fact.misleadingApparentInference) {
       const anySupportingAdmitted = fact.supportingEvidenceIds.some((eid) => admittedSet.has(eid));
       if (!anySupportingAdmitted) {
@@ -678,14 +820,22 @@ export function createPostVerdictRevealService(
   });
 
   return {
-    async unsealAndCompareTruth(casePublic: CasePublic): Promise<PostVerdictRevealPublic> {
+    async unsealAndCompareTruth(
+      casePublic: CasePublic,
+      opts?: { forceRecompute?: boolean }
+    ): Promise<PostVerdictRevealPublic> {
       // HARD GATE: Throws SecurityIsolationViolationError if verdict is not committed & locked!
       const { truth, lockedVerdict } = await truthVault.readTruthAfterVerdictLock(
         casePublic.caseId
       );
 
       const cached = await revealRepo.get(casePublic.caseId);
-      if (cached && cached.performanceScorecard && cached.verdictJustificationBreakdown) {
+      if (
+        !opts?.forceRecompute &&
+        cached &&
+        cached.performanceScorecard &&
+        cached.verdictJustificationBreakdown
+      ) {
         return cached;
       }
 
@@ -1025,6 +1175,13 @@ export function createPostVerdictRevealService(
             clueLocations: it.clueLocations.map((c) => `${c.sourceId}: "${c.clueExcerpt}"`),
           })),
         unusedEvidenceByGroup,
+        ambiguousReadUnusedEvidence: unusedEvidenceByGroup
+          .filter((e) => e.needsPlayerClarification)
+          .map((e) => ({
+            evidenceId: e.itemId,
+            title: e.title,
+            reasonPrompt: `You read ${e.itemId} ("${e.title}") in Chambers but did not tender it in court. Did you hold it back on purpose, or did you miss it?`,
+          })),
       };
 
       const reveal: PostVerdictRevealPublic = {

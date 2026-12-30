@@ -2745,6 +2745,41 @@ export async function createAppServer(_overrides?: unknown) {
     }
   });
 
+  // Review Item 11: Record player's clarification on read-but-unused helpful exhibits
+  // ("Did you hold this back on purpose, or did you miss it?") and recompute the scorecard cleanly.
+  app.post('/api/cases/:caseId/scoring-clarifications', async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          clarifications: z.record(z.string(), z.enum(['HELD_BACK_ON_PURPOSE', 'MISSED'])),
+        })
+        .parse(req.body);
+      const updated = await defaultCourtEngine.casesRepo.transact(req.params.caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
+        if (curr.currentStage !== 'VERDICT_LOCKED' && curr.currentStage !== 'POST_TRIAL_REVEAL') {
+          throw new LegalRuleError(
+            'VERDICT_NOT_LOCKED',
+            'Scoring clarifications can only be submitted after the verdict is locked.'
+          );
+        }
+        const merged = {
+          ...(curr.tacticalWithholdingClarifications || {}),
+          ...body.clarifications,
+        };
+        const nextCase: CasePublic = {
+          ...curr,
+          tacticalWithholdingClarifications: merged,
+          updatedAt: new Date().toISOString(),
+        };
+        return { next: nextCase, result: nextCase };
+      });
+      const reveal = await revealService.unsealAndCompareTruth(updated, { forceRecompute: true });
+      res.json({ reveal, caseData: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Talking Avatar WebRTC Signaling Route (`LiveAvatarView` -> `liveAvatar.handleView`)
   app.post('/api/avatar/:voiceSessionId', async (req, res) => {
     const avatar = getActiveAvatarForWebRtc(req.params.voiceSessionId);

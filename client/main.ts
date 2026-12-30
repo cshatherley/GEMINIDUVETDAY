@@ -6917,7 +6917,7 @@ function bindDomEvents(): void {
   const btnPostNew = document.getElementById('btn-postgame-new-case');
   if (btnPostNew) {
     btnPostNew.onclick = async () => {
-      state.loadingMessage = 'Dispatching Umpire for Next Case…';
+      state.loadingMessage = 'Preparing Next Case Brief…';
       render();
       try {
         const job = await apiClient.startNewGame({ forceGuidedTutorial: false });
@@ -6935,6 +6935,29 @@ function bindDomEvents(): void {
       }
     };
   }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-clarify-evidence]').forEach((btn) => {
+    btn.onclick = async () => {
+      const evidenceId = btn.dataset.clarifyEvidence;
+      const choice = btn.dataset.clarifyChoice as 'HELD_BACK_ON_PURPOSE' | 'MISSED' | undefined;
+      if (!evidenceId || !choice) return;
+      btn.disabled = true;
+      try {
+        const r = await apiClient.submitScoringClarifications(c.caseId, { [evidenceId]: choice });
+        state.currentCase = r.caseData;
+        state.postVerdictReveal = r.reveal;
+        showToast(
+          choice === 'HELD_BACK_ON_PURPOSE'
+            ? `${evidenceId} recorded as held back on purpose (no penalty). Score updated.`
+            : `${evidenceId} recorded as missed. Score updated.`
+        );
+        render();
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err instanceof Error ? err.message : 'Could not update clarification', 'WARN');
+      }
+    };
+  });
 
   // Referee Consultations & Procedural Help
   const btnTutOpt = document.getElementById('btn-toggle-tutorial-opt');

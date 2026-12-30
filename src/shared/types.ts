@@ -421,6 +421,7 @@ export interface UnusedEvidenceClassificationEntry {
   reason: string;
   clueLocation?: string;
   penalized: boolean;
+  needsPlayerClarification?: boolean;
 }
 
 export interface HiddenEvidenceDebriefPublic {
@@ -450,6 +451,11 @@ export interface HiddenEvidenceDebriefPublic {
     clueLocations: string[];
   }>;
   unusedEvidenceByGroup: UnusedEvidenceClassificationEntry[];
+  ambiguousReadUnusedEvidence?: Array<{
+    evidenceId: string;
+    title: string;
+    reasonPrompt: string;
+  }>;
 }
 
 export interface PostVerdictRevealPublic {
@@ -576,6 +582,7 @@ export interface CasePublic {
   requestsUsed?: number;
   investigativeLeads?: InvestigativeLeadPublic[];
   clerkRequests?: ClerkRequestRecordPublic[];
+  tacticalWithholdingClarifications?: Record<string, 'HELD_BACK_ON_PURPOSE' | 'MISSED'>;
   truthHashCommitment: string; // Public cryptographic commitment proving truth was frozen pre-game!
   currentStage: ProceduralStage;
   activeWitnessId: string | null;

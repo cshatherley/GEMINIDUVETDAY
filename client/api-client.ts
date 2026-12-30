@@ -723,4 +723,17 @@ export const apiClient = {
       caseData: CasePublic;
     }>(`/api/cases/${encodeURIComponent(caseId)}/reveal`);
   },
+
+  submitScoringClarifications(
+    caseId: string,
+    clarifications: Record<string, 'HELD_BACK_ON_PURPOSE' | 'MISSED'>
+  ) {
+    return requestJson<{
+      reveal: PostVerdictRevealPublic;
+      caseData: CasePublic;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/scoring-clarifications`, {
+      method: 'POST',
+      body: JSON.stringify({ clarifications }),
+    });
+  },
 };
