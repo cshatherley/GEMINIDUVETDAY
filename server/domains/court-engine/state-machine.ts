@@ -1573,6 +1573,7 @@ export function createCourtEngine(baseDir?: string) {
 
         const isAdvocacyMonologue =
           utt.isAdvocacyOnly &&
+          !utt.isPointOfOrder &&
           (utt.stage === 'TRIAL_OPENING' || utt.stage === 'TRIAL_CLOSING');
 
         const opponentHasRepliedAfter =
@@ -1582,6 +1583,7 @@ export function createCourtEngine(baseDir?: string) {
               u.stage === utt.stage &&
               u.speakerRole === 'OPPOSING_COUNSEL' &&
               u.isAdvocacyOnly &&
+              !u.isPointOfOrder &&
               !u.struckFromRecord &&
               u.sequenceNumber > utt.sequenceNumber
           );
@@ -1639,7 +1641,7 @@ export function createCourtEngine(baseDir?: string) {
         utt.rawSubmittedText = rawTrimmed;
         utt.sttCorrected = true;
 
-        if (utt.stage === 'TRIAL_CLOSING' && utt.isAdvocacyOnly) {
+        if (utt.stage === 'TRIAL_CLOSING' && utt.isAdvocacyOnly && !utt.isPointOfOrder) {
           curr.playerClosingTranscript = utt.text;
           curr.rawPlayerClosingSubmitted = rawTrimmed;
         }

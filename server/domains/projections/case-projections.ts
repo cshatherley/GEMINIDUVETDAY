@@ -143,6 +143,7 @@ export function buildCourtRecordProjection(casePublic: CasePublic): CourtRecordP
   for (const u of casePublic.courtTranscript) {
     if (
       u.isAdvocacyOnly &&
+      !u.isPointOfOrder &&
       !u.struckFromRecord &&
       (u.stage === 'TRIAL_OPENING' || u.stage === 'TRIAL_CLOSING') &&
       (u.speakerRole === 'PLAYER_COUNSEL' || u.speakerRole === 'OPPOSING_COUNSEL')
@@ -273,6 +274,7 @@ export function verifyClosedCourtRecordBeforeDeliberation(params: {
         u.stage === 'TRIAL_CLOSING' &&
         u.speakerRole === 'PLAYER_COUNSEL' &&
         u.isAdvocacyOnly &&
+        !u.isPointOfOrder &&
         !u.struckFromRecord
     );
   const rawPlayerClosingSource =
@@ -533,7 +535,7 @@ function summarizeEarlierCourtTurns(earlierTurns: TranscriptUtterance[]): string
 
   for (const u of earlierTurns) {
     for (const eid of u.referencedEvidenceIds || []) exhibitsCited.add(eid);
-    if (u.isAdvocacyOnly && u.stage === 'TRIAL_OPENING') {
+    if (u.isAdvocacyOnly && !u.isPointOfOrder && u.stage === 'TRIAL_OPENING') {
       openingLines.push(`[Turn #${u.sequenceNumber}] ${u.speakerName} (Opening): ${u.text.slice(0, 260)}`);
       continue;
     }

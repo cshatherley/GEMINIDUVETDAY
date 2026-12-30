@@ -1051,16 +1051,31 @@ export async function createAppServer(_overrides?: unknown) {
             })
           ).trim();
         }
-      } catch {
-        rulingText = `Ruling on Point of Order: ${counselLabel}’s point of order is noted on the record. Both sides are reminded that only admitted exhibits and sworn testimony form the evidential record, and proceedings shall continue in proper order.`;
+      } catch (err) {
+        res.status(503).json({
+          error: 'JUDGE_RULING_UNAVAILABLE',
+          message:
+            'The Presiding Judge could not deliver a ruling right now. Nothing has been recorded on the court record — please try again.',
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        return;
       }
 
       const cleanRuling = sanitizeBenchFormsOfAddress(
         stripAllStageDirections(rulingText),
         judgeName
       );
+      if (!cleanRuling) {
+        res.status(503).json({
+          error: 'JUDGE_RULING_UNAVAILABLE',
+          message:
+            'The Presiding Judge returned an empty ruling. Nothing has been recorded on the court record — please try again.',
+        });
+        return;
+      }
 
       // Record both Counsel's Point of Order and the Judge's reasoned ruling on the court record
+      // using dedicated `isPointOfOrder: true` flag so speech lookups never confuse them with openings/closings.
       const raised = await defaultCourtEngine.appendCourtUtterance({
         caseId: c.caseId,
         speakerId: 'player_counsel',
@@ -1069,6 +1084,7 @@ export async function createAppServer(_overrides?: unknown) {
         text: `[POINT OF ORDER] ${body.submission.trim()}`,
         referencedEvidenceIds: [],
         isAdvocacyOnly: true,
+        isPointOfOrder: true,
       });
       const ruled = await defaultCourtEngine.appendCourtUtterance({
         caseId: c.caseId,
@@ -1078,6 +1094,7 @@ export async function createAppServer(_overrides?: unknown) {
         text: `[RULING ON POINT OF ORDER] ${cleanRuling}`,
         referencedEvidenceIds: [],
         isAdvocacyOnly: true,
+        isPointOfOrder: true,
       });
 
       const updatedCase = await defaultCourtEngine.casesRepo.transact(c.caseId, (curr) => {
@@ -1145,6 +1162,7 @@ export async function createAppServer(_overrides?: unknown) {
           u.stage === 'TRIAL_CLOSING' &&
           u.speakerRole === 'OPPOSING_COUNSEL' &&
           u.isAdvocacyOnly &&
+          !u.isPointOfOrder &&
           !u.struckFromRecord
       );
     if (!oppTurn?.text?.trim()) {
@@ -2658,7 +2676,11 @@ export async function createAppServer(_overrides?: unknown) {
 
       if (target === 'OPPONENT_OPENING') {
         const oppOpen = c.courtTranscript.find(
-          (u) => u.stage === 'TRIAL_OPENING' && u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly
+          (u) =>
+            u.stage === 'TRIAL_OPENING' &&
+            u.speakerRole === 'OPPOSING_COUNSEL' &&
+            u.isAdvocacyOnly &&
+            !u.isPointOfOrder
         );
         let audioWarning: string | undefined;
         if (oppOpen && !c.opponentOpeningAudioUrl) {

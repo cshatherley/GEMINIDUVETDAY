@@ -358,7 +358,10 @@ export function computeLegalPerformanceScorecard(params: {
       .reverse()
       .find(
         (u) =>
-          u.stage === 'TRIAL_CLOSING' && u.speakerRole === 'PLAYER_COUNSEL' && u.isAdvocacyOnly
+          u.stage === 'TRIAL_CLOSING' &&
+          u.speakerRole === 'PLAYER_COUNSEL' &&
+          u.isAdvocacyOnly &&
+          !u.isPointOfOrder
       )?.text ||
     ''
   ).trim();

@@ -491,18 +491,44 @@ async function callCaseProviderForIncidental(params: {
   });
 }
 
+const GUILT_FISHING_HUNCH_REGEX =
+  /\b(confess(?:ion|ed|ing)?|signed\s+admission|real\s+culprit|true\s+culprit|who\s+(?:really\s+)?did\s+it|guilty\s+party|proof\s+of\s+(?:guilt|innocence)|smoking\s+gun|murder\s+weapon\s+with\s+fingerprints|secret\s+diary\s+admitting)\b/i;
+
+const caseClerkMutexChains = new Map<string, Promise<unknown>>();
+const inFlightClerkByKey = new Map<string, Promise<SubmitClerkEnquiryResult>>();
+
+async function withCaseClerkMutex<T>(caseId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = caseClerkMutexChains.get(caseId) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const nextTail = prev.then(() => gate);
+  caseClerkMutexChains.set(caseId, nextTail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (caseClerkMutexChains.get(caseId) === nextTail) {
+      caseClerkMutexChains.delete(caseId);
+    }
+  }
+}
+
 async function generateAndVerifyIncidentalDocument(params: {
   casePublic: CasePublic;
   vaultItem: HiddenEvidenceVaultItem;
   truth: CanonicalTruthPrivate | null;
   requestedLabel: string;
   actorSide: AdvocateRole;
+  assignedEvidenceId: string;
 }): Promise<EvidenceItemPublic> {
   const siblingDoc = params.vaultItem.siblingEvidenceId
     ? params.casePublic.dossier.find((d) => d.evidenceId === params.vaultItem.siblingEvidenceId)
     : undefined;
 
-  const newEvidenceId = nextClerkEvidenceId(params.casePublic);
+  const newEvidenceId = params.assignedEvidenceId;
   const systemPrompt = [
     'You are the Senior Clerk & Documentary Archivist of the High Court of Assize of New Albion.',
     'Generate a realistic, mundane, 100% consistent INCIDENTAL documentary record in strict JSON.',
@@ -512,13 +538,18 @@ async function generateAndVerifyIncidentalDocument(params: {
     '3. Return ONLY valid JSON with keys: title, category, sourceAttribution, documentDate, provenanceSummary, summary, heading, body.',
   ].join('\n');
 
+  // Item 7: NEVER pass actualCulpritCharacterId or the sealed solution summary to the incidental writer!
+  // Supply only neutral world-consistency facts it must not contradict.
+  const neutralWorldFacts = params.casePublic.cast
+    .filter((m) => m.courtRole !== 'PRESIDING_JUDGE' && m.courtRole !== 'OPPOSING_COUNSEL')
+    .map((m) => `${m.fullName} (${m.titleOrOccupation})`)
+    .join('; ');
+
   const baseUserPrompt = [
     `Case: ${params.casePublic.caseTitle} (${params.casePublic.incidentDate}, ${params.casePublic.locationSummary})`,
+    `Known People in Case World (do not invent confessions or alter roles): ${neutralWorldFacts}`,
     `Requested Record: ${params.vaultItem.canonicalLabel || params.requestedLabel}`,
     params.vaultItem.consistencyNotes ? `Archivist Notes: ${params.vaultItem.consistencyNotes}` : '',
-    params.truth
-      ? `Sealed World Guard (DO NOT CONTRADICT & DO NOT REVEAL): Actual culprit ID=${params.truth.actualCulpritCharacterId}; summary=${params.truth.objectiveSummaryOfWhatReallyHappened.slice(0, 320)}`
-      : '',
     siblingDoc
       ? `SIBLING DOCUMENT TO MATCH (${siblingDoc.evidenceId} — ${siblingDoc.title}):\n${siblingDoc.pages.map((p) => `${p.heading || ''}\n${p.body}`).join('\n')}`
       : '',
@@ -600,18 +631,18 @@ async function generateAndVerifyIncidentalDocument(params: {
       }
     }
 
-    // 2. Separate AI consistency verifier pass (same locked provider)
+    // 2. Separate AI consistency & non-revelation verifier pass (Item 7: FAIL CLOSED!)
     const verifyRaw = await callCaseProviderForIncidental({
       casePublic: params.casePublic,
       systemPrompt:
-        'You are an independent Continuity Verifier. Check whether the drafted INCIDENTAL document contradicts the sealed truth or sibling document, or improperly alters guilt/motives/alibis. Return ONLY JSON: {"consistent": true|false, "reason": "..."}',
+        'You are an independent Continuity & Secrecy Verifier. Check TWO things: (1) Does the drafted INCIDENTAL document contradict the sealed truth or sibling document? (2) Does the draft REVEAL the sealed truth, identify the true culprit, or create evidence of guilt or innocence? Return ONLY strict JSON: {"consistent": true|false, "revealsSealedTruth": true|false, "reason": "..."}',
       userPrompt: [
         `Draft (${candidateDoc.evidenceId} — ${candidateDoc.title}):\n${candidateDoc.pages[0]!.body}`,
         siblingDoc
           ? `Sibling (${siblingDoc.evidenceId}):\n${siblingDoc.pages.map((p) => p.body).join('\n')}`
           : '',
         params.truth
-          ? `Sealed Truth Summary: ${params.truth.objectiveSummaryOfWhatReallyHappened.slice(0, 320)}`
+          ? `Sealed Truth Summary (must NOT be contradicted AND must NOT be revealed): ${params.truth.objectiveSummaryOfWhatReallyHappened.slice(0, 320)}`
           : '',
       ]
         .filter(Boolean)
@@ -621,16 +652,31 @@ async function generateAndVerifyIncidentalDocument(params: {
     });
 
     const vMatch = verifyRaw.match(/\{[\s\S]*\}/);
-    if (vMatch) {
-      try {
-        const vParsed = JSON.parse(vMatch[0]) as { consistent?: boolean; reason?: string };
-        if (vParsed.consistent === false) {
-          lastRejectionReasons = [vParsed.reason || 'Independent verifier flagged a contradiction.'];
-          continue;
-        }
-      } catch {
-        // If verifier returned unparseable text after deterministic check passed, accept cleanly
-      }
+    if (!vMatch) {
+      lastRejectionReasons = ['Independent verifier returned unreadable output (failing closed).'];
+      continue;
+    }
+
+    let vParsed: { consistent?: unknown; revealsSealedTruth?: unknown; reason?: string };
+    try {
+      vParsed = JSON.parse(vMatch[0]) as {
+        consistent?: unknown;
+        revealsSealedTruth?: unknown;
+        reason?: string;
+      };
+    } catch {
+      lastRejectionReasons = ['Independent verifier JSON failed to parse (failing closed).'];
+      continue;
+    }
+
+    if (vParsed.consistent !== true || vParsed.revealsSealedTruth === true) {
+      lastRejectionReasons = [
+        vParsed.reason ||
+          (vParsed.revealsSealedTruth === true
+            ? 'Independent verifier flagged that the draft reveals sealed truth or creates evidence of guilt/innocence.'
+            : 'Independent verifier flagged a contradiction or did not confirm consistency.'),
+      ];
+      continue;
     }
 
     return candidateDoc;
@@ -650,11 +696,11 @@ export interface SubmitClerkEnquiryResult {
 }
 
 /**
- * B11–B23: Executes a 3-step Clerk Enquiry request for a lead or "Something else" hunch.
- * - Never grades `playerReason` on spelling or wording and never refuses because of it (B12).
- * - Preserves identical public response framing for MATERIAL, INCIDENTAL, and UNAVAILABLE (B18).
- * - Permanently caches generated INCIDENTAL items so repeat or opponent requests get the exact same item (B16).
- * - Refunds the request with a neutral message ONLY if generation fails (B16).
+ * B11–B23 & Review Items 4–7: Executes a 3-step Clerk Enquiry request for a lead or "Something else" hunch.
+ * - Atomically serializes per case and deduplicates concurrent/repeat requests (Item 5).
+ * - Assigns uniform sequential DOC-20X IDs and normalized timing across MATERIAL, INCIDENTAL, UNAVAILABLE, and cached repeats (Item 4).
+ * - Closes matched leads even when requested via "Something else" (Item 6).
+ * - Blocks guilt/confession-fishing hunches and fails closed on verifier errors (Item 7).
  */
 export async function submitClerkEnquiryRequest(params: {
   caseId: string;
@@ -666,281 +712,484 @@ export async function submitClerkEnquiryRequest(params: {
   truthVault: ReturnType<typeof createTruthVaultRepositories>;
   minNormalizedDelayMs?: number;
 }): Promise<SubmitClerkEnquiryResult> {
-  const startedAt = Date.now();
-  const caseData = await params.courtEngine.getCase(params.caseId);
-  if (!caseData) {
-    throw new Error(`Case ${params.caseId} not found.`);
+  const dedupeToken = params.leadId
+    ? `lead:${params.leadId}`
+    : `query:${normalizeLookupText(params.somethingElseQuery || '')}`;
+  const inFlightKey = `${params.caseId}::${params.actorSide}::${dedupeToken}`;
+  const existingInFlight = inFlightClerkByKey.get(inFlightKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  const allowance = getEffectiveAllowance(caseData);
-  const used = caseData.requestsUsed ?? 0;
-  if (used >= allowance) {
-    throw new Error(
-      `All ${allowance} Clerk Enquiry requests for this brief have been used.`
-    );
-  }
+  const runPromise = (async (): Promise<SubmitClerkEnquiryResult> => {
+    const startedAt = Date.now();
+    // Default production timing band (1.4s–1.85s) hides MATERIAL/UNAVAILABLE/cached vs INCIDENTAL generation!
+    const effectiveMinDelayMs =
+      params.minNormalizedDelayMs !== undefined
+        ? params.minNormalizedDelayMs
+        : 1400 + Math.floor(Math.random() * 450);
 
-  const vault = await params.truthVault.getHiddenEvidenceVault(params.caseId);
-  const leads = caseData.investigativeLeads || [];
-  const selectedLead = params.leadId
-    ? leads.find((l) => l.leadId === params.leadId)
-    : undefined;
-  const isSomethingElse = !selectedLead;
-  const requestedLabel = (
-    selectedLead?.label ||
-    params.somethingElseQuery ||
-    'Enquiry'
-  ).trim();
-
-  if (!requestedLabel) {
-    throw new Error('Select a lead or describe what you wish the Clerk to request.');
-  }
-
-  // Locate matching vault item (by leadId -> itemId, or fuzzy match on canonicalLabel/aliases)
-  let vaultItem: HiddenEvidenceVaultItem | undefined;
-  if (vault) {
-    if (selectedLead) {
-      const expectedItemId = selectedLead.leadId.replace(/^lead_/, '');
-      vaultItem = vault.items.find((it) => it.itemId === expectedItemId);
-    }
-    if (!vaultItem) {
-      let bestScore = 0;
-      for (const it of vault.items) {
-        const candidates = [it.canonicalLabel, ...it.aliases];
-        const score = Math.max(...candidates.map((c) => fuzzyMatchScore(requestedLabel, c)));
-        if (score > bestScore && score >= 0.62) {
-          bestScore = score;
-          vaultItem = it;
+    // Step 1: Atomically inspect, deduplicate, and reserve allowance + sequential evidenceId under per-case lock!
+    type ClerkReservationResult =
+      | {
+          alreadyResolved: SubmitClerkEnquiryResult;
         }
-      }
-    }
-  }
-
-  // If a player submitted a genuinely uncatalogued "Something else" hunch, treat it as an
-  // on-demand INCIDENTAL record (and save it into the vault so repeat requests stay identical!)
-  let syntheticVaultItemCreated = false;
-  if (!vaultItem) {
-    vaultItem = {
-      itemId: `hunch_${crypto.randomBytes(4).toString('hex')}`,
-      category: 'INCIDENTAL',
-      targetKind: 'DOCUMENT',
-      canonicalLabel: requestedLabel,
-      aliases: [requestedLabel],
-      clueLocations: [],
-      unlockedBySides: [],
-    };
-    syntheticVaultItemCreated = true;
-  }
-
-  const requestId = `req_${crypto.randomBytes(5).toString('hex')}`;
-  const nowIso = new Date().toISOString();
-
-  let grantedEvidence: EvidenceItemPublic | undefined;
-  let grantedWitness: CharacterPublicProfile | undefined;
-  let grantedPersona: PersonaScopedKnowledge | undefined;
-  let finalStatus: ClerkRequestRecordPublic['status'] = 'FULFILLED';
-  let outcomeMessage = '';
-  let refunded = false;
-
-  try {
-    if (vaultItem.category === 'UNAVAILABLE') {
-      finalStatus = 'UNAVAILABLE';
-      outcomeMessage =
-        vaultItem.unavailableReason ||
-        `The Clerk reports that "${requestedLabel}" cannot be obtained for this hearing (no extant record held within the Assize jurisdiction).`;
-    } else if (vaultItem.category === 'MATERIAL') {
-      if (vaultItem.targetKind === 'DOCUMENT' && vaultItem.prewrittenDocument) {
-        grantedEvidence = {
-          ...(structuredClone(vaultItem.prewrittenDocument) as unknown as EvidenceItemPublic),
-          receivedStage: 'CLERK_ENQUIRY',
-          exhibitStatus: 'DISCLOSED_FILE',
-          privateToSide: params.actorSide,
+      | {
+          alreadyResolved?: undefined;
+          allowance: number;
+          selectedLead: InvestigativeLeadPublic | undefined;
+          isSomethingElse: boolean;
+          requestedLabel: string;
+          vault: HiddenEvidenceVault | null;
+          vaultItem?: HiddenEvidenceVaultItem;
+          reservedEvidenceId: string;
+          reservedRequestId: string;
+          snapshotCase: CasePublic;
         };
-        outcomeMessage = `The Clerk has obtained ${grantedEvidence.evidenceId}: "${grantedEvidence.title}" and placed it in your private file.`;
-      } else if (
-        vaultItem.targetKind === 'WITNESS' &&
-        vaultItem.prewrittenWitnessProfile &&
-        vaultItem.prewrittenWitnessPersona
-      ) {
-        grantedWitness = {
-          ...(structuredClone(
-            vaultItem.prewrittenWitnessProfile
-          ) as unknown as CharacterPublicProfile),
-          unlockedViaClerkEnquiry: true,
-          privateToSide: params.actorSide,
-        };
-        grantedPersona = structuredClone(vaultItem.prewrittenWitnessPersona);
-        outcomeMessage = `The Clerk has located ${grantedWitness.fullName} (${grantedWitness.titleOrOccupation}) and added them to your interview roster.`;
-      } else {
-        throw new Error(`Material hidden item ${vaultItem.itemId} is missing prewritten payload.`);
-      }
-    } else {
-      // INCIDENTAL: return permanently cached item if already generated, otherwise generate + verify + cache!
-      if (vaultItem.prewrittenDocument && vaultItem.cachedGeneratedAt) {
-        grantedEvidence = {
-          ...(structuredClone(vaultItem.prewrittenDocument) as unknown as EvidenceItemPublic),
-          receivedStage: 'CLERK_ENQUIRY',
-          exhibitStatus: 'DISCLOSED_FILE',
-          privateToSide: params.actorSide,
-        };
-        outcomeMessage = `The Clerk has obtained ${grantedEvidence.evidenceId}: "${grantedEvidence.title}" and placed it in your private file.`;
-      } else {
-        const sealedTruth = await params.truthVault.readSealedTruthForRefereeConsistencyCheck(
-          params.caseId,
-          { internalRefereeConsistencyCheck: true }
-        );
-        grantedEvidence = await generateAndVerifyIncidentalDocument({
-          casePublic: caseData,
-          vaultItem,
-          truth: sealedTruth,
-          requestedLabel,
-          actorSide: params.actorSide,
-        });
-        outcomeMessage = `The Clerk has obtained ${grantedEvidence.evidenceId}: "${grantedEvidence.title}" and placed it in your private file.`;
 
-        // Permanently cache the verified incidental item in hidden_evidence_vault!
-        const cachedItem: HiddenEvidenceVaultItem = {
-          ...vaultItem,
-          prewrittenDocument: grantedEvidence as unknown as Record<string, unknown>,
-          cachedGeneratedAt: new Date().toISOString(),
-          unlockedBySides: Array.from(new Set([...vaultItem.unlockedBySides, params.actorSide])),
-        };
-        if (vault) {
-          await params.truthVault.updateHiddenEvidenceVault(params.caseId, (v) => ({
-            ...v,
-            items: syntheticVaultItemCreated
-              ? [...v.items, cachedItem]
-              : v.items.map((it) => (it.itemId === cachedItem.itemId ? cachedItem : it)),
-          }));
-        } else {
-          await params.truthVault.saveHiddenEvidenceVault({
-            caseId: params.caseId,
-            schemaVersion: 1,
-            items: [cachedItem],
-            scorableFactsVerified: true,
-            uncluedFactIdsExcluded: [],
-            createdAt: nowIso,
-            updatedAt: nowIso,
+    const reservation = await withCaseClerkMutex(params.caseId, async () => {
+      const vault = await params.truthVault.getHiddenEvidenceVault(params.caseId);
+      return params.courtEngine.casesRepo.transact<ClerkReservationResult>(params.caseId, (curr) => {
+        if (!curr) {
+          throw new Error(`Case ${params.caseId} not found.`);
+        }
+
+        const allowance = getEffectiveAllowance(curr);
+        const used = curr.requestsUsed ?? 0;
+        const leads = curr.investigativeLeads || [];
+        let selectedLead = params.leadId
+          ? leads.find((l) => l.leadId === params.leadId)
+          : undefined;
+        const isSomethingElse = !selectedLead;
+        const requestedLabel = (
+          selectedLead?.label ||
+          params.somethingElseQuery ||
+          'Enquiry'
+        ).trim();
+
+        if (!requestedLabel) {
+          throw new Error('Select a lead or describe what you wish the Clerk to request.');
+        }
+
+        // Item 6: If "Something else" matches an existing lead, bind to it so it is closed and never double-charged!
+        if (!selectedLead) {
+          const normQuery = normalizeLookupText(requestedLabel);
+          selectedLead = leads.find((l) => {
+            const nl = normalizeLookupText(l.label);
+            return nl === normQuery || fuzzyMatchScore(requestedLabel, l.label) >= 0.72;
           });
         }
-      }
-    }
 
-    // Record unlockedBySides for MATERIAL/cached items too
-    if (vault && !syntheticVaultItemCreated && finalStatus === 'FULFILLED') {
-      await params.truthVault.updateHiddenEvidenceVault(params.caseId, (v) => ({
-        ...v,
-        items: v.items.map((it) =>
-          it.itemId === vaultItem!.itemId
-            ? {
-                ...it,
-                unlockedBySides: Array.from(new Set([...it.unlockedBySides, params.actorSide])),
+        // Item 5: If this lead or exact normalized label was ALREADY resolved, return existing record at 0 extra cost!
+        if (selectedLead && (selectedLead.status === 'FULFILLED' || selectedLead.status === 'UNAVAILABLE')) {
+          const prevReq = [...(curr.clerkRequests || [])]
+            .reverse()
+            .find((r) => r.leadId === selectedLead!.leadId);
+          if (prevReq) {
+            return {
+              next: curr,
+              result: {
+                alreadyResolved: {
+                  caseData: curr,
+                  requestRecord: prevReq,
+                  grantedEvidence: prevReq.grantedEvidenceId
+                    ? curr.dossier.find((d) => d.evidenceId === prevReq.grantedEvidenceId)
+                    : undefined,
+                  grantedWitness: prevReq.grantedCharacterId
+                    ? curr.cast.find((m) => m.characterId === prevReq.grantedCharacterId)
+                    : undefined,
+                  refunded: false,
+                } as SubmitClerkEnquiryResult,
+              },
+            };
+          }
+        }
+
+        const normReq = normalizeLookupText(requestedLabel);
+        const prevSameLabelReq = [...(curr.clerkRequests || [])]
+          .reverse()
+          .find(
+            (r) =>
+              r.status !== 'FAILED_REFUNDED' &&
+              normalizeLookupText(r.requestedLabel) === normReq
+          );
+        if (prevSameLabelReq) {
+          return {
+            next: curr,
+            result: {
+              alreadyResolved: {
+                caseData: curr,
+                requestRecord: prevSameLabelReq,
+                grantedEvidence: prevSameLabelReq.grantedEvidenceId
+                  ? curr.dossier.find((d) => d.evidenceId === prevSameLabelReq.grantedEvidenceId)
+                  : undefined,
+                grantedWitness: prevSameLabelReq.grantedCharacterId
+                  ? curr.cast.find((m) => m.characterId === prevSameLabelReq.grantedCharacterId)
+                  : undefined,
+                refunded: false,
+              } as SubmitClerkEnquiryResult,
+            },
+          };
+        }
+
+        if (used >= allowance) {
+          throw new Error(
+            `All ${allowance} Clerk Enquiry requests for this brief have been used.`
+          );
+        }
+
+        // Locate matching vault item
+        let vaultItem: HiddenEvidenceVaultItem | undefined;
+        if (vault) {
+          if (selectedLead) {
+            const expectedItemId = selectedLead.leadId.replace(/^lead_/, '');
+            vaultItem = vault.items.find((it) => it.itemId === expectedItemId);
+          }
+          if (!vaultItem) {
+            let bestScore = 0;
+            for (const it of vault.items) {
+              const candidates = [it.canonicalLabel, ...it.aliases];
+              const score = Math.max(...candidates.map((c) => fuzzyMatchScore(requestedLabel, c)));
+              if (score > bestScore && score >= 0.62) {
+                bestScore = score;
+                vaultItem = it;
               }
-            : it
-        ),
-      }));
-    }
-
-    // Save newly unlocked witness persona into persona_vault
-    if (grantedPersona) {
-      await params.truthVault.savePersonaKnowledge(grantedPersona);
-    }
-  } catch {
-    // B16: If incidental generation fails, REFUND the request with a neutral message!
-    finalStatus = 'FAILED_REFUNDED';
-    refunded = true;
-    outcomeMessage =
-      'The Clerk’s enquiry could not be completed due to a temporary registry interruption. Your request allowance has been refunded — please try again shortly.';
-  }
-
-  // B18: Normalized response timing floor so players cannot infer MATERIAL vs INCIDENTAL by speed
-  const minDelay = params.minNormalizedDelayMs ?? 0;
-  const elapsed = Date.now() - startedAt;
-  if (minDelay > 0 && elapsed < minDelay) {
-    await new Promise((r) => setTimeout(r, minDelay - elapsed));
-  }
-
-  const requestRecord: ClerkRequestRecordPublic = {
-    requestId,
-    leadId: selectedLead?.leadId,
-    requestedLabel,
-    playerReason: params.playerReason.trim(),
-    isSomethingElse,
-    requestedAt: nowIso,
-    resolvedAt: new Date().toISOString(),
-    status: finalStatus,
-    outcomeMessage,
-    grantedEvidenceId: grantedEvidence?.evidenceId,
-    grantedCharacterId: grantedWitness?.characterId,
-  };
-
-  // Update public case state atomically (player-side private items only!)
-  const updatedVault = await params.truthVault.getHiddenEvidenceVault(params.caseId);
-  const updatedCase = await params.courtEngine.casesRepo.transact(params.caseId, (curr) => {
-    if (!curr) throw new Error(`Case ${params.caseId} not found.`);
-    const nextDossier = [...curr.dossier];
-    if (
-      grantedEvidence &&
-      !nextDossier.some((d) => d.evidenceId === grantedEvidence!.evidenceId)
-    ) {
-      nextDossier.push(grantedEvidence);
-    }
-    const nextCast = [...curr.cast];
-    if (
-      grantedWitness &&
-      !nextCast.some((m) => m.characterId === grantedWitness!.characterId)
-    ) {
-      nextCast.push(grantedWitness);
-    }
-    const nextLeads = (curr.investigativeLeads || []).map((l) => {
-      if (selectedLead && l.leadId === selectedLead.leadId) {
-        if (finalStatus === 'FULFILLED') {
-          return {
-            ...l,
-            status: 'FULFILLED' as const,
-            fulfilledEvidenceId: grantedEvidence?.evidenceId,
-            fulfilledCharacterId: grantedWitness?.characterId,
-          };
+            }
+          }
         }
-        if (finalStatus === 'UNAVAILABLE') {
-          return {
-            ...l,
-            status: 'UNAVAILABLE' as const,
-            refusalReason: outcomeMessage,
-          };
+
+        // Also match lead by matched vaultItem.itemId if "Something else" matched a vault item directly (Item 6)
+        if (!selectedLead && vaultItem) {
+          selectedLead = leads.find((l) => l.leadId === `lead_${vaultItem!.itemId}`);
         }
-      }
-      return l;
+
+        // Reserve allowance AND sequential uniform DOC-20X ID atomically right now (Items 4 & 5)!
+        const reservedEvidenceId = nextClerkEvidenceId(curr);
+        const reservedRequestId = `req_${crypto.randomBytes(5).toString('hex')}`;
+        const reservedCase: CasePublic = {
+          ...curr,
+          requestAllowanceTotal: allowance,
+          requestsUsed: used + 1,
+          updatedAt: new Date().toISOString(),
+        };
+
+        return {
+          next: reservedCase,
+          result: {
+            alreadyResolved: undefined as SubmitClerkEnquiryResult | undefined,
+            allowance,
+            selectedLead,
+            isSomethingElse,
+            requestedLabel,
+            vault,
+            vaultItem,
+            reservedEvidenceId,
+            reservedRequestId,
+            snapshotCase: reservedCase,
+          },
+        };
+      });
     });
 
-    const nextRequests = [...(curr.clerkRequests || []), requestRecord];
-    const nextCase: CasePublic = {
-      ...curr,
-      dossier: nextDossier,
-      cast: nextCast,
-      requestAllowanceTotal: allowance,
-      requestsUsed: refunded ? used : used + 1,
-      investigativeLeads: nextLeads,
-      clerkRequests: nextRequests,
-      updatedAt: new Date().toISOString(),
-    };
-
-    // Re-extract any newly unlocked leads mentioned inside the newly obtained document!
-    if (finalStatus === 'FULFILLED' && updatedVault) {
-      nextCase.investigativeLeads = extractInvestigativeLeadsFromCase({
-        casePublic: nextCase,
-        hiddenVault: updatedVault,
-      });
+    if (reservation.alreadyResolved) {
+      // Normalize timing even for already-resolved repeats (Item 4)
+      const elapsed = Date.now() - startedAt;
+      if (effectiveMinDelayMs > 0 && elapsed < effectiveMinDelayMs) {
+        await new Promise((r) => setTimeout(r, effectiveMinDelayMs - elapsed));
+      }
+      return reservation.alreadyResolved;
     }
 
-    return { next: nextCase, result: nextCase };
-  });
+    const {
+      allowance,
+      selectedLead,
+      isSomethingElse,
+      requestedLabel,
+      vault,
+      reservedEvidenceId,
+      reservedRequestId,
+      snapshotCase,
+    } = reservation;
+    let vaultItem = reservation.vaultItem;
 
-  return {
-    caseData: updatedCase,
-    requestRecord,
-    grantedEvidence,
-    grantedWitness,
-    refunded,
-  };
+    // Item 7: Uncatalogued "Something else" hunch asking for a confession or proof of guilt/innocence
+    // must NEVER fabricate incriminating/exonerating evidence — treat as UNAVAILABLE!
+    let syntheticVaultItemCreated = false;
+    if (!vaultItem) {
+      if (GUILT_FISHING_HUNCH_REGEX.test(requestedLabel)) {
+        vaultItem = {
+          itemId: `unavail_${crypto.randomBytes(4).toString('hex')}`,
+          category: 'UNAVAILABLE',
+          targetKind: 'DOCUMENT',
+          canonicalLabel: requestedLabel,
+          aliases: [requestedLabel],
+          clueLocations: [],
+          unavailableReason: `The Clerk reports that no such record ("${requestedLabel}") exists within the Assize registry or disclosure holdings.`,
+          unlockedBySides: [],
+        };
+      } else {
+        vaultItem = {
+          itemId: `hunch_${crypto.randomBytes(4).toString('hex')}`,
+          category: 'INCIDENTAL',
+          targetKind: 'DOCUMENT',
+          canonicalLabel: requestedLabel,
+          aliases: [requestedLabel],
+          clueLocations: [],
+          unlockedBySides: [],
+        };
+        syntheticVaultItemCreated = true;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    let grantedEvidence: EvidenceItemPublic | undefined;
+    let grantedWitness: CharacterPublicProfile | undefined;
+    let grantedPersona: PersonaScopedKnowledge | undefined;
+    let finalStatus: ClerkRequestRecordPublic['status'] = 'FULFILLED';
+    let outcomeMessage = '';
+    let refunded = false;
+
+    try {
+      if (vaultItem.category === 'UNAVAILABLE') {
+        finalStatus = 'UNAVAILABLE';
+        outcomeMessage =
+          vaultItem.unavailableReason ||
+          `The Clerk reports that "${requestedLabel}" cannot be obtained for this hearing (no extant record held within the Assize jurisdiction).`;
+      } else if (vaultItem.category === 'MATERIAL') {
+        if (vaultItem.targetKind === 'DOCUMENT' && vaultItem.prewrittenDocument) {
+          // Item 4: Use the uniform sequential reservedEvidenceId so numbering never leaks MATERIAL vs INCIDENTAL!
+          grantedEvidence = {
+            ...(structuredClone(vaultItem.prewrittenDocument) as unknown as EvidenceItemPublic),
+            evidenceId: reservedEvidenceId,
+            receivedStage: 'CLERK_ENQUIRY',
+            exhibitStatus: 'DISCLOSED_FILE',
+            privateToSide: params.actorSide,
+          };
+          outcomeMessage = `The Clerk has obtained ${grantedEvidence.evidenceId}: "${grantedEvidence.title}" and placed it in your private file.`;
+        } else if (
+          vaultItem.targetKind === 'WITNESS' &&
+          vaultItem.prewrittenWitnessProfile &&
+          vaultItem.prewrittenWitnessPersona
+        ) {
+          grantedWitness = {
+            ...(structuredClone(
+              vaultItem.prewrittenWitnessProfile
+            ) as unknown as CharacterPublicProfile),
+            unlockedViaClerkEnquiry: true,
+            privateToSide: params.actorSide,
+          };
+          grantedPersona = structuredClone(vaultItem.prewrittenWitnessPersona);
+          outcomeMessage = `The Clerk has located ${grantedWitness.fullName} (${grantedWitness.titleOrOccupation}) and added them to your interview roster.`;
+        } else {
+          throw new Error(`Material hidden item ${vaultItem.itemId} is missing prewritten payload.`);
+        }
+      } else {
+        // INCIDENTAL: return permanently cached item if already generated, otherwise generate + verify + cache!
+        if (vaultItem.prewrittenDocument && vaultItem.cachedGeneratedAt) {
+          const cachedDoc = structuredClone(
+            vaultItem.prewrittenDocument
+          ) as unknown as EvidenceItemPublic;
+          grantedEvidence = {
+            ...cachedDoc,
+            evidenceId: cachedDoc.evidenceId || reservedEvidenceId,
+            receivedStage: 'CLERK_ENQUIRY',
+            exhibitStatus: 'DISCLOSED_FILE',
+            privateToSide: params.actorSide,
+          };
+          outcomeMessage = `The Clerk has obtained ${grantedEvidence.evidenceId}: "${grantedEvidence.title}" and placed it in your private file.`;
+        } else {
+          const sealedTruth = await params.truthVault.readSealedTruthForRefereeConsistencyCheck(
+            params.caseId,
+            { internalRefereeConsistencyCheck: true }
+          );
+          grantedEvidence = await generateAndVerifyIncidentalDocument({
+            casePublic: snapshotCase,
+            vaultItem,
+            truth: sealedTruth,
+            requestedLabel,
+            actorSide: params.actorSide,
+            assignedEvidenceId: reservedEvidenceId,
+          });
+          outcomeMessage = `The Clerk has obtained ${grantedEvidence.evidenceId}: "${grantedEvidence.title}" and placed it in your private file.`;
+
+          // Permanently cache the verified incidental item in hidden_evidence_vault!
+          const cachedItem: HiddenEvidenceVaultItem = {
+            ...vaultItem,
+            prewrittenDocument: grantedEvidence as unknown as Record<string, unknown>,
+            cachedGeneratedAt: new Date().toISOString(),
+            unlockedBySides: Array.from(new Set([...vaultItem.unlockedBySides, params.actorSide])),
+          };
+          if (vault) {
+            await params.truthVault.updateHiddenEvidenceVault(params.caseId, (v) => ({
+              ...v,
+              items: syntheticVaultItemCreated
+                ? [...v.items, cachedItem]
+                : v.items.map((it) => (it.itemId === cachedItem.itemId ? cachedItem : it)),
+            }));
+          } else {
+            await params.truthVault.saveHiddenEvidenceVault({
+              caseId: params.caseId,
+              schemaVersion: 1,
+              items: [cachedItem],
+              scorableFactsVerified: true,
+              uncluedFactIdsExcluded: [],
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+        }
+      }
+
+      if (vault && !syntheticVaultItemCreated && finalStatus === 'FULFILLED') {
+        await params.truthVault.updateHiddenEvidenceVault(params.caseId, (v) => ({
+          ...v,
+          items: v.items.map((it) =>
+            it.itemId === vaultItem!.itemId
+              ? {
+                  ...it,
+                  unlockedBySides: Array.from(new Set([...it.unlockedBySides, params.actorSide])),
+                }
+              : it
+          ),
+        }));
+      }
+
+      if (grantedPersona) {
+        await params.truthVault.savePersonaKnowledge(grantedPersona);
+      }
+    } catch {
+      finalStatus = 'FAILED_REFUNDED';
+      refunded = true;
+      grantedEvidence = undefined;
+      grantedWitness = undefined;
+      outcomeMessage =
+        'The Clerk’s enquiry could not be completed due to a temporary registry interruption. Your request allowance has been refunded — please try again shortly.';
+    }
+
+    // Item 4: Normalized response timing floor across ALL three categories + cached repeats!
+    const elapsed = Date.now() - startedAt;
+    if (effectiveMinDelayMs > 0 && elapsed < effectiveMinDelayMs) {
+      await new Promise((r) => setTimeout(r, effectiveMinDelayMs - elapsed));
+    }
+
+    // Step 2: Atomically commit the obtained item (or refund the reserved allowance) under per-case lock!
+    const updatedVault = await params.truthVault.getHiddenEvidenceVault(params.caseId);
+    const { updatedCase, finalRecord, savedEvidence } = await withCaseClerkMutex(
+      params.caseId,
+      async () => {
+        return params.courtEngine.casesRepo.transact(params.caseId, (curr) => {
+          if (!curr) throw new Error(`Case ${params.caseId} not found.`);
+          const nextDossier = [...curr.dossier];
+          let persistedEvidence = grantedEvidence;
+
+          if (persistedEvidence) {
+            // Ensure zero ID collision even if another document was added in between
+            if (nextDossier.some((d) => d.evidenceId === persistedEvidence!.evidenceId)) {
+              persistedEvidence = {
+                ...persistedEvidence,
+                evidenceId: nextClerkEvidenceId(curr),
+              };
+            }
+            nextDossier.push(persistedEvidence);
+          }
+
+          const nextCast = [...curr.cast];
+          if (
+            grantedWitness &&
+            !nextCast.some((m) => m.characterId === grantedWitness!.characterId)
+          ) {
+            nextCast.push(grantedWitness);
+          }
+
+          const finalOutcomeMsg =
+            persistedEvidence && finalStatus === 'FULFILLED'
+              ? `The Clerk has obtained ${persistedEvidence.evidenceId}: "${persistedEvidence.title}" and placed it in your private file.`
+              : outcomeMessage;
+
+          const requestRecord: ClerkRequestRecordPublic = {
+            requestId: reservedRequestId,
+            leadId: selectedLead?.leadId,
+            requestedLabel,
+            playerReason: params.playerReason.trim(),
+            isSomethingElse,
+            requestedAt: nowIso,
+            resolvedAt: new Date().toISOString(),
+            status: finalStatus,
+            outcomeMessage: finalOutcomeMsg,
+            grantedEvidenceId: persistedEvidence?.evidenceId,
+            grantedCharacterId: grantedWitness?.characterId,
+          };
+
+          const matchedLeadIds = new Set<string>();
+          if (selectedLead) matchedLeadIds.add(selectedLead.leadId);
+          if (vaultItem) matchedLeadIds.add(`lead_${vaultItem.itemId}`);
+
+          const nextLeads = (curr.investigativeLeads || []).map((l) => {
+            if (matchedLeadIds.has(l.leadId)) {
+              if (finalStatus === 'FULFILLED') {
+                return {
+                  ...l,
+                  status: 'FULFILLED' as const,
+                  fulfilledEvidenceId: persistedEvidence?.evidenceId,
+                  fulfilledCharacterId: grantedWitness?.characterId,
+                };
+              }
+              if (finalStatus === 'UNAVAILABLE') {
+                return {
+                  ...l,
+                  status: 'UNAVAILABLE' as const,
+                  refusalReason: finalOutcomeMsg,
+                };
+              }
+            }
+            return l;
+          });
+
+          const nextRequests = [...(curr.clerkRequests || []), requestRecord];
+          const nextCase: CasePublic = {
+            ...curr,
+            dossier: nextDossier,
+            cast: nextCast,
+            requestAllowanceTotal: allowance,
+            // Refund the atomically reserved slot if generation failed!
+            requestsUsed: refunded ? Math.max(0, (curr.requestsUsed ?? 1) - 1) : (curr.requestsUsed ?? 1),
+            investigativeLeads: nextLeads,
+            clerkRequests: nextRequests,
+            updatedAt: new Date().toISOString(),
+          };
+
+          if (finalStatus === 'FULFILLED' && updatedVault) {
+            nextCase.investigativeLeads = extractInvestigativeLeadsFromCase({
+              casePublic: nextCase,
+              hiddenVault: updatedVault,
+            });
+          }
+
+          return {
+            next: nextCase,
+            result: {
+              updatedCase: nextCase,
+              finalRecord: requestRecord,
+              savedEvidence: persistedEvidence,
+            },
+          };
+        });
+      }
+    );
+
+    return {
+      caseData: updatedCase,
+      requestRecord: finalRecord,
+      grantedEvidence: savedEvidence,
+      grantedWitness,
+      refunded,
+    };
+  })();
+
+  inFlightClerkByKey.set(inFlightKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    inFlightClerkByKey.delete(inFlightKey);
+  }
 }
