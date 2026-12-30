@@ -154,7 +154,6 @@ export function extractInvestigativeLeadsFromCase(params: {
   const nowIso = new Date().toISOString();
 
   const items = params.hiddenVault?.items || [];
-  if (items.length === 0) return existing;
 
   // Build searchable sources from player-visible dossier + interviews + court transcript
   const sources: Array<{
@@ -249,6 +248,118 @@ export function extractInvestigativeLeadsFromCase(params: {
       };
       existing.push(lead);
       existingByLeadId.set(leadId, lead);
+    }
+  }
+
+  // Item 2: Also extract organic follow-up leads named by witnesses in interview & court answers
+  // (records, CCTV, receipts, statements, logs, or third-party people not already in cast/leads).
+  const existingNormLabels = new Set(existing.map((l) => normalizeLookupText(l.label)));
+  const castNormNames = new Set(
+    params.casePublic.cast.map((m) => normalizeLookupText(m.fullName))
+  );
+  const dossierNormTitles = new Set(
+    params.casePublic.dossier.map((d) => normalizeLookupText(d.title))
+  );
+
+  const witnessTestimonySources: Array<{
+    sourceType: 'INTERVIEW' | 'COURT';
+    sourceId: string;
+    sourceTitle: string;
+    text: string;
+  }> = [];
+
+  for (const iv of params.casePublic.interviews) {
+    for (const u of iv.utterances) {
+      if (u.speakerRole === 'PLAYER_COUNSEL' || u.struckFromRecord) continue;
+      witnessTestimonySources.push({
+        sourceType: 'INTERVIEW',
+        sourceId: iv.generatedEvidenceId || iv.interviewId,
+        sourceTitle: `Pre-Trial Interview: ${iv.characterName}`,
+        text: u.text,
+      });
+    }
+  }
+  for (const u of params.casePublic.courtTranscript) {
+    if (
+      u.struckFromRecord ||
+      u.isAdvocacyOnly ||
+      u.speakerRole === 'PLAYER_COUNSEL' ||
+      u.speakerRole === 'OPPOSING_COUNSEL' ||
+      u.speakerRole === 'PRESIDING_JUDGE' ||
+      u.speakerRole === 'REFEREE_CLERK'
+    ) {
+      continue;
+    }
+    witnessTestimonySources.push({
+      sourceType: 'COURT',
+      sourceId: `COURT-#${u.sequenceNumber}`,
+      sourceTitle: `Courtroom Testimony: ${u.speakerName}`,
+      text: u.text,
+    });
+  }
+
+  const DOC_LEAD_REGEX =
+    /\b(?:the\s+)?((?:[A-Za-z0-9'’-]+\s+){0,3}(?:bank statement|statements?|receipt|invoice|ledger|logbook|signing book|visitor log|keycard log|access log|call log|phone records?|mobile records?|voicemail|CCTV(?:\s+footage|\s+recording)?|security footage|dashcam|diary|notebook|manifest|delivery note|audit log|email|emails|text messages?|contract|will|policy|certificate|report|register|records?))\b/gi;
+  const PERSON_LEAD_REGEX =
+    /\b((?:Mr|Mrs|Ms|Miss|Dr|Professor|Prof|Inspector|Sergeant|Detective|PC|DC|DI|DS)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/g;
+
+  const tryAddOrganicLead = (
+    rawLabel: string,
+    kind: 'DOCUMENT' | 'WITNESS',
+    src: (typeof witnessTestimonySources)[number],
+    quote: string
+  ) => {
+    const cleaned = rawLabel.replace(/^the\s+/i, '').replace(/\s+/g, ' ').trim();
+    if (cleaned.length < 4 || cleaned.length > 72) return;
+    const norm = normalizeLookupText(cleaned);
+    if (!norm || norm.split(' ').length < 2) return;
+    if (existingNormLabels.has(norm)) return;
+    if (kind === 'WITNESS' && [...castNormNames].some((cn) => cn.includes(norm) || norm.includes(cn))) {
+      return;
+    }
+    if (kind === 'DOCUMENT' && [...dossierNormTitles].some((dt) => dt.includes(norm))) {
+      return;
+    }
+    // Skip if already covered by an existing lead with strong token overlap
+    for (const exNorm of existingNormLabels) {
+      if (exNorm.includes(norm) || norm.includes(exNorm)) return;
+    }
+    const leadHash = crypto.createHash('sha1').update(`${kind}:${norm}`).digest('hex').slice(0, 10);
+    const leadId = `lead_org_${leadHash}`;
+    if (existingByLeadId.has(leadId)) return;
+
+    const titled = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+    const lead: InvestigativeLeadPublic = {
+      leadId,
+      label: titled,
+      kind,
+      sourceType: src.sourceType,
+      sourceId: src.sourceId,
+      sourceTitle: src.sourceTitle,
+      exactQuote: quote.slice(0, 220),
+      discoveredAt: nowIso,
+      status: 'OPEN',
+    };
+    existing.push(lead);
+    existingByLeadId.set(leadId, lead);
+    existingNormLabels.add(norm);
+  };
+
+  for (const src of witnessTestimonySources) {
+    const sentences = src.text
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const sentence of sentences) {
+      let m: RegExpExecArray | null;
+      DOC_LEAD_REGEX.lastIndex = 0;
+      while ((m = DOC_LEAD_REGEX.exec(sentence)) !== null) {
+        if (m[1]) tryAddOrganicLead(m[1], 'DOCUMENT', src, sentence);
+      }
+      PERSON_LEAD_REGEX.lastIndex = 0;
+      while ((m = PERSON_LEAD_REGEX.exec(sentence)) !== null) {
+        if (m[1]) tryAddOrganicLead(m[1], 'WITNESS', src, sentence);
+      }
     }
   }
 

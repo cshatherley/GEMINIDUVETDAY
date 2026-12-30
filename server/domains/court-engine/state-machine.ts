@@ -29,6 +29,8 @@ import {
   type VerdictLockedPublic,
 } from '../../../src/shared/types.js';
 import { DomainRepository } from '../../storage/store.js';
+import type { HiddenEvidenceVault } from '../truth-vault/schema.js';
+import { extractInvestigativeLeadsFromCase } from '../referee/clerk-enquiries.js';
 
 export class LegalRuleError extends Error {
   public readonly statusCode: number;
@@ -372,6 +374,9 @@ export function createCourtEngine(baseDir?: string) {
     immutableOnceWritten: true,
     baseDir,
   });
+  const hiddenVaultRepo = new DomainRepository<HiddenEvidenceVault>('hidden_evidence_vault', {
+    baseDir,
+  });
 
   async function requireOwnedCase(caseId: string, _playerId?: string): Promise<CasePublic> {
     const c = await casesRepo.get(caseId);
@@ -631,6 +636,10 @@ export function createCourtEngine(baseDir?: string) {
       spokenAudioUrl?: string;
       referencedEvidenceIds?: string[];
     }): Promise<{ caseState: CasePublic; utterance: TranscriptUtterance }> {
+      const hiddenVault =
+        params.speakerRole !== 'PLAYER_COUNSEL'
+          ? await hiddenVaultRepo.get(params.caseId).catch(() => null)
+          : null;
       return casesRepo.transact(params.caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
         const interview = curr.interviews.find((i) => i.interviewId === params.interviewId);
@@ -697,6 +706,13 @@ export function createCourtEngine(baseDir?: string) {
             exhibitStatus: 'DISCLOSED_FILE',
           };
           curr.dossier.push(newDoc);
+        }
+
+        if (params.speakerRole !== 'PLAYER_COUNSEL') {
+          curr.investigativeLeads = extractInvestigativeLeadsFromCase({
+            casePublic: curr,
+            hiddenVault,
+          });
         }
 
         curr.updatedAt = new Date().toISOString();
@@ -1281,7 +1297,19 @@ export function createCourtEngine(baseDir?: string) {
       referencedEvidenceIds?: string[];
       isAdvocacyOnly: boolean;
       isProceduralWrapUp?: boolean;
+      isPointOfOrder?: boolean;
     }): Promise<{ caseState: CasePublic; utterance: TranscriptUtterance }> {
+      const isWitnessCourtAnswer =
+        !params.isAdvocacyOnly &&
+        !params.isPointOfOrder &&
+        params.speakerRole !== 'PLAYER_COUNSEL' &&
+        params.speakerRole !== 'OPPOSING_COUNSEL' &&
+        params.speakerRole !== 'PRESIDING_JUDGE' &&
+        params.speakerRole !== 'REFEREE_CLERK';
+      const hiddenVault = isWitnessCourtAnswer
+        ? await hiddenVaultRepo.get(params.caseId).catch(() => null)
+        : null;
+
       return casesRepo.transact(params.caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
         if (curr.verdict) {
@@ -1297,11 +1325,13 @@ export function createCourtEngine(baseDir?: string) {
           ? sanitizePlayerSubmittedText(params.text)
           : stripAllStageDirections(params.text);
 
-        // Item #2, #42 & Review Point 7: Upsert in-place if Player Counsel is updating their Opening or Closing speech before Verdict.
+        // Item #2, #42 & Review Point 7 (plus Item 8): Upsert in-place if Player Counsel is updating their Opening or Closing speech before Verdict.
         // Once Opposing Counsel has ALREADY delivered a subsequent reply in this stage, allow mishearing corrections ONLY!
+        // Point of Order submissions (`isPointOfOrder: true`) NEVER share this path!
         if (
           params.isAdvocacyOnly &&
           !params.isProceduralWrapUp &&
+          !params.isPointOfOrder &&
           isPlayer &&
           (curr.currentStage === 'TRIAL_OPENING' || curr.currentStage === 'TRIAL_CLOSING')
         ) {
@@ -1312,6 +1342,7 @@ export function createCourtEngine(baseDir?: string) {
                 u.stage === curr.currentStage &&
                 u.speakerRole === 'PLAYER_COUNSEL' &&
                 u.isAdvocacyOnly &&
+                !u.isPointOfOrder &&
                 !u.struckFromRecord
             );
           if (existingSpeech) {
@@ -1320,6 +1351,7 @@ export function createCourtEngine(baseDir?: string) {
                 u.stage === curr.currentStage &&
                 u.speakerRole === 'OPPOSING_COUNSEL' &&
                 u.isAdvocacyOnly &&
+                !u.isPointOfOrder &&
                 !u.struckFromRecord &&
                 u.sequenceNumber > existingSpeech.sequenceNumber
             );
@@ -1380,8 +1412,16 @@ export function createCourtEngine(baseDir?: string) {
           referencedEvidenceIds: validRefs,
           struckFromRecord: false,
           isAdvocacyOnly: params.isAdvocacyOnly,
+          ...(params.isPointOfOrder ? { isPointOfOrder: true } : {}),
         };
         curr.courtTranscript.push(utterance);
+
+        if (isWitnessCourtAnswer) {
+          curr.investigativeLeads = extractInvestigativeLeadsFromCase({
+            casePublic: curr,
+            hiddenVault,
+          });
+        }
 
         if (
           (curr.currentStage === 'TRIAL_PROSECUTION_CASE' ||
@@ -1437,7 +1477,7 @@ export function createCourtEngine(baseDir?: string) {
           };
         }
 
-        if (curr.currentStage === 'TRIAL_OPENING' && params.isAdvocacyOnly) {
+        if (curr.currentStage === 'TRIAL_OPENING' && params.isAdvocacyOnly && !params.isPointOfOrder) {
           if (params.speakerRole === 'PLAYER_COUNSEL') curr.openingDeliveredByPlayer = true;
           if (params.speakerRole === 'OPPOSING_COUNSEL') curr.openingDeliveredByOpponent = true;
           curr.courtEvents.push(
@@ -1449,7 +1489,7 @@ export function createCourtEngine(baseDir?: string) {
               `${params.speakerName} delivered Opening Address (recorded as advocacy).`
             )
           );
-        } else if (curr.currentStage === 'TRIAL_CLOSING' && params.isAdvocacyOnly) {
+        } else if (curr.currentStage === 'TRIAL_CLOSING' && params.isAdvocacyOnly && !params.isPointOfOrder) {
           if (params.speakerRole === 'PLAYER_COUNSEL') {
             curr.closingDeliveredByPlayer = true;
             curr.playerClosingTranscript = utterance.text;

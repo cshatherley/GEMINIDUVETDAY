@@ -316,6 +316,7 @@ export const CASE_DOMAINS: CaseDomainSeed[] = [
 
 export interface TruthProofTopology {
   topologyId: string;
+  truthOutcomeKind: CaseTruthOutcomeVariety;
   actualGuiltSetting: 'ACTUALLY_COMMITTED_ACT' | 'ACTUALLY_INNOCENT' | 'PARTIAL_LESSER_OR_DIFFERENT_ACT';
   structuralBrief: string;
 }
@@ -323,40 +324,70 @@ export interface TruthProofTopology {
 export const TRUTH_PROOF_TOPOLOGIES: TruthProofTopology[] = [
   {
     topologyId: 'INNOCENT_FRAMED_BY_SUBTLE_SHIFT',
+    truthOutcomeKind: 'ACTUALLY_INNOCENT',
     actualGuiltSetting: 'ACTUALLY_INNOCENT',
     structuralBrief:
       'The Accused is objectively INNOCENT of the indicted offence, though they made an awkward, self-interested mistake (such as hiding a minor rule breach or personal meeting) that makes their initial alibi look shaky. Meanwhile, one of the witnesses quietly committed or enabled the act and uses selective half-truths rather than cartoon villainy.',
   },
   {
     topologyId: 'GUILTY_WITH_FRAGILE_CROWN_CHAIN',
+    truthOutcomeKind: 'ACTUALLY_GUILTY',
     actualGuiltSetting: 'ACTUALLY_COMMITTED_ACT',
     structuralBrief:
       'The Accused objectively COMMITTED the indicted act with rational motive, carefully covering their tracks. However, one seemingly strong Crown record has a genuine methodological or custody weakness, while the true proof lies in connecting two understated corroborating records.',
   },
   {
     topologyId: 'THIRD_PARTY_COINCIDENCE_AND_POLICY_BREACH',
+    truthOutcomeKind: 'GUILTY_OF_LESSER_ACT',
     actualGuiltSetting: 'PARTIAL_LESSER_OR_DIFFERENT_ACT',
     structuralBrief:
-      'The Accused committed an unindicted lesser policy violation at the exact scene and hour, leaving real physical/digital traces, while a different person independently caused the principal indicted loss. Both Crown and Defence have deeply plausible readings of the record.',
+      'The Accused committed an unindicted lesser policy violation or negligent act at the exact scene and hour, leaving real physical/digital traces, while a different person independently caused the principal indicted loss. Both Crown and Defence have deeply plausible readings of the record.',
   },
   {
     topologyId: 'EARNEST_MISTAKEN_WITNESS_AND_CLOCK_DRIFT',
+    truthOutcomeKind: 'ACTUALLY_INNOCENT',
     actualGuiltSetting: 'ACTUALLY_INNOCENT',
     structuralBrief:
-      'No witness is a malicious mastermind. An honest, confident eyewitness made a perceptual/timing error (e.g. uncalibrated system clock offset or sightline obstruction), combined with an anxious colleague tidying a logbook to hide lateness.',
+      'No witness is a malicious mastermind. An honest, confident eyewitness made a perceptual/timing error (e.g. uncalibrated system clock offset or sightline obstruction), combined with an anxious colleague tidying a logbook to hide lateness, while a separate party committed the actual act.',
   },
   {
     topologyId: 'COMPOSED_INSIDER_TRIANGULATION',
+    truthOutcomeKind: 'ACTUALLY_GUILTY',
     actualGuiltSetting: 'ACTUALLY_COMMITTED_ACT',
     structuralBrief:
       'The Accused is composed, articulate, and has a superficially watertight paper alibi. Uncovering the truth requires triangulating an innocuous physical constraint (weight, travel time, or system state) across three separate documents and testing it in cross-examination.',
   },
   {
     topologyId: 'MUTUAL_EVASION_CLOSE_CALL',
+    truthOutcomeKind: 'ACTUALLY_GUILTY',
     actualGuiltSetting: 'ACTUALLY_COMMITTED_ACT',
     structuralBrief:
       'The Accused committed the core act, yet a key Prosecution witness ALSO lied in their early statement to conceal their own negligence, giving Defence fertile impeachment ammunition even though the underlying guilt is real.',
   },
+  {
+    topologyId: 'TRAGIC_ACCIDENT_MISREAD_AS_CRIME',
+    truthOutcomeKind: 'GENUINE_ACCIDENT',
+    actualGuiltSetting: 'ACTUALLY_INNOCENT',
+    structuralBrief:
+      'NO CRIME WAS COMMITTED BY ANYONE. The loss, injury, or incident was a genuine accidental mechanical, environmental, or human failure. Circumstantial hostility, a poorly timed argument, and a panicked cover-up of an unrelated minor breach made investigators misread an accident as a deliberate crime.',
+  },
+  {
+    topologyId: 'LAWFUL_NO_CRIME_MISINTERPRETED',
+    truthOutcomeKind: 'NO_CRIME_COMMITTED',
+    actualGuiltSetting: 'ACTUALLY_INNOCENT',
+    structuralBrief:
+      'NO INDICTABLE CRIME OCCURRED. What looked like a criminal act was in fact an authorised, lawful, or genuinely mistaken transaction/event whose paperwork went missing or was misfiled during a chaotic handover, amplified by a rival’s suspicious assumptions.',
+  },
+];
+
+export const VARIED_CULPRIT_ARCHETYPES: string[] = [
+  'Trusted long-serving colleague quietly covering a personal debt',
+  'External contractor or supplier concealing a costly technical failure',
+  'Estranged relative or heir acting on an old grievance',
+  'Commercial rival exploiting a careless routine from outside',
+  'Junior insider coerced or misled by an undisclosed benefactor',
+  'Opportunistic third party with no prior connection to the accused',
+  'Respected professional protecting their reputation after an earlier mistake',
 ];
 
 export interface CaseDiversityFingerprint {
@@ -680,14 +711,12 @@ export function createDiversityManager(baseDir?: string) {
           (a, b) => (usedOutcomeCounts.get(a) || 0) - (usedOutcomeCounts.get(b) || 0) || Math.random() - 0.5
         )[0]!;
 
-      const eligibleTopologies = params.isGuidedTutorial
-        ? TRUTH_PROOF_TOPOLOGIES.filter(
-            (t) =>
-              t.topologyId === 'INNOCENT_FRAMED_BY_SUBTLE_SHIFT' ||
-              t.topologyId === 'COMPOSED_INSIDER_TRIANGULATION' ||
-              t.topologyId === 'MUTUAL_EVASION_CLOSE_CALL'
-          )
-        : TRUTH_PROOF_TOPOLOGIES;
+      // Item 13: ONE single truthOutcomeTarget drives BOTH the topology AND the case-writing prompt!
+      const outcomeMatchedTopologies = TRUTH_PROOF_TOPOLOGIES.filter(
+        (t) => t.truthOutcomeKind === truthOutcomeTarget
+      );
+      const eligibleTopologies =
+        outcomeMatchedTopologies.length > 0 ? outcomeMatchedTopologies : TRUTH_PROOF_TOPOLOGIES;
 
       const lastTopologies = new Set(playerHistory.slice(-2).map((f) => f.topologyId));
       const filteredTopologies = eligibleTopologies.filter((t) => !lastTopologies.has(t.topologyId));
@@ -701,6 +730,22 @@ export function createDiversityManager(baseDir?: string) {
               (usedTopologyCounts.get(b.topologyId) || 0) || Math.random() - 0.5
         );
       const topology = sortedTopologies[0]!;
+
+      // Item 13: Vary culprit types across cases rather than fixing one archetype per crime category
+      const recentCulprits = new Set(pastHistory.slice(-3).map((h) => h.culpritArchetype));
+      const culpritCandidates =
+        truthOutcomeTarget === 'GENUINE_ACCIDENT' || truthOutcomeTarget === 'NO_CRIME_COMMITTED'
+          ? ['No criminal culprit — genuine accident or misunderstood lawful act']
+          : [crimeCategorySeed.culpritArchetype, ...VARIED_CULPRIT_ARCHETYPES];
+      const freshCulprits = culpritCandidates.filter((c) => !recentCulprits.has(c));
+      const selectedCulpritArchetype =
+        (freshCulprits.length > 0 ? freshCulprits : culpritCandidates)[
+          Math.floor(Math.random() * (freshCulprits.length > 0 ? freshCulprits.length : culpritCandidates.length))
+        ] || crimeCategorySeed.culpritArchetype;
+      const effectiveCrimeSeed: CrimeCategorySeed = {
+        ...crimeCategorySeed,
+        culpritArchetype: selectedCulpritArchetype,
+      };
 
       let playerRole: AdvocateRole;
       if (params.requestedRole) {
@@ -718,7 +763,7 @@ export function createDiversityManager(baseDir?: string) {
 
       return {
         domain,
-        crimeCategorySeed,
+        crimeCategorySeed: effectiveCrimeSeed,
         truthOutcomeTarget,
         topology,
         playerRole,

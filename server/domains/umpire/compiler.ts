@@ -44,6 +44,8 @@ import { DomainRepository } from '../../storage/store.js';
 import {
   computeCanonicalTruthHash,
   type CanonicalTruthPrivate,
+  type HiddenEvidenceVault,
+  type HiddenEvidenceVaultItem,
   type OpposingCounselPrivateBrief,
   type PersonaScopedKnowledge,
 } from '../truth-vault/schema.js';
@@ -162,6 +164,7 @@ interface InternalUmpireJobRecord extends UmpireJobStatusPublic {
   generatedMediaMap: Record<string, { imageUrl?: string; audioUrl?: string }>;
   personasDraft?: PersonaScopedKnowledge[];
   opposingDraft?: OpposingCounselPrivateBrief;
+  hiddenVaultDraft?: HiddenEvidenceVaultItem[];
 }
 
 function parseJsonResponse<T>(raw: string): T {
@@ -410,6 +413,12 @@ export function createUmpireCompilationService(options?: {
                 `NEVER reproduce real criminal cases or real people. NEVER default to generic office procurement or corporate data-leak plots — ground the case vividly in the assigned crime category and physical setting.`,
                 `Crucial design mandate: Construct the OBJECTIVE HIDDEN TRUTH first, including nuanced human motives, subtle physical/digital traces, and genuine evidentiary ambiguity so reasonable arguments exist for BOTH Crown Prosecution and Defence.`,
                 `STRICT ARRAY COUNTS: "castDraft" MUST contain 6 separate objects with exact slots: "ACCUSED" (courtRole "CLIENT_ACCUSED", calledBy "DEFENCE"), "WITNESS_1" (courtRole "PROSECUTION_WITNESS", calledBy "PROSECUTION"), "WITNESS_2" (courtRole "NEUTRAL_EXPERT_OR_WITNESS", calledBy "PROSECUTION"), "WITNESS_3" (courtRole "DEFENCE_WITNESS", calledBy "DEFENCE"), "OPPOSING_KC" (courtRole "OPPOSING_COUNSEL", calledBy "NONE"), and "JUDGE" (courtRole "PRESIDING_JUDGE", calledBy "COURT"). "canonicalTimeline" MUST contain 5 to 6 events. "canonicalFacts" MUST contain 5 to 6 facts.`,
+                `REQUIRED TRUTH OUTCOME: ${seed.truthOutcomeTarget || seed.topology.truthOutcomeKind}. ${
+                  (seed.truthOutcomeTarget || seed.topology.truthOutcomeKind) === 'GENUINE_ACCIDENT' ||
+                  (seed.truthOutcomeTarget || seed.topology.truthOutcomeKind) === 'NO_CRIME_COMMITTED'
+                    ? 'NO CRIME WAS COMMITTED BY ANYONE — the incident was a genuine accident or misunderstood lawful act misread as a crime.'
+                    : `Vary the culprit profile to match: ${seed.crimeCategorySeed?.culpritArchetype || 'nuanced insider or third party'}.`
+                }`,
                 job!.isGuidedTutorial
                   ? `TUTORIAL CASE 1 CONSTRAINT: Keep the core dispute crisp and rewarding to investigate (vivid callable witnesses/accused, clear cross-document contradiction to uncover, accessible technical facts) while still maintaining genuine uncertainty for the blind judge.`
                   : `EXPERIENCED CASE CONSTRAINT: Make the underlying causality multi-layered and surprising—avoid cliché single-clue mysteries.`,
@@ -418,6 +427,8 @@ export function createUmpireCompilationService(options?: {
               userPrompt: JSON.stringify({
                 assignedDomain: seed.domain,
                 assignedTruthTopology: seed.topology,
+                requiredTruthOutcome: seed.truthOutcomeTarget || seed.topology.truthOutcomeKind,
+                selectedCulpritArchetype: seed.crimeCategorySeed?.culpritArchetype,
                 playerAssignedRole: seed.playerRole,
                 avoidPriorCaseTitles: seed.priorTitlesToAvoid,
                 avoidPriorAccusedNames: seed.priorNamesToAvoid,
@@ -1247,27 +1258,365 @@ export function createUmpireCompilationService(options?: {
       }
       await truthVault.saveOpposingBrief(job.opposingDraft!);
 
-      // B26: Verify scorable canonical facts at compile time & initialize HiddenEvidenceVault
-      const clueReport = verifyHiddenEvidenceCluesAndScorableFacts({
+      // Item 1 (B9–B19, B26): Compile the REAL Hidden Evidence Vault (MATERIAL documents + MATERIAL witness,
+      // INCIDENTAL items, and UNAVAILABLE items with reasons) on both Claude and GPT, ensuring total leads
+      // clearly exceed requestAllowanceTotal (12/8/5).
+      const requestAllowanceTotal = casePublic.requestAllowanceTotal ?? 8;
+      const targetMinTotalLeads = requestAllowanceTotal + 4;
+      const targetMinIncidentals = Math.max(6, requestAllowanceTotal - 2);
+
+      if (!job.hiddenVaultDraft || job.hiddenVaultDraft.length === 0) {
+        const startingDocsSummary = casePublic.dossier.map((d) => ({
+          evidenceId: d.evidenceId,
+          title: d.title,
+          category: d.category,
+          excerpt: d.pages
+            .map((p) => p.body)
+            .join(' ')
+            .slice(0, 420),
+        }));
+        const usedPortraitIds = new Set<string>(
+          casePublic.cast
+            .map((m) => m.avatarConfig.fallbackPortraitUrl.match(/\/portraits\/([^/.]+)/)?.[1] || '')
+            .filter(Boolean)
+        );
+
+        const rawHiddenRes = await llm.callJson<{
+          items: Array<{
+            itemId?: string;
+            category: 'MATERIAL' | 'INCIDENTAL' | 'UNAVAILABLE';
+            targetKind: 'DOCUMENT' | 'WITNESS';
+            canonicalLabel: string;
+            aliases?: string[];
+            clueSourceId?: string;
+            clueExcerpt?: string;
+            unavailableReason?: string;
+            relevantFactIds?: string[];
+            documentPayload?: {
+              title: string;
+              category?: EvidenceCategory;
+              sourceAttribution: string;
+              documentDate: string;
+              provenanceSummary: string;
+              summary: string;
+              pages: Array<{ pageNumber?: number; heading?: string; body: string }>;
+            };
+            witnessPayload?: {
+              fullName: string;
+              titleOrOccupation: string;
+              ageRange?: string;
+              genderPresentation?: 'FEMININE' | 'MASCULINE';
+              publicBio: string;
+              demeanorSummary: string;
+              privateMemories: string[];
+              knownFacts: string[];
+              uncertainFacts?: string[];
+              mistakenBeliefs?: string[];
+              concealedFacts?: string[];
+              authorizedLies?: Array<{ topic: string; coverStory: string; breakCondition: string }>;
+              secretAgenda?: string;
+              speakingStyle?: string;
+              cannotKnow?: string[];
+            };
+          }>;
+        }>({
+          jobId,
+          caseId,
+          operation: 'UMPIRE_STAGE_5B_HIDDEN_EVIDENCE',
+          model: SERVER_CONFIG.models.umpireArchitectModel,
+          maxTokens: 14_000,
+          schemaName: 'umpire_hidden_evidence_vault',
+          systemPrompt: [
+            `You are The Umpire compiling the SEALED Hidden Evidence Vault for "${casePublic.caseTitle}" in the High Court of Assize of New Albion.`,
+            `Create records and an uncalled witness NOT in the starting bundle that counsel can uncover via Clerk Enquiries.`,
+            `REQUIRED MIX (total items MUST be at least ${targetMinTotalLeads}, clearly exceeding the player's request allowance of ${requestAllowanceTotal}):`,
+            `1. Exactly 2 to 3 MATERIAL documents (category "MATERIAL", targetKind "DOCUMENT") with COMPLETE multi-paragraph documentPayload (title, sourceAttribution, documentDate, provenanceSummary, summary, pages).`,
+            `2. Exactly 1 MATERIAL uncalled witness (category "MATERIAL", targetKind "WITNESS") with COMPLETE witnessPayload (fullName, titleOrOccupation, ageRange, genderPresentation, publicBio, demeanorSummary, privateMemories, knownFacts, concealedFacts, secretAgenda, speakingStyle).`,
+            `3. At least ${targetMinIncidentals} INCIDENTAL items (category "INCIDENTAL", targetKind "DOCUMENT") — mundane but realistic records in the same world (e.g. routine shift logs, adjacent bank statements, maintenance invoices, delivery notes).`,
+            `4. Exactly 3 to 4 UNAVAILABLE items (category "UNAVAILABLE", targetKind "DOCUMENT") with a realistic, neutral unavailableReason (e.g. 14-day CCTV retention overwrite, fire-damaged parish archive, statutory medical privilege).`,
+            `CLUE INTEGRITY RULE: For EVERY item, set "clueSourceId" to an EXACT evidenceId from startingDocuments and "clueExcerpt" to a short natural phrase mentioning the item.`,
+            `NEVER hard-code names from any prior case. Return ONLY valid JSON with { "items": [...] }.`,
+          ].join('\n'),
+          userPrompt: JSON.stringify({
+            caseTitle: casePublic.caseTitle,
+            incidentDate: casePublic.incidentDate,
+            indictmentCharge: casePublic.indictmentCharge,
+            requestAllowanceTotal,
+            minimumTotalItemsRequired: targetMinTotalLeads,
+            canonicalFacts: sealedTruth.canonicalFacts.map((f) => ({
+              factId: f.factId,
+              statement: f.statement,
+            })),
+            startingDocuments: startingDocsSummary,
+            startingCast: casePublic.cast.map((m) => ({
+              characterId: m.characterId,
+              fullName: m.fullName,
+              courtRole: m.courtRole,
+            })),
+          }),
+        });
+
+        const rawItems = Array.isArray(rawHiddenRes.parsed?.items) ? rawHiddenRes.parsed.items : [];
+        const fallbackSourceId = casePublic.dossier[0]?.evidenceId || 'DOC-101';
+        let materialDocIdx = 0;
+        let hiddenWitnessIdx = 0;
+
+        const normalizedItems: HiddenEvidenceVaultItem[] = rawItems.map((raw, idx) => {
+          const itemId = (raw.itemId || `hid_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+          const cat: HiddenEvidenceVaultItem['category'] =
+            raw.category === 'MATERIAL' || raw.category === 'UNAVAILABLE'
+              ? raw.category
+              : 'INCIDENTAL';
+          const targetKind: HiddenEvidenceVaultItem['targetKind'] =
+            raw.targetKind === 'WITNESS' && cat === 'MATERIAL' ? 'WITNESS' : 'DOCUMENT';
+          const validSourceId = casePublic.dossier.some((d) => d.evidenceId === raw.clueSourceId)
+            ? raw.clueSourceId!
+            : casePublic.dossier[idx % Math.max(1, casePublic.dossier.length)]?.evidenceId ||
+              fallbackSourceId;
+          const canonicalLabel = String(raw.canonicalLabel || `Record ${idx + 1}`).trim();
+          const clueExcerpt = String(
+            raw.clueExcerpt || `Reference noted regarding ${canonicalLabel}.`
+          ).trim();
+          const aliases = Array.from(
+            new Set([
+              canonicalLabel,
+              ...(Array.isArray(raw.aliases) ? raw.aliases.map((a: string) => String(a).trim()) : []),
+            ])
+          ).filter(Boolean);
+
+          const baseItem: HiddenEvidenceVaultItem = {
+            itemId,
+            category: cat,
+            targetKind,
+            canonicalLabel,
+            aliases,
+            clueLocations: [
+              {
+                sourceType: 'DOSSIER',
+                sourceId: validSourceId,
+                clueExcerpt,
+              },
+            ],
+            unlockedBySides: [],
+            ...(cat === 'UNAVAILABLE'
+              ? {
+                  unavailableReason:
+                    raw.unavailableReason?.trim() ||
+                    'Record was routinely purged under standard retention policy prior to proceedings.',
+                }
+              : {}),
+          };
+
+          if (cat === 'MATERIAL' && targetKind === 'DOCUMENT' && raw.documentPayload) {
+            materialDocIdx += 1;
+            const docPayload = raw.documentPayload;
+            const pages =
+              Array.isArray(docPayload.pages) && docPayload.pages.length > 0
+                ? docPayload.pages.map((p, pIdx) => ({
+                    pageNumber: p.pageNumber || pIdx + 1,
+                    heading: p.heading || docPayload.title,
+                    body: String(p.body || docPayload.summary || canonicalLabel).trim(),
+                  }))
+                : [
+                    {
+                      pageNumber: 1,
+                      heading: docPayload.title || canonicalLabel,
+                      body: String(docPayload.summary || canonicalLabel).trim(),
+                    },
+                  ];
+            baseItem.prewrittenDocument = {
+              evidenceId: `DOC-${200 + materialDocIdx}`,
+              title: docPayload.title || canonicalLabel,
+              category: docPayload.category || 'CORRESPONDENCE',
+              sourceAttribution: docPayload.sourceAttribution || 'Court Clerk Enquiry Return',
+              documentDate: docPayload.documentDate || casePublic.incidentDate,
+              receivedStage: 'CLERK_ENQUIRY',
+              provenanceSummary:
+                docPayload.provenanceSummary ||
+                'Obtained upon formal Counsel enquiry to the Clerk of Assize.',
+              authenticityRequirement: 'AGREED_DISCLOSURE',
+              authenticatingCharacterIds: [],
+              summary: docPayload.summary || canonicalLabel,
+              pages,
+              exhibitStatus: 'DISCLOSED_FILE',
+            };
+          } else if (cat === 'MATERIAL' && targetKind === 'WITNESS' && raw.witnessPayload) {
+            hiddenWitnessIdx += 1;
+            const wp = raw.witnessPayload;
+            const charId = `char_hid_w${hiddenWitnessIdx}`;
+            const presentation =
+              wp.genderPresentation === 'MASCULINE' ? 'MASCULINE' : 'FEMININE';
+            const portrait = pickStockPortraitForCharacter({
+              courtRole: 'NEUTRAL_EXPERT_OR_WITNESS',
+              presentation,
+              usedPortraitIds,
+              seedHashIndex: idx + 11,
+            });
+            const profile: CharacterPublicProfile = {
+              characterId: charId,
+              fullName: wp.fullName || canonicalLabel,
+              titleOrOccupation: wp.titleOrOccupation || 'Material Witness',
+              ageRange: wp.ageRange || '40s',
+              courtRole: 'NEUTRAL_EXPERT_OR_WITNESS',
+              calledBy: 'NONE',
+              publicBio: wp.publicBio || `Uncalled witness traced via Clerk enquiry: ${canonicalLabel}.`,
+              demeanorSummary: wp.demeanorSummary || 'Cautious, precise, and reluctant to speculate.',
+              canInterviewPreTrial: true,
+              preTrialAccessReason: 'Witness traced and made available following Clerk enquiry.',
+              canCallAtTrial: true,
+              unlockedViaClerkEnquiry: true,
+              avatarConfig: {
+                avatarId: portrait.portraitId,
+                displayName: wp.fullName || canonicalLabel,
+                lookDescription: portrait.description,
+                framingStyle: 'WITNESS_BOX',
+                posterUrl: portrait.url,
+                fallbackPortraitUrl: portrait.url,
+                voiceId: presentation === 'FEMININE' ? 'shimmer' : 'ash',
+              },
+            };
+            const voicePick = resolveFishLive3VoiceForCharacter(profile, casePublic.cast);
+            profile.avatarConfig.fishVoiceReferenceId = voicePick.referenceId;
+            profile.avatarConfig.fishVoiceName = voicePick.name;
+
+            const verifiedObs = [
+              ...(Array.isArray(wp.privateMemories) ? wp.privateMemories : []),
+              ...(Array.isArray(wp.knownFacts) ? wp.knownFacts : []),
+            ]
+              .map((s) => String(s).trim())
+              .filter(Boolean);
+            while (verifiedObs.length < 2) {
+              verifiedObs.push(profile.publicBio);
+            }
+
+            const persona: PersonaScopedKnowledge = {
+              caseId,
+              characterId: charId,
+              fullName: profile.fullName,
+              titleOrOccupation: profile.titleOrOccupation,
+              courtRole: 'NEUTRAL_EXPERT_OR_WITNESS',
+              voiceId: profile.avatarConfig.voiceId,
+              avatarId: profile.avatarConfig.avatarId,
+              speechStyleAndCadence:
+                wp.speakingStyle || 'Measured British English, direct and unsensational.',
+              temperamentAndTriggers: profile.demeanorSummary,
+              personalStakesAndIncentives:
+                wp.secretAgenda ||
+                'Avoid personal embarrassment while answering honestly under oath.',
+              verifiedPersonalObservations: verifiedObs,
+              hearsayOrThingsToldByOthers: [],
+              subjectiveBeliefsAndAssumptions: Array.isArray(wp.uncertainFacts)
+                ? wp.uncertainFacts
+                : [],
+              genuineMemoryGapsAndBlindSpots:
+                Array.isArray(wp.cannotKnow) && wp.cannotKnow.length > 0
+                  ? wp.cannotKnow
+                  : ['Does not know events that occurred outside their direct presence.'],
+              honestMistakesInRecollection: Array.isArray(wp.mistakenBeliefs)
+                ? wp.mistakenBeliefs
+                : [],
+              deliberateConcealmentsOrLies: Array.isArray(wp.authorizedLies)
+                ? wp.authorizedLies.map((l) => ({
+                    topic: l.topic,
+                    coverStory: l.coverStory,
+                    motiveToConceal: wp.secretAgenda || 'Protect own standing',
+                    pressureOrEvidenceThatShiftsThem: l.breakCondition,
+                    willEverFullyConfess: false,
+                  }))
+                : [],
+              knownEvidenceIds: [],
+              dynamicState: {
+                trustInPlayer: 50,
+                stressLevel: 25,
+                defensiveness: 35,
+                confrontedWithEvidenceIds: [],
+                priorStatementsSummary: [],
+              },
+            };
+
+            baseItem.prewrittenWitnessProfile = profile as unknown as Record<string, unknown>;
+            baseItem.prewrittenWitnessPersona = persona;
+          }
+
+          return baseItem;
+        });
+
+        job = await updateJobStage(jobId, {
+          hiddenVaultDraft: normalizedItems,
+          usageSummary: {
+            ...job.usageSummary,
+            llmCalls: job.usageSummary.llmCalls + 1,
+            estimatedCostUsd: Number(
+              (job.usageSummary.estimatedCostUsd + (rawHiddenRes.costUsd || 0)).toFixed(4)
+            ),
+          },
+        });
+      }
+
+      const draftVault: HiddenEvidenceVault = {
+        caseId,
+        schemaVersion: 1,
+        items: job.hiddenVaultDraft || [],
+        scorableFactsVerified: false,
+        uncluedFactIdsExcluded: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      // B19 & B26 (Item 1): Verify clues & lead counts against the REAL hidden evidence vault!
+      let clueReport = verifyHiddenEvidenceCluesAndScorableFacts({
         truth: sealedTruth,
         startingDossier: casePublic.dossier,
         startingPersonas: job.personasDraft!,
-        hiddenVault: null,
-        requestAllowance: casePublic.requestAllowanceTotal,
+        hiddenVault: draftVault,
+        requestAllowance: requestAllowanceTotal,
       });
-      const initialHiddenVault = await truthVault.saveHiddenEvidenceVault({
-        caseId,
-        schemaVersion: 1,
-        items: [],
-        scorableFactsVerified: clueReport.uncluedFactIds.length === 0,
-        uncluedFactIdsExcluded: clueReport.uncluedFactIds,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      });
+
+      // Bounded deterministic clue repair: if any MATERIAL item's clue wasn't verbatim in the starting bundle,
+      // append a brief Clerk disclosure cross-reference note into the cited starting dossier document and re-verify!
+      if (!clueReport.ok && clueReport.uncluedMaterialItemIds.length > 0) {
+        for (const missingId of clueReport.uncluedMaterialItemIds) {
+          const item = draftVault.items.find((i) => i.itemId === missingId);
+          if (!item) continue;
+          const loc = item.clueLocations[0];
+          const targetDoc =
+            casePublic.dossier.find((d) => d.evidenceId === loc?.sourceId) || casePublic.dossier[0];
+          if (targetDoc && targetDoc.pages.length > 0) {
+            const lastPage = targetDoc.pages[targetDoc.pages.length - 1]!;
+            const noteLine = `\n\n[Disclosure Schedule Cross-Reference: ${loc?.clueExcerpt || item.canonicalLabel} (${item.canonicalLabel}) noted during initial collation; not attached in opening bundle.]`;
+            if (!lastPage.body.includes(item.canonicalLabel)) {
+              lastPage.body = `${lastPage.body}${noteLine}`;
+            }
+          }
+        }
+        clueReport = verifyHiddenEvidenceCluesAndScorableFacts({
+          truth: sealedTruth,
+          startingDossier: casePublic.dossier,
+          startingPersonas: job.personasDraft!,
+          hiddenVault: draftVault,
+          requestAllowance: requestAllowanceTotal,
+        });
+      }
+
+      if (!clueReport.ok) {
+        throw new Error(
+          `Hidden evidence verification rejected compiled case: ${clueReport.issues.map((i) => i.detail).join(' | ')}`
+        );
+      }
+
+      draftVault.scorableFactsVerified = clueReport.uncluedFactIds.length === 0;
+      draftVault.uncluedFactIdsExcluded = clueReport.uncluedFactIds;
+      const savedHiddenVault = await truthVault.saveHiddenEvidenceVault(draftVault);
       casePublic.investigativeLeads = extractInvestigativeLeadsFromCase({
         casePublic,
-        hiddenVault: initialHiddenVault,
+        hiddenVault: savedHiddenVault,
       });
+
+      if (casePublic.investigativeLeads.length <= requestAllowanceTotal) {
+        throw new Error(
+          `Hidden evidence lead count (${casePublic.investigativeLeads.length}) did not exceed request allowance (${requestAllowanceTotal}).`
+        );
+      }
 
       await casesRepo.put(caseId, casePublic);
 

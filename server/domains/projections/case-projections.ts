@@ -621,6 +621,32 @@ export function collectUsedInOpenCourtEvidenceIds(casePublic: CasePublic): Set<s
   return usedInOpenCourt;
 }
 
+export function isCastMemberVisibleToOpposingCounsel(
+  member: CasePublic['cast'][number],
+  casePublic: CasePublic
+): boolean {
+  if (!member.privateToSide || member.privateToSide === casePublic.opposingRole) {
+    return true;
+  }
+  if (casePublic.activeWitnessId === member.characterId) {
+    return true;
+  }
+  const calledIds = new Set<string>([
+    ...(casePublic.trialState?.prosecutionWitnessIdsCalled || []),
+    ...(casePublic.trialState?.defenceWitnessIdsCalled || []),
+  ]);
+  if (calledIds.has(member.characterId)) {
+    return true;
+  }
+  const lowerName = member.fullName.trim().toLowerCase();
+  return casePublic.courtTranscript.some(
+    (u) =>
+      !u.struckFromRecord &&
+      (u.speakerId === member.characterId ||
+        (lowerName.length >= 4 && u.text.toLowerCase().includes(lowerName)))
+  );
+}
+
 export function buildOpposingCounselProjection(
   casePublic: CasePublic,
   counselBrief: OpposingCounselPrivateBrief
@@ -674,7 +700,7 @@ export function buildOpposingCounselProjection(
     legalRulesText: formatRulesForPrompt(),
     counselBrief,
     callableCast: casePublic.cast
-      .filter((m) => m.canCallAtTrial)
+      .filter((m) => m.canCallAtTrial && isCastMemberVisibleToOpposingCounsel(m, casePublic))
       .map((m) => ({
         characterId: m.characterId,
         fullName: m.fullName,

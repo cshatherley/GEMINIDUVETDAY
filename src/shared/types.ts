@@ -248,6 +248,7 @@ export interface TranscriptUtterance {
   struckFromRecord: boolean;
   strikeReason?: string;
   isAdvocacyOnly: boolean; // True for openings, closings, procedural arguments
+  isPointOfOrder?: boolean; // True for Point of Order submissions & rulings (never treated as Opening/Closing speeches)
 }
 
 export interface InterviewRecordPublic {
