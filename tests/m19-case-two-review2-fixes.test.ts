@@ -45,7 +45,15 @@ test('Review 2 Items 1, 2, 5, 6, 7: Pre-planned hidden evidence BEFORE Stage 2/4
   let stage4PromptSawWitnessMentions = false;
   let naturalRewriteCalled = false;
 
-  const makeMockCompiler = (opts: { omitOneClueInitially?: boolean; badMaterialBody?: boolean }) =>
+  let hiddenPlanCalls = 0;
+  const hiddenPlanPrompts: string[] = [];
+  const makeMockCompiler = (opts: {
+    omitOneClueInitially?: boolean;
+    badMaterialBody?: boolean;
+    failFirstHiddenPlan?: boolean;
+    alternativeWitnessFields?: boolean;
+    omitWitnessMention?: boolean;
+  }) =>
     createUmpireCompilationService({
       baseDir: tmpDir,
       skipExternalMediaForTest: true,
@@ -200,6 +208,11 @@ test('Review 2 Items 1, 2, 5, 6, 7: Pre-planned hidden evidence BEFORE Stage 2/4
           }
 
           if (params.operation === 'UMPIRE_STAGE_5B_HIDDEN_EVIDENCE') {
+            hiddenPlanCalls += 1;
+            hiddenPlanPrompts.push(params.userPrompt);
+            if (opts.failFirstHiddenPlan && hiddenPlanCalls === 1) {
+              return { costUsd: 0, parsed: { items: [] } as unknown as T };
+            }
             return {
               costUsd: 0,
               parsed: {
@@ -252,11 +265,11 @@ test('Review 2 Items 1, 2, 5, 6, 7: Pre-planned hidden evidence BEFORE Stage 2/4
                       genderPresentation: 'MASCULINE',
                       publicBio: 'Moored beside North Pier on the evening of 14 April 2026.',
                       demeanorSummary: 'Plain-spoken and observant.',
-                      privateMemories: [
+                      [opts.alternativeWitnessFields ? 'memories' : 'privateMemories']: [
                         'Saw Martin Halstead walk past the Customs Quay clock tower at 21:45 carrying only his thermos.',
                         'Saw a younger clerk matching Felix Bramwell hurry out of Shed 3 at 22:25.',
                       ],
-                      knownFacts: ['The fog lamp outside Shed 3 was lit all evening.'],
+                      [opts.alternativeWitnessFields ? 'verifiedPersonalObservations' : 'knownFacts']: ['The fog lamp outside Shed 3 was lit all evening.'],
                       speakingStyle: 'Measured Northern coastal cadence.',
                     },
                   },
@@ -593,7 +606,9 @@ test('Review 2 Items 1, 2, 5, 6, 7: Pre-planned hidden evidence BEFORE Stage 2/4
                     personalStakesAndIncentives: 'Tell the plain truth.',
                     verifiedPersonalObservations: [
                       'Saw Martin Halstead leave at 21:40.',
-                      'Noticed Tugboat Skipper Declan Byrne mooring beside the quay at 21:45.',
+                      opts.omitWitnessMention
+                        ? 'Watched the tide turn beside the quay at 21:45.'
+                        : 'Noticed Tugboat Skipper Declan Byrne mooring beside the quay at 21:45.',
                     ],
                     hearsayOrThingsToldByOthers: [],
                     subjectiveBeliefsAndAssumptions: [],
@@ -707,6 +722,43 @@ test('Review 2 Items 1, 2, 5, 6, 7: Pre-planned hidden evidence BEFORE Stage 2/4
     afterRead101.dossier[0]!.pages[0]!.body.includes(firstLead.exactQuote.slice(0, 40)),
     'Item 2: exactQuote must come verbatim from the opened document'
   );
+
+  // Review 3: a faulty planning reply is retried, alternative memory field names are accepted, a
+  // mention the witness forgot is repaired, and a prosecutor's clues never rest with the Accused.
+  for (const requestedRole of ['DEFENCE', 'PROSECUTION'] as const) {
+    hiddenPlanCalls = 0;
+    hiddenPlanPrompts.length = 0;
+    const compiler = makeMockCompiler({
+      failFirstHiddenPlan: true,
+      alternativeWitnessFields: true,
+      omitWitnessMention: true,
+    });
+    const job = await compiler.startNewGameCompilation({
+      playerId: `player_m19_recovery_${requestedRole}`,
+      requestedRole,
+      difficulty: 'BARRISTER',
+      forceGuidedTutorial: false,
+    });
+    const status = await compiler.waitForJobCompletion(job.jobId);
+    assert.equal(status?.stage, 'READY', `${requestedRole}: ${status?.errorMessage || ''}`);
+    assert.equal(hiddenPlanCalls, 2, 'A faulty planning reply must be asked for again automatically');
+    assert.equal(
+      hiddenPlanPrompts.every((p) => p.includes('char_accused')),
+      requestedRole === 'DEFENCE',
+      'Clues may be planned with the Accused only when the player can interview them'
+    );
+
+    const recoveredVault = (await truthVault.getHiddenEvidenceVault(status!.readyCaseId!))!;
+    const tracedWitness = recoveredVault.items.find((it) => it.itemId === 'hid_mat_wit_1')!;
+    const clue = tracedWitness.clueLocations[0]!;
+    assert.equal(clue.sourceId, 'char_witness_3');
+    const persona = await truthVault.getSinglePersonaKnowledge(status!.readyCaseId!, clue.sourceId);
+    assert.ok(
+      persona!.hearsayOrThingsToldByOthers.some((m) => m.includes('Tugboat Skipper Declan Byrne')),
+      'The repaired mention must be saved in the memories the witness actually uses'
+    );
+    assert.ok(tracedWitness.prewrittenWitnessPersona!.verifiedPersonalObservations.length >= 3);
+  }
 });
 
 test('Review 2 Item 3: 30+ natural witness answers produce clean document/person leads with ZERO verb/junk leads or bundle duplicates', () => {
@@ -957,6 +1009,68 @@ test('Review 2 Items 4, 5, 8: Background PENDING job survives restart, uniform t
   assert.equal(recovered.length, 1);
   assert.equal(recovered[0]!.requestRecord.status, 'UNAVAILABLE');
   assert.equal(recovered[0]!.requestRecord.requestId, 'req_orphaned_restart_1');
+
+  // Review 3: simultaneous page loads and a second server instance deliver a request only once
+  const addPending = (requestId: string, requestedLabel: string) =>
+    ce.casesRepo.transact(c.caseId, (curr) => {
+      if (!curr) throw new Error('missing');
+      const next = structuredClone(curr);
+      next.requestAllowanceTotal = 40;
+      next.requestsUsed = (next.requestsUsed ?? 0) + 1;
+      next.clerkRequests = [
+        ...(next.clerkRequests || []),
+        {
+          requestId,
+          requestedLabel,
+          playerReason: 'Check the routine.',
+          isSomethingElse: true,
+          requestedAt: new Date().toISOString(),
+          status: 'PENDING',
+        },
+      ];
+      return { next, result: next };
+    });
+  let onceCallerWrites = 0;
+  const onceCaller = async ({ operation }: { operation: string }) => {
+    await new Promise((r) => setTimeout(r, 20));
+    if (operation === 'clerk_hunch_referee_judge') {
+      return JSON.stringify({ isGuiltOrInnocenceFishing: false, reason: 'Ordinary record.' });
+    }
+    if (operation === 'clerk_incidental_verify') {
+      return JSON.stringify({ consistent: true, revealsSealedTruth: false, reason: 'Consistent.' });
+    }
+    onceCallerWrites += 1;
+    return JSON.stringify({
+      title: 'Lamp Room Cleaning Rota',
+      summary: 'Ordinary cleaning rota.',
+      body: 'Monday: B. Smith. Tuesday: C. Jones. Wednesday: D. Patel. Lamps wiped down and oil topped up at 17:00 each day.',
+    });
+  };
+  const base = { caseId: c.caseId, courtEngine: ce, truthVault: tv, minNormalizedDelayMs: 5, llmCaller: onceCaller };
+  const beforeRecovery = (await ce.getCase(c.caseId))!.dossier.length;
+  await addPending('req_reload_race', 'Lamp Room Cleaning Rota');
+  await Promise.all([1, 2, 3].map(() => recoverPendingClerkEnquiries(base)));
+  assert.equal(onceCallerWrites, 1, 'Simultaneous page loads must start one recovery only');
+  assert.equal((await ce.getCase(c.caseId))!.dossier.length, beforeRecovery + 1);
+
+  await addPending('req_two_instances', 'Quarterly Window Glazing Invoice');
+  const usedBefore = (await ce.getCase(c.caseId))!.requestsUsed;
+  const twoRuns = await Promise.all(
+    [1, 2].map(async () => {
+      const run = await enqueueClerkEnquiryBackgroundJob({
+        ...base,
+        actorSide: c.playerRole,
+        somethingElseQuery: 'Quarterly Window Glazing Invoice',
+        playerReason: 'Check the routine.',
+        existingPendingRequestId: 'req_two_instances',
+      });
+      return run.completionPromise;
+    })
+  );
+  const afterTwoRuns = (await ce.getCase(c.caseId))!;
+  assert.equal(afterTwoRuns.dossier.length, beforeRecovery + 2, 'A second instance must not file a duplicate');
+  assert.equal(afterTwoRuns.requestsUsed, usedBefore);
+  assert.equal(twoRuns[0]!.requestRecord.grantedEvidenceId, twoRuns[1]!.requestRecord.grantedEvidenceId);
 
   // Item 4: Uniform timing band across MATERIAL, UNAVAILABLE, and slow INCIDENTAL (simulated 250ms/call -> 500ms vs 650ms window)
   const slowIncidentalCaller = async ({ operation }: { operation: string }) => {

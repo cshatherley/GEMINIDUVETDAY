@@ -1536,11 +1536,31 @@ export async function enqueueClerkEnquiryBackgroundJob(params: {
         await new Promise((r) => setTimeout(r, effectiveMinDelayMs - elapsed));
       }
 
-      const { updatedCase, finalRecord, savedEvidence } = await withCaseClerkMutex(
+      const { updatedCase, finalRecord, savedEvidence, settledElsewhere } = await withCaseClerkMutex(
         params.caseId,
         async () => {
           return params.courtEngine.casesRepo.transact(params.caseId, (curr) => {
             if (!curr) throw new Error(`Case ${params.caseId} not found.`);
+
+            // Another run (e.g. a second server instance recovering the same request) may already
+            // have delivered this item. Never file it twice or refund it twice.
+            const alreadySettled = (curr.clerkRequests || []).find(
+              (r) => r.requestId === pendingRecord.requestId && r.status !== 'PENDING'
+            );
+            if (alreadySettled) {
+              return {
+                next: curr,
+                result: {
+                  updatedCase: curr,
+                  finalRecord: alreadySettled,
+                  savedEvidence: curr.dossier.find(
+                    (d) => d.evidenceId === alreadySettled.grantedEvidenceId
+                  ),
+                  settledElsewhere: true,
+                },
+              };
+            }
+
             const nextDossier = [...curr.dossier];
             let persistedEvidence = grantedEvidence;
 
@@ -1639,11 +1659,24 @@ export async function enqueueClerkEnquiryBackgroundJob(params: {
                 updatedCase: nextCase,
                 finalRecord: resolvedRecord,
                 savedEvidence: persistedEvidence,
+                settledElsewhere: false,
               },
             };
           });
         }
       );
+
+      if (settledElsewhere) {
+        return {
+          caseData: updatedCase,
+          requestRecord: finalRecord,
+          grantedEvidence: savedEvidence,
+          grantedWitness: updatedCase.cast.find(
+            (m) => m.characterId === finalRecord.grantedCharacterId
+          ),
+          refunded: finalRecord.status === 'FAILED_REFUNDED',
+        };
+      }
 
       if (finalStatus === 'FULFILLED' && vaultItem) {
         const updatedItem: HiddenEvidenceVaultItem = {
@@ -1714,21 +1747,29 @@ export async function recoverPendingClerkEnquiries(params: {
   const orphaned = (c.clerkRequests || []).filter(
     (r) => r.status === 'PENDING' && !activePendingRequestIds.has(r.requestId)
   );
+  // Claim every request before the first await below, so simultaneous page loads cannot each
+  // start their own copy of the same enquiry.
+  for (const req of orphaned) activePendingRequestIds.add(req.requestId);
+
   const results: SubmitClerkEnquiryResult[] = [];
-  for (const req of orphaned) {
-    const enqueued = await enqueueClerkEnquiryBackgroundJob({
-      caseId: params.caseId,
-      actorSide: c.playerRole,
-      leadId: req.leadId,
-      somethingElseQuery: req.leadId ? undefined : req.requestedLabel,
-      playerReason: req.playerReason,
-      courtEngine: params.courtEngine,
-      truthVault: params.truthVault,
-      minNormalizedDelayMs: params.minNormalizedDelayMs,
-      existingPendingRequestId: req.requestId,
-      llmCaller: params.llmCaller,
-    });
-    results.push(await enqueued.completionPromise);
+  try {
+    for (const req of orphaned) {
+      const enqueued = await enqueueClerkEnquiryBackgroundJob({
+        caseId: params.caseId,
+        actorSide: c.playerRole,
+        leadId: req.leadId,
+        somethingElseQuery: req.leadId ? undefined : req.requestedLabel,
+        playerReason: req.playerReason,
+        courtEngine: params.courtEngine,
+        truthVault: params.truthVault,
+        minNormalizedDelayMs: params.minNormalizedDelayMs,
+        existingPendingRequestId: req.requestId,
+        llmCaller: params.llmCaller,
+      });
+      results.push(await enqueued.completionPromise);
+    }
+  } finally {
+    for (const req of orphaned) activePendingRequestIds.delete(req.requestId);
   }
   return results;
 }
