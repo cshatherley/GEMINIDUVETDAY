@@ -186,12 +186,25 @@ export const HiddenEvidenceClueLocationSchema = z.object({
 
 export const HiddenEvidenceVaultItemSchema = z.object({
   itemId: z.string().min(2),
+  publicLeadId: z.string().min(6).optional(), // Random opaque lead_<hex> shown to player (never leaks itemId or category)
   category: HiddenEvidenceCategorySchema, // Fixed at compilation: MATERIAL | INCIDENTAL | UNAVAILABLE
   targetKind: z.enum(['DOCUMENT', 'WITNESS']),
   canonicalLabel: z.string().min(3),
   aliases: z.array(z.string()).default([]),
   clueLocations: z.array(HiddenEvidenceClueLocationSchema).default([]),
   siblingEvidenceId: z.string().optional(), // e.g. April bank statement paired with March statement
+  // Truth links preserved from Stage 5B so discovered MATERIAL items receive full scoring & debrief credit (Item 9):
+  relevantFactIds: z.array(z.string()).optional(),
+  trueRole: z
+    .enum([
+      'KEY_INCULPATORY_PROOF',
+      'KEY_EXCULPATORY_ANCHOR',
+      'PLAUSIBLE_RED_HERRING',
+      'AMBIGUOUS_DUAL_USE',
+      'CORROBORATING_CONTEXT',
+    ])
+    .optional(),
+  hiddenExplanation: z.string().optional(),
   // Populated at compilation for MATERIAL items; permanently cached on first request for INCIDENTAL items:
   prewrittenDocument: z.record(z.string(), z.unknown()).optional(),
   prewrittenWitnessProfile: z.record(z.string(), z.unknown()).optional(),
@@ -200,6 +213,7 @@ export const HiddenEvidenceVaultItemSchema = z.object({
   unavailableReason: z.string().optional(),
   consistencyNotes: z.string().optional(),
   cachedGeneratedAt: z.string().optional(),
+  assignedEvidenceId: z.string().optional(), // Actual DOC-20X assigned when saved to dossier (Item 5 & Item 9)
   unlockedBySides: z.array(z.enum(['PROSECUTION', 'DEFENCE'])).default([]),
 });
 

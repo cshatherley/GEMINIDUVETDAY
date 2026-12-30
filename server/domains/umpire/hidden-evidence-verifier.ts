@@ -29,6 +29,8 @@ export interface ClueVerificationReport {
   issues: ClueVerificationIssue[];
   verifiedMaterialItemIds: string[];
   uncluedMaterialItemIds: string[];
+  uncluedAllItemIds: string[];
+  verifiedAllItemIds: string[];
   verifiedFactIds: string[];
   uncluedFactIds: string[];
   totalLeadCount: number;
@@ -153,22 +155,25 @@ export function verifyHiddenEvidenceCluesAndScorableFacts(params: {
 
   const verifiedMaterialItemIds: string[] = [];
   const uncluedMaterialItemIds: string[] = [];
+  const uncluedAllItemIds: string[] = [];
+  const verifiedAllItemIds: string[] = [];
   const items = params.hiddenVault?.items || [];
 
-  // 1. Verify every MATERIAL hidden item has a real clue in the starting bundle or witness knowledge
+  // 1. Verify EVERY hidden item (MATERIAL, INCIDENTAL, UNAVAILABLE) against starting bundle or witness knowledge
   for (const item of items) {
-    if (item.category !== 'MATERIAL') continue;
-
     let clueFound = false;
     for (const loc of item.clueLocations) {
       const sourceText = startingCorpus.bySourceId.get(loc.sourceId);
-      if (sourceText && textSupportsExcerptOrTerms(sourceText, loc.clueExcerpt, 2)) {
+      if (
+        sourceText &&
+        (textSupportsExcerptOrTerms(sourceText, item.canonicalLabel, 2) ||
+          textSupportsExcerptOrTerms(sourceText, loc.clueExcerpt, 2))
+      ) {
         clueFound = true;
         break;
       }
     }
     if (!clueFound) {
-      // Fallback: check canonical label or any alias directly against starting corpus
       for (const probe of [item.canonicalLabel, ...item.aliases]) {
         if (textSupportsExcerptOrTerms(startingCorpus.fullText, probe, 2)) {
           clueFound = true;
@@ -178,14 +183,18 @@ export function verifyHiddenEvidenceCluesAndScorableFacts(params: {
     }
 
     if (clueFound) {
-      verifiedMaterialItemIds.push(item.itemId);
+      verifiedAllItemIds.push(item.itemId);
+      if (item.category === 'MATERIAL') verifiedMaterialItemIds.push(item.itemId);
     } else {
-      uncluedMaterialItemIds.push(item.itemId);
-      issues.push({
-        kind: 'UNCLUED_MATERIAL_ITEM',
-        targetId: item.itemId,
-        detail: `MATERIAL hidden item "${item.canonicalLabel}" (${item.itemId}) has no discoverable clue in the starting dossier or accessible starting witness knowledge.`,
-      });
+      uncluedAllItemIds.push(item.itemId);
+      if (item.category === 'MATERIAL') {
+        uncluedMaterialItemIds.push(item.itemId);
+        issues.push({
+          kind: 'UNCLUED_MATERIAL_ITEM',
+          targetId: item.itemId,
+          detail: `MATERIAL hidden item "${item.canonicalLabel}" (${item.itemId}) has no discoverable clue in the starting dossier or accessible starting witness knowledge.`,
+        });
+      }
     }
   }
 
@@ -235,14 +244,14 @@ export function verifyHiddenEvidenceCluesAndScorableFacts(params: {
     }
   }
 
-  // 4. Verify total leads exceed request allowance when hidden vault is active (B20)
+  // 4. Verify genuinely discoverable clued leads exceed request allowance when hidden vault is active (B20 & Item 2)
   const allowance = params.requestAllowance ?? 0;
-  const totalLeadCount = items.length;
+  const totalLeadCount = verifiedAllItemIds.length;
   if (items.length > 0 && allowance > 0 && totalLeadCount <= allowance) {
     issues.push({
       kind: 'INSUFFICIENT_TOTAL_LEADS',
       targetId: params.truth.caseId,
-      detail: `Total hidden leads (${totalLeadCount}) must exceed request allowance (${allowance}) so counsel must prioritise.`,
+      detail: `Discoverable clued hidden leads (${totalLeadCount} of ${items.length}) must exceed request allowance (${allowance}) so counsel must prioritise.`,
     });
   }
 
@@ -251,6 +260,8 @@ export function verifyHiddenEvidenceCluesAndScorableFacts(params: {
     issues,
     verifiedMaterialItemIds,
     uncluedMaterialItemIds,
+    uncluedAllItemIds,
+    verifiedAllItemIds,
     verifiedFactIds,
     uncluedFactIds,
     totalLeadCount,

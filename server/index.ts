@@ -92,7 +92,9 @@ import {
 import { createPostVerdictRevealService } from './domains/reveal/post-verdict.js';
 import { synthesizeSpokenClip } from './domains/umpire/media-pipeline.js';
 import {
+  enqueueClerkEnquiryBackgroundJob,
   precheckSomethingElseLead,
+  recoverPendingClerkEnquiries,
   submitClerkEnquiryRequest,
 } from './domains/referee/clerk-enquiries.js';
 import {
@@ -805,6 +807,13 @@ export async function createAppServer(_overrides?: unknown) {
         res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
         return;
       }
+      if ((c.clerkRequests || []).some((r) => r.status === 'PENDING')) {
+        void recoverPendingClerkEnquiries({
+          caseId: c.caseId,
+          courtEngine: defaultCourtEngine,
+          truthVault: defaultTruthVault,
+        }).catch(() => {});
+      }
       const withRef = c.caseReferenceCode
         ? c
         : { ...c, caseReferenceCode: computeCaseReferenceCode(c.caseId) };
@@ -820,9 +829,11 @@ export async function createAppServer(_overrides?: unknown) {
   // Dossier & Notebook Actions
   app.post('/api/cases/:caseId/dossier/:evidenceId/read', async (req, res, next) => {
     try {
+      const hiddenVault = await defaultTruthVault.getHiddenEvidenceVault(req.params.caseId);
       const updated = await defaultCourtEngine.markEvidenceRead(
         req.params.caseId,
-        req.params.evidenceId
+        req.params.evidenceId,
+        hiddenVault
       );
       res.json({
         caseData: updated,
@@ -950,11 +961,32 @@ export async function createAppServer(_overrides?: unknown) {
         leadId: z.string().optional(),
         somethingElseQuery: z.string().max(300).optional(),
         playerReason: z.string().max(1200).default(''),
+        async: z.boolean().optional(),
       });
       const body = Schema.parse(req.body);
       const c = await defaultCourtEngine.getCase(req.params.caseId);
       if (!c) {
         res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      if (body.async) {
+        const enqueued = await enqueueClerkEnquiryBackgroundJob({
+          caseId: c.caseId,
+          actorSide: c.playerRole,
+          leadId: body.leadId,
+          somethingElseQuery: body.somethingElseQuery,
+          playerReason: body.playerReason,
+          courtEngine: defaultCourtEngine,
+          truthVault: defaultTruthVault,
+        });
+        void enqueued.completionPromise.catch(() => {});
+        res.status(202).json({
+          caseData: enqueued.caseData,
+          requestRecord: enqueued.requestRecord,
+          pending: enqueued.requestRecord.status === 'PENDING',
+          refunded: false,
+          guidedPrompt: getGuidedApprenticeshipPromptForState(enqueued.caseData),
+        });
         return;
       }
       const out = await submitClerkEnquiryRequest({

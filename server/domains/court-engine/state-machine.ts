@@ -436,7 +436,11 @@ export function createCourtEngine(baseDir?: string) {
     /**
      * Mark evidence as read, toggle bookmark, or update private notebook.
      */
-    async markEvidenceRead(caseId: string, evidenceId: string): Promise<CasePublic> {
+    async markEvidenceRead(
+      caseId: string,
+      evidenceId: string,
+      hiddenVault?: HiddenEvidenceVault | null
+    ): Promise<CasePublic> {
       return casesRepo.transact(caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${caseId} not found.`);
         const exists = curr.dossier.some((d) => d.evidenceId === evidenceId);
@@ -448,6 +452,13 @@ export function createCourtEngine(baseDir?: string) {
         }
         if (curr.isGuidedTutorial && !curr.hints.completedTutorialCheckpoints.includes('READ_FIRST_DOCUMENT')) {
           curr.hints.completedTutorialCheckpoints.push('READ_FIRST_DOCUMENT');
+        }
+        // Review 2 Item 2: Surface leads ONLY once the player actually opens the document mentioning them!
+        if (hiddenVault !== undefined) {
+          curr.investigativeLeads = extractInvestigativeLeadsFromCase({
+            casePublic: curr,
+            hiddenVault,
+          });
         }
         curr.updatedAt = new Date().toISOString();
         return { next: curr, result: curr };
