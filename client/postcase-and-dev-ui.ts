@@ -212,7 +212,7 @@ export function renderPostCaseScoringAndAnalysis(
             <span class="badge ${vj.playerSucceeded ? 'badge-admitted' : 'badge-excluded'}">${esc(vj.verdict.replace(/_/g, ' '))}</span>
           </div>
           <p style="font-size:0.84rem;color:var(--text-secondary);margin:0 0 0.5rem;">
-            <strong>${esc(vj.presidingJudgeName)}</strong> decided strictly on the closed Court Record under <em>${esc(vj.burdenAndStandardApplied)}</em>—with no knowledge of what really happened behind the scenes.
+            <strong>${esc(vj.presidingJudgeName)}</strong> decided strictly on the closed Court Record (${esc(vj.burdenAndStandardApplied)})—with no knowledge of what really happened behind the scenes.
           </p>
           ${
             vj.acceptedFacts.length > 0
