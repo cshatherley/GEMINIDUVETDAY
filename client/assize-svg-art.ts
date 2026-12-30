@@ -39,7 +39,7 @@ export function renderAssizeCrestSvg(size = 44): string {
 }
 
 export function renderWaxSealSvg(cracking = false): string {
-  return `<svg class="assize-wax-seal-svg ${cracking ? 'is-cracking' : ''}" width="64" height="64" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  return `<svg class="assize-wax-seal-svg ${cracking ? 'is-cracking' : ''}" width="68" height="68" viewBox="0 0 68 68" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <defs>
       <radialGradient id="waxGrad" cx="38%" cy="34%" r="66%">
         <stop offset="0%" stop-color="#c43b48"/>
@@ -47,32 +47,57 @@ export function renderWaxSealSvg(cracking = false): string {
         <stop offset="100%" stop-color="#531018"/>
       </radialGradient>
     </defs>
-    <path d="M32 4 C37 4 41 7 45 8 C50 9 54 13 56 18 C58 23 60 28 59 33 C58 38 57 44 53 48 C49 52 45 57 39 58 C34 59 29 60 24 58 C19 56 13 54 10 49 C7 44 4 38 5 32 C6 26 6 20 10 15 C14 10 19 6 25 5 C27 4.5 30 4 32 4 Z" fill="url(#waxGrad)" stroke="#3d0b11" stroke-width="1.5"/>
-    <circle cx="32" cy="32" r="19" fill="none" stroke="#e5b8b8" stroke-opacity="0.45" stroke-width="1.4" stroke-dasharray="2 2"/>
-    <path d="M32 21 V41 M24 26 H40 M24 26 L21 33 H27 Z M40 26 L37 33 H43 Z" stroke="#f4d7b0" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <path class="wax-crack-line" d="M34 9 L30 22 L36 33 L29 44 L33 56" stroke="#18080a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M34 4 C39 4 43 7 47 8 C52 9 56 13 58 18 C60 23 63 29 62 34 C61 39 60 46 56 50 C52 54 47 60 41 61 C36 62 31 63 26 61 C21 59 14 56 11 51 C8 46 4 40 5 34 C6 28 7 21 11 16 C15 11 20 6 26 5 C29 4.5 32 4 34 4 Z" fill="url(#waxGrad)" stroke="#3d0b11" stroke-width="1.5"/>
+    <circle cx="34" cy="34" r="22" fill="none" stroke="#f0d5b4" stroke-opacity="0.52" stroke-width="1.2" stroke-dasharray="2 2"/>
+    <path d="M34 16 L46 21 V32 C46 40 40.5 46 34 49.5 C27.5 46 22 40 22 32 V21 L34 16 Z" fill="rgba(45,8,12,0.32)" stroke="#f4d7b0" stroke-width="1.4"/>
+    <path d="M34 23 V41 M27.5 27.5 H40.5 M27.5 27.5 L25 33.5 H30 Z M40.5 27.5 L38 33.5 H43 Z" stroke="#f7e2be" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="34" y="57.5" text-anchor="middle" fill="#f4d7b0" font-size="5.3" font-family="serif" letter-spacing="1.2" opacity="0.88">NEW ALBION</text>
+    <path class="wax-crack-line" d="M36 8 L31 23 L38 35 L30 47 L35 60" stroke="#18080a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>`;
 }
 
 export function renderLetterpressVerdictStamp(
   verdict: 'GUILTY' | 'NOT_GUILTY',
-  subtitle: string
+  subtitle: string,
+  judgmentDate?: string
 ): string {
   const isGuilty = verdict === 'GUILTY';
   const label = isGuilty ? 'GUILTY' : 'NOT GUILTY';
+  const formattedDate =
+    judgmentDate ||
+    new Date().toLocaleDateString('en-GB', {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    });
   return `
     <div class="verdict-letterpress-stamp ${isGuilty ? 'stamp-guilty' : 'stamp-not-guilty'}" data-testid="verdict-letterpress-stamp">
       <div class="verdict-letterpress-inner">
-        <div class="verdict-letterpress-kicker">HIGH COURT OF ASSIZE · JUDGMENT ENTERED</div>
+        <div class="verdict-letterpress-crest">${renderAssizeCrestSvg(32)}</div>
+        <div class="verdict-letterpress-kicker">HIGH COURT OF ASSIZE OF NEW ALBION · JUDGMENT ENTERED</div>
         <div class="verdict-letterpress-word">${label}</div>
         <div class="verdict-letterpress-sub">${subtitle}</div>
+        <div class="verdict-letterpress-date">${formattedDate}</div>
       </div>
     </div>
   `;
 }
 
 export function renderSvgIcon(
-  name: 'scales' | 'folder' | 'eye' | 'leads' | 'mic' | 'notes' | 'transcript',
+  name:
+    | 'scales'
+    | 'folder'
+    | 'eye'
+    | 'leads'
+    | 'mic'
+    | 'notes'
+    | 'transcript'
+    | 'audio'
+    | 'mute'
+    | 'copy'
+    | 'lock'
+    | 'skip'
+    | 'check',
   size = 15
 ): string {
   const common = `width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block;vertical-align:-2px;flex-shrink:0;" aria-hidden="true"`;
@@ -91,5 +116,17 @@ export function renderSvgIcon(
       return `<svg ${common}><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="14 3 14 9 20 9"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`;
     case 'transcript':
       return `<svg ${common}><path d="M4 5h16M4 10h16M4 15h11M4 20h8"/></svg>`;
+    case 'audio':
+      return `<svg ${common}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5.5a9.5 9.5 0 0 1 0 13"/></svg>`;
+    case 'mute':
+      return `<svg ${common}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>`;
+    case 'copy':
+      return `<svg ${common}><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+    case 'lock':
+      return `<svg ${common}><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
+    case 'skip':
+      return `<svg ${common}><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>`;
+    case 'check':
+      return `<svg ${common}><polyline points="20 6 9 17 4 12"/></svg>`;
   }
 }

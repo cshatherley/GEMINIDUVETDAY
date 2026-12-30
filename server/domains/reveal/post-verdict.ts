@@ -209,7 +209,7 @@ export function classifyUnusedEvidenceFourGroups(params: {
         reason:
           link.trueRole === 'AMBIGUOUS_DUAL_USE'
             ? `Double-edged exhibit read and tactically withheld to avoid handing ${casePublic.opposingRole.toLowerCase()} counsel cross-examination ammunition (${cleanProse(link.hiddenExplanation)}). Zero penalty.`
-            : `Harmful or distracting item (${link.trueRole.replace(/_/g, ' ')}) wisely kept off the Court Record. Zero penalty.`,
+            : `Harmful or distracting item (${link.trueRole === 'PLAUSIBLE_RED_HERRING' ? 'misleading lead' : 'adverse evidence'}) wisely kept off the Court Record. Zero penalty.`,
         penalized: false,
       });
     } else if (link.trueRole === 'CORROBORATING_CONTEXT') {

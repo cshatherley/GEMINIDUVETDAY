@@ -219,6 +219,7 @@ interface AppState {
 
   clerkEnquiryInFlight: boolean;
   clerkEnquiryPrecheckMsg: string | null;
+  waxSealCracking: boolean;
 
   // Modals
   activeModal:
@@ -413,6 +414,7 @@ const state: AppState = {
   activeMonologueStopper: null,
   clerkEnquiryInFlight: false,
   clerkEnquiryPrecheckMsg: null,
+  waxSealCracking: false,
 
   activeModal: null,
 };
@@ -936,7 +938,7 @@ function renderCompilingView(): string {
                 ${
                   audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === job.umpireGreetingAudioUrl
                     ? '⏹ Stop Chief Clerk Greeting'
-                    : '🔊 Play Chief Clerk Greeting'
+                    : `${renderSvgIcon('audio', 13)} Play Chief Clerk Greeting`
                 }
               </button>
               <audio
@@ -1029,7 +1031,7 @@ function renderDossierTab(c: CasePublic): string {
             <span><strong>SLOT ${slot} · ${esc(doc.evidenceId)}</strong> (${esc(doc.documentDate)})</span>
             <div style="display:flex;gap:0.35rem;align-items:center;">
               <button type="button" class="btn-copy-chip ${state.lastCopiedBadgeKey === copyKey ? 'copied-flash' : ''}" data-copy-doc="${esc(doc.evidenceId)}">
-                ${state.lastCopiedBadgeKey === copyKey ? '✓ Copied' : '📋 Copy'}
+                ${state.lastCopiedBadgeKey === copyKey ? '✓ Copied' : `${renderSvgIcon('copy', 13)} Copy`}
               </button>
               <span class="badge ${docSt.badgeClass}" style="${docSt.badgeClass ? '' : 'color:var(--ink-vellum);border-color:rgba(0,0,0,0.25);'}">${esc(docSt.shortLabel)}</span>
             </div>
@@ -1199,9 +1201,9 @@ function renderDossierTab(c: CasePublic): string {
         const leftAllow = Math.max(0, totalAllow - usedAllow);
         const openLeads = leads.filter((l) => l.status === 'OPEN');
         return `
-          <details class="chamber-card" style="padding:0.7rem 0.85rem;margin-bottom:0.8rem;border-color:var(--accent-brass);" data-testid="clerk-enquiries-panel">
+          <details id="clerk-enquiries-panel" class="chamber-card" style="padding:0.7rem 0.85rem;margin-bottom:0.8rem;border-color:var(--accent-brass);" data-testid="clerk-enquiries-panel">
             <summary style="cursor:pointer;font-weight:700;font-size:0.95rem;display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
-              <span>🔎 Investigative Leads &amp; Clerk Enquiries (${openLeads.length} open)</span>
+              <span>${renderSvgIcon('leads', 15)} Investigative Leads &amp; Clerk Enquiries (${openLeads.length} open)</span>
               <span class="badge badge-brass">${leftAllow} of ${totalAllow} requests left</span>
             </summary>
             ${
@@ -1349,7 +1351,7 @@ function renderDossierTab(c: CasePublic): string {
                   data-copy-doc="${esc(selectedDoc.evidenceId)}"
                   title="Copy full document with reference ID, date, provenance &amp; all pages"
                 >
-                  ${isDocCopied ? '✓ Copied' : `📋 Copy ${pageCount > 1 ? `All ${pageCount} Pages` : 'Document'}`}
+                  ${isDocCopied ? '✓ Copied' : `${renderSvgIcon('copy', 13)} Copy ${pageCount > 1 ? `All ${pageCount} Pages` : 'Document'}`}
                 </button>
               </div>
             </div>
@@ -1391,7 +1393,7 @@ function renderDossierTab(c: CasePublic): string {
                     class="btn-copy-chip ${isDocCopied ? 'copied-flash' : ''}"
                     data-copy-doc="${esc(selectedDoc.evidenceId)}"
                   >
-                    ${isDocCopied ? '✓ Copied' : '📋 Copy Transcript'}
+                    ${isDocCopied ? '✓ Copied' : `${renderSvgIcon('copy', 13)} Copy Transcript`}
                   </button>
                   <button
                     type="button"
@@ -1401,7 +1403,7 @@ function renderDossierTab(c: CasePublic): string {
                     ${
                       audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === selectedDoc.audioUrl
                         ? '⏹ Stop Audio'
-                        : '🔊 Play Exhibit'
+                        : `${renderSvgIcon('audio', 13)} Play Exhibit`
                     }
                   </button>
                 </div>
@@ -1445,7 +1447,7 @@ function renderDossierTab(c: CasePublic): string {
               class="btn-copy-chip ${isDocCopied ? 'copied-flash' : ''}"
               data-copy-doc="${esc(selectedDoc.evidenceId)}"
             >
-              ${isDocCopied ? '✓ Copied' : '📋 Copy Document'}
+              ${isDocCopied ? '✓ Copied' : `${renderSvgIcon('copy', 13)} Copy Document`}
             </button>
             <button type="button" class="btn btn-compact" data-bookmark-doc="${esc(selectedDoc.evidenceId)}">
               ${bookSet.has(selectedDoc.evidenceId) ? '★ Bookmarked' : '☆ Bookmark'}
@@ -1563,7 +1565,7 @@ function renderCourtroomTurnBanner(c: CasePublic): string {
                   class="btn btn-brass btn-compact"
                   style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.73rem;"
                 >
-                  ⏭ Skip Audio
+                  ${renderSvgIcon('skip', 13)} Skip Audio
                 </button>`
               : ''
           }
@@ -1782,8 +1784,8 @@ function renderSpeakTab(c: CasePublic): string {
                     >
                       ${
                         audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === c.opponentClosingAudioUrl
-                          ? '⏭ Skip Audio'
-                          : '🔊 Play Spoken Speech'
+                          ? `${renderSvgIcon('skip', 13)} Skip Audio`
+                          : `${renderSvgIcon('audio', 13)} Play Spoken Speech`
                       }
                     </button>`
                   : `<button
@@ -1792,10 +1794,10 @@ function renderSpeakTab(c: CasePublic): string {
                       data-retry-speech-audio="OPPONENT_CLOSING"
                       style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.75rem;"
                     >
-                      🔊 Try the audio again
+                      ${renderSvgIcon('audio', 13)} Try the audio again
                     </button>`
               }
-              <button type="button" class="btn-copy-chip" data-copy-opponent-closing="1">📋 Copy</button>
+              <button type="button" class="btn-copy-chip" data-copy-opponent-closing="1">${renderSvgIcon('copy', 13)} Copy</button>
             </div>
           </div>
           ${
@@ -1847,8 +1849,8 @@ function renderSpeakTab(c: CasePublic): string {
                           >
                             ${
                               audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === c.opponentOpeningAudioUrl
-                                ? '⏭ Skip Audio'
-                                : '🔊 Hear Opening'
+                                ? `${renderSvgIcon('skip', 13)} Skip Audio`
+                                : `${renderSvgIcon('audio', 13)} Hear Opening`
                             }
                           </button>`
                         : `<button
@@ -1857,10 +1859,10 @@ function renderSpeakTab(c: CasePublic): string {
                             data-retry-speech-audio="OPPONENT_OPENING"
                             style="min-height:30px;padding:0.15rem 0.55rem;font-size:0.75rem;"
                           >
-                            🔊 Try the audio again
+                            ${renderSvgIcon('audio', 13)} Try the audio again
                           </button>`
                     }
-                    <button type="button" class="btn-copy-chip" data-copy-utterance="${esc(opponentOpeningUtt.utteranceId)}">📋 Copy</button>
+                    <button type="button" class="btn-copy-chip" data-copy-utterance="${esc(opponentOpeningUtt.utteranceId)}">${renderSvgIcon('copy', 13)} Copy</button>
                   </div>
                 </div>
                 <p style="white-space:pre-wrap;font-size:0.93rem;line-height:1.5;margin:0;">${esc(opponentOpeningUtt.text)}</p>
@@ -1876,7 +1878,7 @@ function renderSpeakTab(c: CasePublic): string {
             <span class="badge badge-brass">${isOpening ? `Assize Opening Address (${playerSideTitle})` : `Final Closing Speech (${playerSideTitle})`}</span>
             ${
               playerUtterance
-                ? `<button type="button" class="btn-copy-chip" data-copy-utterance="${esc(playerUtterance.utteranceId)}">📋 Copy Delivered Speech</button>`
+                ? `<button type="button" class="btn-copy-chip" data-copy-utterance="${esc(playerUtterance.utteranceId)}">${renderSvgIcon('copy', 13)} Copy Delivered Speech</button>`
                 : ''
             }
           </div>
@@ -2114,7 +2116,7 @@ function renderSpeakTab(c: CasePublic): string {
                       </div>
                       ${
                         eff.state.lastHandoverAudioUrl
-                          ? `<button type="button" class="btn btn-compact" style="min-height:26px;padding:0.08rem 0.45rem;font-size:0.72rem;" data-play-recorded-clip="${esc(eff.state.lastHandoverAudioUrl)}">🔊 Replay</button>`
+                          ? `<button type="button" class="btn btn-compact" style="min-height:26px;padding:0.08rem 0.45rem;font-size:0.72rem;" data-play-recorded-clip="${esc(eff.state.lastHandoverAudioUrl)}">${renderSvgIcon('audio', 13)} Replay</button>`
                           : ''
                       }
                      </div>`
@@ -2140,12 +2142,12 @@ function renderSpeakTab(c: CasePublic): string {
                 <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
                   ${
                     audioCtrl.isClipPlaying
-                      ? `<button type="button" id="btn-skip-opponent-audio" class="btn btn-brass btn-compact" style="min-height:32px;padding:0.15rem 0.6rem;font-size:0.76rem;">⏭ Skip Audio</button>`
-                      : `<button type="button" id="btn-hear-crown-opening" class="btn btn-compact" style="min-height:32px;padding:0.15rem 0.6rem;font-size:0.76rem;">🔊 Hear Crown Opening</button>`
+                      ? `<button type="button" id="btn-skip-opponent-audio" class="btn btn-brass btn-compact" style="min-height:32px;padding:0.15rem 0.6rem;font-size:0.76rem;">${renderSvgIcon('skip', 13)} Skip Audio</button>`
+                      : `<button type="button" id="btn-hear-crown-opening" class="btn btn-compact" style="min-height:32px;padding:0.15rem 0.6rem;font-size:0.76rem;">${renderSvgIcon('audio', 13)} Hear Crown Opening</button>`
                   }
                   ${
                     crownOpeningUtt
-                      ? `<button type="button" class="btn-copy-chip" data-copy-utterance="${esc(crownOpeningUtt.utteranceId)}">📋 Copy</button>`
+                      ? `<button type="button" class="btn-copy-chip" data-copy-utterance="${esc(crownOpeningUtt.utteranceId)}">${renderSvgIcon('copy', 13)} Copy</button>`
                       : ''
                   }
                 </div>
@@ -2242,7 +2244,7 @@ function renderSpeakTab(c: CasePublic): string {
                                 <span>#${u.sequenceNumber} · ${esc(u.speakerName)} ${u.struckFromRecord ? '(STRUCK)' : ''}</span>
                                 ${
                                   u.spokenAudioUrl
-                                    ? `<button type="button" class="btn-copy-chip" style="min-height:22px;padding:0.04rem 0.36rem;font-size:0.66rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}">🔊 Replay</button>`
+                                    ? `<button type="button" class="btn-copy-chip" style="min-height:22px;padding:0.04rem 0.36rem;font-size:0.66rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}">${renderSvgIcon('audio', 13)} Replay</button>`
                                     : ''
                                 }
                               </div>
@@ -2276,7 +2278,7 @@ function renderSpeakTab(c: CasePublic): string {
                 </button>
                 ${
                   audioCtrl.isClipPlaying
-                    ? `<button id="btn-skip-opponent-audio" class="btn btn-compact" type="button">⏭ Skip Audio</button>`
+                    ? `<button id="btn-skip-opponent-audio" class="btn btn-compact" type="button">${renderSvgIcon('skip', 13)} Skip Audio</button>`
                     : ''
                 }
                 <button
@@ -2319,7 +2321,7 @@ function renderSpeakTab(c: CasePublic): string {
                             <span>#${u.sequenceNumber} · ${esc(u.speakerName)} ${u.struckFromRecord ? '(STRUCK)' : ''}</span>
                             ${
                               u.spokenAudioUrl
-                                ? `<button type="button" class="btn-copy-chip" style="min-height:22px;padding:0.04rem 0.36rem;font-size:0.66rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}" title="Replay saved audio (no cost, does not advance trial)">🔊 Replay</button>`
+                                ? `<button type="button" class="btn-copy-chip" style="min-height:22px;padding:0.04rem 0.36rem;font-size:0.66rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}" title="Replay saved audio (no cost, does not advance trial)">${renderSvgIcon('audio', 13)} Replay</button>`
                                 : ''
                             }
                           </div>
@@ -2355,7 +2357,7 @@ function renderSpeakTab(c: CasePublic): string {
                         data-pick-char="${esc(m.characterId)}"
                         title="${esc(m.preTrialAccessReason)}"
                       >
-                        ${lockedPre ? '🔒 ' : ''}${esc(m.fullName)} (${esc(formatCastRoleDisplay(m, c))})
+                        ${lockedPre ? `${renderSvgIcon('lock', 12)} ` : ''}${esc(m.fullName)} (${esc(formatCastRoleDisplay(m, c))})
                       </button>
                     `;
                   })
@@ -2468,7 +2470,7 @@ function renderSpeakTab(c: CasePublic): string {
         ${
           isExam && !canQuestionCurrentChar
             ? `<div data-testid="out-of-turn-lock-notice" style="margin-top:0.5rem;padding:0.48rem 0.65rem;border-radius:var(--radius-sm);background:rgba(180,48,54,0.16);border:1px solid hsla(356,56%,48%,0.5);font-size:0.81rem;color:var(--text-primary);">
-                🔒 <strong>Questioning Locked:</strong> ${
+                ${renderSvgIcon('lock', 13)} <strong>Questioning Locked:</strong> ${
                   eff.turnOwner === 'OPPOSING_COUNSEL'
                     ? `${esc(oppMember?.fullName || 'Opposing Counsel')} currently holds the floor (${esc(eff.examinationLabel)}). You may raise an Objection above or prepare questions in your Court Pad below.`
                     : !c.activeWitnessId
@@ -2683,7 +2685,7 @@ function renderSpeakTab(c: CasePublic): string {
 
         ${
           state.avatarVideoState === 'MUTED'
-            ? `<button id="btn-unmute-avatar" class="btn btn-brass btn-compact btn-block" style="margin-top:0.5rem;" type="button">🔊 Tap to Unmute Live Witness Video Audio</button>`
+            ? `<button id="btn-unmute-avatar" class="btn btn-brass btn-compact btn-block" style="margin-top:0.5rem;" type="button">${renderSvgIcon('audio', 13)} Tap to Unmute Live Witness Video Audio</button>`
             : ''
         }
 
@@ -2779,7 +2781,7 @@ function renderSpeakTab(c: CasePublic): string {
             data-copy-full-transcript="${isPrep ? 'INTERVIEW' : 'COURT'}"
             ${relevantTranscript.length === 0 ? 'disabled' : ''}
           >
-            ${state.lastCopiedBadgeKey === fullTranscriptCopyKey ? '✓ Copied Full Transcript' : '📋 Copy Full Transcript'}
+            ${state.lastCopiedBadgeKey === fullTranscriptCopyKey ? '✓ Copied Full Transcript' : `${renderSvgIcon('copy', 13)} Copy Full Transcript`}
           </button>
           <input
             id="input-transcript-search"
@@ -2814,12 +2816,12 @@ function renderSpeakTab(c: CasePublic): string {
                       ${u.struckFromRecord ? '<strong style="color:#e57373;">STRUCK</strong>' : ''}
                       ${
                         u.spokenAudioUrl
-                          ? `<button type="button" class="btn-copy-chip" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}" title="Replay saved spoken audio (no cost, does not advance trial)">🔊 Replay</button>`
+                          ? `<button type="button" class="btn-copy-chip" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;" data-play-recorded-clip="${esc(u.spokenAudioUrl)}" title="Replay saved spoken audio (no cost, does not advance trial)">${renderSvgIcon('audio', 13)} Replay</button>`
                           : ''
                       }
                       ${
                         u.speakerRole !== 'PLAYER_COUNSEL' && !u.isAdvocacyOnly
-                          ? `<button type="button" class="btn-copy-chip ${state.lastCopiedBadgeKey === qaCopyKey ? 'copied-flash' : ''}" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;" data-copy-qa="${esc(u.utteranceId)}" title="Copy Counsel question + Witness answer">${state.lastCopiedBadgeKey === qaCopyKey ? '✓ Q&amp;A' : '📋 Q&amp;A'}</button>`
+                          ? `<button type="button" class="btn-copy-chip ${state.lastCopiedBadgeKey === qaCopyKey ? 'copied-flash' : ''}" style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;" data-copy-qa="${esc(u.utteranceId)}" title="Copy Counsel question + Witness answer">${state.lastCopiedBadgeKey === qaCopyKey ? '✓ Q&amp;A' : `${renderSvgIcon('copy', 13)} Q&amp;A`}</button>`
                           : ''
                       }
                       <button
@@ -2829,7 +2831,7 @@ function renderSpeakTab(c: CasePublic): string {
                         data-copy-utterance="${esc(u.utteranceId)}"
                         title="Copy Turn #${u.sequenceNumber}"
                       >
-                        ${state.lastCopiedBadgeKey === turnCopyKey ? '✓ Copied' : '📋 Copy'}
+                        ${state.lastCopiedBadgeKey === turnCopyKey ? '✓ Copied' : `${renderSvgIcon('copy', 13)} Copy`}
                       </button>
                       ${
                         u.speakerRole === 'PLAYER_COUNSEL' && !c.verdict
@@ -2983,7 +2985,7 @@ function renderNotebookTab(c: CasePublic): string {
             class="btn-copy-chip ${state.lastCopiedBadgeKey === 'notebook:full' ? 'copied-flash' : ''}"
             data-copy-full-notebook="1"
           >
-            ${state.lastCopiedBadgeKey === 'notebook:full' ? '✓ Copied Notebook' : '📋 Copy Full Notebook'}
+            ${state.lastCopiedBadgeKey === 'notebook:full' ? '✓ Copied Notebook' : `${renderSvgIcon('copy', 13)} Copy Full Notebook`}
           </button>
         </div>
         <h2 style="font-size:1.35rem;margin:0.35rem 0 0.2rem;">Private Case Theory &amp; Teleprompter Notes</h2>
@@ -3042,7 +3044,7 @@ function renderNotebookTab(c: CasePublic): string {
             data-copy-all-pins="1"
             ${c.notebook.annotations.length === 0 ? 'disabled' : ''}
           >
-            ${state.lastCopiedBadgeKey === 'pins:all' ? '✓ Copied All Pins' : '📋 Copy All Pins'}
+            ${state.lastCopiedBadgeKey === 'pins:all' ? '✓ Copied All Pins' : `${renderSvgIcon('copy', 13)} Copy All Pins`}
           </button>
         </div>
         ${
@@ -3063,7 +3065,7 @@ function renderNotebookTab(c: CasePublic): string {
                       style="min-height:24px;padding:0.08rem 0.42rem;font-size:0.68rem;"
                       data-copy-pin="${esc(an.annotationId)}"
                     >
-                      ${state.lastCopiedBadgeKey === `pin:${an.annotationId}` ? '✓ Copied' : '📋 Copy'}
+                      ${state.lastCopiedBadgeKey === `pin:${an.annotationId}` ? '✓ Copied' : `${renderSvgIcon('copy', 13)} Copy`}
                     </button>
                   </div>
                   <div style="font-size:0.9rem;margin-top:0.25rem;white-space:pre-wrap;">${esc(an.noteText)}</div>
@@ -3112,7 +3114,7 @@ function renderNotebookTab(c: CasePublic): string {
                       data-copy-q-sheet="${esc(m.characterId)}"
                       data-copy-q-scope="BOTH"
                     >
-                      ${state.lastCopiedBadgeKey === qCopyKey ? '✓ Copied' : '📋 Copy Sheets'}
+                      ${state.lastCopiedBadgeKey === qCopyKey ? '✓ Copied' : `${renderSvgIcon('copy', 13)} Copy Sheets`}
                     </button>
                     <button
                       type="button"
@@ -3155,7 +3157,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
               <span>${
                 state.devAuthorized && c.verdict.provider && c.verdict.model
                   ? `IMMUTABLE LOCK · ${esc(c.verdict.provider.toUpperCase())} (${esc(c.verdict.model)})`
-                  : 'IMMUTABLE JUDICIAL SEAL'
+                  : 'OFFICIAL JUDGMENT SEAL'
               }</span>
               ${
                 verdictRevealed
@@ -3165,7 +3167,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                       class="btn-copy-chip ${state.lastCopiedBadgeKey === 'verdict:judgment' ? 'copied-flash' : ''}"
                       data-copy-verdict="1"
                     >
-                      ${state.lastCopiedBadgeKey === 'verdict:judgment' ? '✓ Copied Judgment' : '📋 Copy Judgment'}
+                      ${state.lastCopiedBadgeKey === 'verdict:judgment' ? '✓ Copied Judgment' : `${renderSvgIcon('copy', 13)} Copy Judgment`}
                     </button>`
                   : ''
               }
@@ -3181,7 +3183,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
             ${
               !verdictRevealed
                 ? `<button id="btn-skip-to-final-verdict" type="button" class="btn btn-compact btn-brass" data-testid="btn-skip-to-final-verdict">
-                    ⏭ Skip to Final Verdict
+                    ${renderSvgIcon('skip', 13)} Skip to Final Verdict
                    </button>`
                 : ''
             }
@@ -3200,7 +3202,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                       ${
                         audioCtrl.isClipPlaying && audioCtrl.activeClipUrl === c.verdict.spokenAudioUrl
                           ? '⏹ Stop Judgment'
-                          : '🔊 Play Spoken Judgment'
+                          : `${renderSvgIcon('audio', 13)} Play Spoken Judgment`
                       }
                     </button>
                   </div>
@@ -3222,7 +3224,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                     class="btn btn-compact btn-brass"
                     data-retry-speech-audio="VERDICT"
                   >
-                    🔊 Try the audio again
+                    ${renderSvgIcon('audio', 13)} Try the audio again
                   </button>
                  </div>`
           }
@@ -3258,7 +3260,14 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                 <div data-testid="final-verdict-pronouncement" style="padding:0.85rem;background:var(--bg-vellum-alt);border:2px solid var(--accent-brass);border-radius:var(--radius-sm);margin-top:0.65rem;">
                   ${renderLetterpressVerdictStamp(
                     c.verdict.verdict,
-                    c.verdict.playerSucceeded ? 'COUNSEL SUCCEEDED' : 'COUNSEL DEFEATED'
+                    c.verdict.playerSucceeded ? 'COUNSEL SUCCEEDED' : 'COUNSEL DEFEATED',
+                    c.updatedAt
+                      ? new Date(c.updatedAt).toLocaleDateString('en-GB', {
+                          day: 'numeric',
+                          month: 'long',
+                          year: 'numeric',
+                        })
+                      : undefined
                   )}
                   <p style="font-weight:700;font-size:1.03rem;margin:0.45rem 0;">${esc(c.verdict.headlineSummary)}</p>
                   ${
@@ -3270,7 +3279,7 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                 ${
                   !state.postVerdictReveal
                     ? `<div style="display:flex;flex-direction:column;align-items:center;gap:0.45rem;margin-top:1rem;">
-                        ${renderWaxSealSvg(false)}
+                        ${renderWaxSealSvg(state.waxSealCracking)}
                         <button id="btn-unseal-truth" class="btn btn-crimson btn-block" type="button">
                           Break Wax Seal &amp; View Performance Score + What Really Happened
                         </button>
@@ -3486,7 +3495,7 @@ function renderWorkspaceView(): string {
             </span>
             ${
               c.caseReferenceCode
-                ? `<button type="button" class="docket-ref-pill" data-copy-ref="${esc(c.caseReferenceCode)}" title="Tap to copy Docket Reference ID for cross-device recovery"><span>${esc(c.caseReferenceCode)}</span><span>📋</span></button>`
+                ? `<button type="button" class="docket-ref-pill" data-copy-ref="${esc(c.caseReferenceCode)}" title="Tap to copy Docket Reference ID for cross-device recovery"><span>${esc(c.caseReferenceCode)}</span><span>${renderSvgIcon('copy', 12)}</span></button>`
                 : ''
             }
             ${
@@ -3497,7 +3506,7 @@ function renderWorkspaceView(): string {
           </div>
         </div>
         <button id="btn-open-settings" class="btn btn-compact" style="padding:0.35rem 0.65rem;" type="button">
-          ${audioCtrl.mix.quietMode ? '🔇 Quiet' : '🔊 Audio'}
+          ${audioCtrl.mix.quietMode ? `${renderSvgIcon('mute', 14)} Quiet` : `${renderSvgIcon('audio', 14)} Audio`}
         </button>
       </header>
 
@@ -3651,19 +3660,19 @@ function renderWorkspaceView(): string {
       <!-- Mobile Thumb-Zone Bottom Tab Bar -->
       <nav class="bottom-tab-bar" aria-label="Lawyer Workspace Navigation">
         <button id="tab-dossier" type="button" class="tab-btn ${state.activeTab === 'DOSSIER' ? 'active' : ''}" data-tab="DOSSIER">
-          <span>📁 Dossier</span>
+          <span>${renderSvgIcon('folder', 15)} Dossier</span>
           <span style="font-family:var(--font-mono);font-size:0.68rem;">${c.notebook.readEvidenceIds.length}/${c.dossier.length}</span>
         </button>
         <button id="tab-speak" type="button" class="tab-btn ${state.activeTab === 'SPEAK' ? 'active' : ''}" data-tab="SPEAK">
-          <span>🎙 Speak</span>
+          <span>${renderSvgIcon('mic', 15)} Speak</span>
           <span style="font-family:var(--font-mono);font-size:0.68rem;">${audioCtrl.liveCallOpen ? 'LIVE' : 'Voice'}</span>
         </button>
         <button id="tab-notebook" type="button" class="tab-btn ${state.activeTab === 'NOTEBOOK' ? 'active' : ''}" data-tab="NOTEBOOK">
-          <span>✒ Notebook</span>
+          <span>${renderSvgIcon('notes', 15)} Notebook</span>
           <span style="font-family:var(--font-mono);font-size:0.68rem;">${c.notebook.annotations.length + c.notebook.timelineEntries.length}</span>
         </button>
         <button id="tab-docket" type="button" class="tab-btn ${state.activeTab === 'DOCKET' ? 'active' : ''}" data-tab="DOCKET">
-          <span>⚖ Court</span>
+          <span>${renderSvgIcon('scales', 15)} Court</span>
           <span style="font-family:var(--font-mono);font-size:0.68rem;">${c.verdict ? 'VERDICT' : `${admittedCount} Adm`}</span>
         </button>
       </nav>
@@ -7169,16 +7178,20 @@ function bindDomEvents(): void {
   const btnUnseal = document.getElementById('btn-unseal-truth');
   if (btnUnseal) {
     btnUnseal.onclick = async () => {
+      state.waxSealCracking = true;
+      audioCtrl.playUiChime('SEAL');
+      render();
+      await new Promise((r) => setTimeout(r, 520));
       state.loadingMessage = 'Unsealing what really happened & reviewing the trial…';
       render();
       try {
         const out = await apiClient.unsealTruthReveal(c.caseId);
         state.postVerdictReveal = out.reveal;
         state.currentCase = out.caseData;
-        audioCtrl.playUiChime('SEAL');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not unseal the full case record yet', 'WARN');
       } finally {
+        state.waxSealCracking = false;
         state.loadingMessage = null;
         render();
       }

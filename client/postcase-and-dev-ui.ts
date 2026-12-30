@@ -21,6 +21,7 @@ import type {
   ThinkingProvider,
 } from '../src/shared/types.js';
 import type { SessionUsageSummaryPublic, VaultRotationStatusPublic } from './api-client.js';
+import { renderSvgIcon } from './assize-svg-art.js';
 
 function esc(s: string | number | undefined | null): string {
   return String(s ?? '')
@@ -28,6 +29,27 @@ function esc(s: string | number | undefined | null): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function formatPlainEvidenceRole(role: string | undefined | null): string {
+  switch (String(role || '').toUpperCase()) {
+    case 'KEY_INCULPATORY_PROOF':
+    case 'KEY_PROOF':
+      return 'Key Prosecution Evidence';
+    case 'KEY_EXCULPATORY_ANCHOR':
+    case 'EXCULPATORY_ANCHOR':
+      return 'Key Defence Evidence';
+    case 'PLAUSIBLE_RED_HERRING':
+    case 'RED_HERRING':
+      return 'Misleading Lead';
+    case 'AMBIGUOUS_DUAL_USE':
+      return 'Double-Edged Evidence';
+    case 'CORROBORATING_CONTEXT':
+    case 'CORROBORATING_DETAIL':
+      return 'Supporting Context';
+    default:
+      return String(role || 'Supporting Evidence').replace(/_/g, ' ');
+  }
 }
 
 export function renderPostCaseScoringAndAnalysis(
@@ -40,7 +62,7 @@ export function renderPostCaseScoringAndAnalysis(
   return `
     <section id="post-case-analysis-root" class="chamber-card" style="border-color:var(--accent-brass);padding:1rem;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.6rem;">
-        <span class="badge badge-brass">POST-TRIAL ADVOCACY REVIEW &amp; UNSEALED RECORD</span>
+        <span class="badge badge-brass">POST-TRIAL ADVOCACY REVIEW &amp; WHAT REALLY HAPPENED</span>
         <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
           <button
             id="btn-copy-postcase-report"
@@ -48,7 +70,7 @@ export function renderPostCaseScoringAndAnalysis(
             class="btn-copy-chip"
             data-copy-postcase="1"
           >
-            📋 Copy Full Report
+            ${renderSvgIcon('copy', 13)} Copy Full Report
           </button>
           <span class="badge badge-crimson">${esc(rev.verdictVsTruthOutcome.replace(/_/g, ' '))}</span>
         </div>
@@ -127,7 +149,7 @@ export function renderPostCaseScoringAndAnalysis(
                       <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.3rem;">
                         <strong>${esc(me.evidenceId)}: ${esc(me.title)}</strong>
                         <div>
-                          <span class="badge">${esc(me.trueRole.replace(/_/g, ' '))}</span>
+                          <span class="badge">${esc(formatPlainEvidenceRole(me.trueRole))}</span>
                           <span class="badge badge-crimson">${esc(me.statusAtClose.replace(/_/g, ' '))}</span>
                         </div>
                       </div>
@@ -496,7 +518,7 @@ export function renderPostCaseScoringAndAnalysis(
               (ea) => `
             <div style="padding:0.55rem;background:var(--bg-panel);border-radius:var(--radius-sm);font-size:0.84rem;">
               <strong>${esc(ea.evidenceId)}: ${esc(ea.title)}</strong>
-              <span class="badge" style="margin-left:0.35rem;">${esc(ea.trueRoleInCase)}</span>
+              <span class="badge" style="margin-left:0.35rem;">${esc(formatPlainEvidenceRole(ea.trueRoleInCase))}</span>
               <span class="badge ${ea.wasAdmittedInCourt ? 'badge-admitted' : ''}" style="margin-left:0.25rem;">${ea.wasAdmittedInCourt ? 'Admitted' : ea.wasExaminedByPlayer ? 'Read Only' : 'Unread'}</span>
               <div style="color:var(--text-secondary);margin-top:0.2rem;">${esc(ea.impactNote)}</div>
             </div>

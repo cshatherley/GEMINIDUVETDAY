@@ -122,7 +122,7 @@ export function getGuidedApprenticeshipPromptForState(casePublic: CasePublic): {
       return {
         stepTitle: 'Apprenticeship Complete',
         guidanceText: CASE_1_GRADUATION_QUOTE,
-        suggestedNextAction: 'Unseal the Canonical Truth Comparison or start Case 2 on your own.',
+        suggestedNextAction: 'Break the wax seal to see what really happened, or start Case 2 on your own.',
       };
     default:
       return null;
