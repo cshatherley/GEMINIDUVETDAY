@@ -234,7 +234,7 @@ export function renderPostCaseScoringAndAnalysis(
       <!-- 5. Full Revelation of What Objectively Happened -->
       <div style="margin-bottom:1.1rem;padding:0.75rem;background:hsla(356,50%,16%,0.25);border:1px solid var(--accent-crimson);border-radius:var(--radius-sm);">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.35rem;">
-          <h3 style="font-size:1.25rem;">What Actually Happened (Unsealed Ground Truth)</h3>
+          <h3 style="font-size:1.25rem;">What Actually Happened (Unsealed Record)</h3>
           <span class="badge badge-crimson">${esc(rev.actualAccusedGuilt.replace(/_/g, ' '))}</span>
         </div>
         <p style="white-space:pre-wrap;font-size:0.92rem;margin:0 0 0.7rem;">${esc(rev.objectiveNarrativeSummary)}</p>

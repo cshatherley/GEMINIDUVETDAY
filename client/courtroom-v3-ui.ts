@@ -12,6 +12,7 @@
  */
 
 import type { CasePublic, CharacterPublicProfile, EvidenceItemPublic } from '../src/shared/types.js';
+import { PORTRAIT_SILHOUETTE_SVG_DATA_URI, renderSvgIcon } from './assize-svg-art.js';
 
 export interface CourtroomV3Slots {
   caseData: CasePublic;
@@ -22,6 +23,7 @@ export interface CourtroomV3Slots {
   benchStatusLabel: string;
   liveMicActive: boolean;
   micMuted: boolean;
+  isCharacterSpeaking?: boolean;
   currentQuestionHtml: string;
   actionConsoleHtml: string;
   transcriptHtml: string;
@@ -44,6 +46,7 @@ export interface CourtroomV3Slots {
     courtQuestions: number;
     exhibits: number;
     admittedExhibits: number;
+    openLeads?: number;
   };
   opponentCounselName: string;
   isOpponentTurn: boolean;
@@ -60,6 +63,7 @@ export function renderCourtroomV3Layout(slots: CourtroomV3Slots): string {
     benchStatusLabel,
     liveMicActive,
     micMuted,
+    isCharacterSpeaking = false,
     currentQuestionHtml,
     actionConsoleHtml,
     transcriptHtml,
@@ -75,6 +79,9 @@ export function renderCourtroomV3Layout(slots: CourtroomV3Slots): string {
   const playerIsProsecution = c.playerRole === 'PROSECUTION';
   const crownIsYou = playerIsProsecution;
   const defenceIsYou = !playerIsProsecution;
+  const openLeadsCount =
+    privateCounts.openLeads ??
+    (c.investigativeLeads || []).filter((l) => l.status === 'OPEN').length;
 
   const renderPlayerBenchCard = (sideTitle: string, accentClass: 'crown' | 'defence') => {
     const isActiveTurn = !isOpponentTurn;
@@ -98,7 +105,7 @@ export function renderCourtroomV3Layout(slots: CourtroomV3Slots): string {
                     “${esc(nextPreparedQuestion.text)}”
                     ${
                       nextPreparedQuestion.linkedEvidenceId
-                        ? `<button type="button" class="badge badge-brass" style="margin-left:0.25rem;cursor:pointer;font-size:0.64rem;" data-peek-exhibit="${esc(nextPreparedQuestion.linkedEvidenceId)}">👁 ${esc(nextPreparedQuestion.linkedEvidenceId)}</button>`
+                        ? `<button type="button" class="badge badge-brass" style="margin-left:0.25rem;cursor:pointer;font-size:0.64rem;" data-peek-exhibit="${esc(nextPreparedQuestion.linkedEvidenceId)}">${renderSvgIcon('eye', 12)} ${esc(nextPreparedQuestion.linkedEvidenceId)}</button>`
                         : ''
                     }
                   </span>
@@ -124,9 +131,9 @@ export function renderCourtroomV3Layout(slots: CourtroomV3Slots): string {
             <span>Court Sheet</span>
             <strong>${privateCounts.courtQuestions}</strong>
           </button>
-          <button type="button" class="courtroom-v3-quick-chip" data-tab="NOTEBOOK">
-            <span>Interview Sheet</span>
-            <strong>${privateCounts.interviewQuestions}</strong>
+          <button type="button" class="courtroom-v3-quick-chip" data-open-leads-drawer="1" data-testid="btn-courtroom-leads-drawer">
+            <span>${renderSvgIcon('leads', 13)} Leads &amp; Clerk</span>
+            <strong>${openLeadsCount}</strong>
           </button>
           <button type="button" class="courtroom-v3-quick-chip" data-tab="DOSSIER">
             <span>Exhibits</span>
@@ -182,7 +189,7 @@ export function renderCourtroomV3Layout(slots: CourtroomV3Slots): string {
       <!-- 1. TOP BAR: JUDGE'S BENCH · COMMENTS & RULINGS -->
       <section class="courtroom-v3-bench-bar" data-testid="courtroom-v3-judges-bench">
         <div class="courtroom-v3-bench-bar-left">
-          <div class="courtroom-v3-panel-kicker">⚖ JUDGE’S BENCH · ${esc(judgeName.toUpperCase())} · COMMENTS &amp; RULINGS</div>
+          <div class="courtroom-v3-panel-kicker">${renderSvgIcon('scales', 13)} JUDGE’S BENCH · ${esc(judgeName.toUpperCase())} · COMMENTS &amp; RULINGS</div>
           <div class="courtroom-v3-bench-comment">${esc(latestBenchComment)}</div>
         </div>
         <div class="courtroom-v3-bench-bar-right">
@@ -193,7 +200,7 @@ export function renderCourtroomV3Layout(slots: CourtroomV3Slots): string {
             </span>
           </div>
           <button type="button" id="btn-v3-point-of-order" class="btn btn-compact" data-open-point-of-order="1" style="min-height:36px;padding:0.25rem 0.65rem;font-size:0.76rem;">
-            ⚖ Point of Order
+            ${renderSvgIcon('scales', 14)} Point of Order
           </button>
         </div>
       </section>
@@ -203,24 +210,27 @@ export function renderCourtroomV3Layout(slots: CourtroomV3Slots): string {
         <section class="courtroom-v3-panel courtroom-v3-witness-box" data-testid="courtroom-v3-witness-box">
           <div class="courtroom-v3-panel-head">
             <span>THE WITNESS BOX</span>
-            <span class="badge ${liveMicActive && !micMuted ? 'badge-admitted' : ''}" style="font-size:0.68rem;">
+            <span class="badge ${isCharacterSpeaking ? 'badge-brass' : liveMicActive && !micMuted ? 'badge-admitted' : ''}" style="font-size:0.68rem;">
               ${
-                liveMicActive
-                  ? micMuted
-                    ? 'MIC MUTED'
-                    : 'LIVE MICROPHONE'
-                  : c.activeWitnessId === char.characterId
-                    ? 'SWORN IN BOX'
-                    : 'IN COURT'
+                isCharacterSpeaking
+                  ? 'SPEAKING'
+                  : liveMicActive
+                    ? micMuted
+                      ? 'MIC MUTED'
+                      : 'LIVE MICROPHONE'
+                    : c.activeWitnessId === char.characterId
+                      ? 'SWORN IN BOX'
+                      : 'IN COURT'
               }
             </span>
           </div>
 
-          <div class="courtroom-v3-portrait-frame">
+          <div class="courtroom-v3-portrait-frame ${isCharacterSpeaking ? 'is-speaking-highlight' : ''}">
             <img
-              src="${esc(char.avatarConfig.fallbackPortraitUrl)}"
+              src="${esc(char.avatarConfig.fallbackPortraitUrl || PORTRAIT_SILHOUETTE_SVG_DATA_URI)}"
               alt="${esc(char.fullName)}"
               class="courtroom-v3-portrait-img"
+              onerror="this.onerror=null;this.src='${PORTRAIT_SILHOUETTE_SVG_DATA_URI}';"
             />
             <div class="courtroom-v3-portrait-overlay">
               <div class="courtroom-v3-witness-name">${esc(char.fullName)}</div>
@@ -249,8 +259,8 @@ export function renderCourtroomV3Layout(slots: CourtroomV3Slots): string {
             <span>EVIDENCE &amp; EXHIBITS</span>
             ${
               featuredExhibit
-                ? `<button type="button" class="btn btn-compact btn-brass" data-peek-exhibit="${esc(featuredExhibit.evidenceId)}" style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.72rem;">👁 Inspect Exhibit</button>`
-                : `<button type="button" class="btn btn-compact" data-tab="DOSSIER" style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.72rem;">📁 Open Dossier</button>`
+                ? `<button type="button" class="btn btn-compact btn-brass" data-peek-exhibit="${esc(featuredExhibit.evidenceId)}" style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.72rem;">${renderSvgIcon('eye', 13)} Inspect Exhibit</button>`
+                : `<button type="button" class="btn btn-compact" data-tab="DOSSIER" style="min-height:28px;padding:0.12rem 0.55rem;font-size:0.72rem;">${renderSvgIcon('folder', 13)} Open Dossier</button>`
             }
           </div>
 

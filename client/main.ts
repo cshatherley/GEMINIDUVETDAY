@@ -26,6 +26,13 @@ import {
   searchEntireCaseRecord,
 } from '../src/shared/case-search.js';
 import { renderCourtroomV3Layout } from './courtroom-v3-ui.js';
+import {
+  PORTRAIT_SILHOUETTE_SVG_DATA_URI,
+  renderAssizeCrestSvg,
+  renderLetterpressVerdictStamp,
+  renderSvgIcon,
+  renderWaxSealSvg,
+} from './assize-svg-art.js';
 import { STAGE_LABELS } from '../src/shared/rules.js';
 import {
   deriveEffectiveTrialState,
@@ -227,7 +234,15 @@ interface AppState {
     | 'CONFIRM_CONSULTATION'
     | 'FIX_STT_TYPO'
     | 'PIN_NOTE'
-    | 'COPY_FALLBACK';
+    | 'COPY_FALLBACK'
+    | 'LEADS_DRAWER';
+  clerkEnquiryDidYouMean?: { leadId: string; label: string } | null;
+  clerkEnquiryPendingConfirm?: {
+    leadId?: string;
+    somethingElseQuery?: string;
+    label: string;
+    reason: string;
+  } | null;
   modalTargetEvidenceId?: string;
   modalTargetUtteranceId?: string;
   modalObjectionTargetEvidenceId?: string;
@@ -402,12 +417,33 @@ const state: AppState = {
   activeModal: null,
 };
 
+function markVerdictOutcomeRevealed(caseId: string): void {
+  state.verdictOutcomeRevealedByCase[caseId] = true;
+  try {
+    localStorage.setItem(`trs_verdict_revealed_${caseId}`, '1');
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function isVerdictOutcomeRevealed(c: CasePublic): boolean {
   if (!c.verdict) return false;
   if (c.currentStage === 'POST_TRIAL_REVEAL' || Boolean(state.postVerdictReveal)) {
     return true;
   }
-  return state.verdictOutcomeRevealedByCase[c.caseId] !== false;
+  if (state.verdictOutcomeRevealedByCase[c.caseId] === true) {
+    return true;
+  }
+  try {
+    if (localStorage.getItem(`trs_verdict_revealed_${c.caseId}`) === '1') {
+      state.verdictOutcomeRevealedByCase[c.caseId] = true;
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  // Review Item 19: Never default to true on a reload while reasons are still being delivered!
+  return false;
 }
 
 function syncDefaultLibraryTab(): void {
@@ -794,25 +830,30 @@ function renderArrivalView(): string {
     <main class="arrival-hero">
       <header class="arrival-topbar">
         <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+          ${renderAssizeCrestSvg(30)}
           <span class="badge badge-brass">Old St. Jude’s Sessions House</span>
           ${
             state.devAuthorized
-              ? `<span class="badge" style="background:hsl(204,68%,36%);color:#fff;border-color:hsl(204,80%,65%);">🛠 DEV MODE</span>`
+              ? `<span class="badge" style="background:hsl(204,68%,36%);color:#fff;border-color:hsl(204,80%,65%);">DEV MODE</span>`
               : ''
           }
         </div>
         <div style="display:flex;gap:0.45rem;">
           <button id="btn-open-rules" class="btn btn-compact" type="button">Assize Code</button>
-          <button id="btn-open-settings" class="btn btn-compact" type="button">Audio &amp; Vault</button>
+          <button id="btn-open-settings" class="btn btn-compact" type="button">Audio &amp; Settings</button>
         </div>
       </header>
 
       <section class="arrival-center">
+        <div style="display:flex;justify-content:center;margin-bottom:0.35rem;">${renderAssizeCrestSvg(52)}</div>
         <div class="jurisdiction-kicker">High Court of Assize · Metropolitan Circuit of New Albion</div>
         <h1 class="hero-title">THE RECORD STANDS</h1>
         <p class="hero-subtitle">Advocacy, Live Cross-Examination &amp; The Blind Bench</p>
         <p class="hero-lead">
-          Every brief is compiled fresh by the Umpire around a sealed objective truth. Question witnesses naturally with your voice, decide what enters the closed Court Record, and argue before an independent Judge who never sees what really happened.
+          Every brief is prepared fresh around a sealed hidden truth. Question witnesses naturally with your voice, decide what enters the closed Court Record, and argue before an independent Judge who never sees what really happened.
+        </p>
+        <p class="ai-disclosure-footer" style="padding:0 0 0.5rem;">
+          All witnesses, opposing counsel, and the Presiding Judge in this fictional courtroom game are played by AI.
         </p>
 
         ${
@@ -821,11 +862,11 @@ function renderArrivalView(): string {
             !state.providers.anthropicJudge?.configured)
             ? `
           <div class="chamber-card" style="border-color:var(--accent-amber-warn);">
-            <span class="badge badge-brass">One-Time Cloud Vault Setup</span>
+            <span class="badge badge-brass">One-Time Setup</span>
             <p style="margin:0.4rem 0 0.7rem;font-size:0.9rem;">
-              Live AI keys are not yet loaded in this Cloud Run vault. Tap below to paste your <code>.env</code> once over HTTPS—keys are encrypted with AES-256-GCM and stored durably in Firestore.
+              Live AI keys are not yet loaded. Tap below to open Audio &amp; Settings.
             </p>
-            <button id="btn-setup-vault-banner" class="btn btn-brass btn-block" type="button">Open Audio &amp; Vault to Paste .env Keys</button>
+            <button id="btn-setup-vault-banner" class="btn btn-brass btn-block" type="button">Open Audio &amp; Settings</button>
           </div>
         `
             : ''
@@ -1192,16 +1233,47 @@ function renderDossierTab(c: CasePublic): string {
               />
               ${
                 state.clerkEnquiryPrecheckMsg
-                  ? `<div style="font-size:0.8rem;color:var(--accent-brass-strong);padding:0.35rem 0.5rem;background:var(--bg-elevated);border-radius:var(--radius-sm);">${esc(state.clerkEnquiryPrecheckMsg)}</div>`
+                  ? `<div style="font-size:0.8rem;color:var(--accent-brass-strong);padding:0.45rem 0.55rem;background:var(--bg-elevated);border:1px solid var(--accent-brass);border-radius:var(--radius-sm);">
+                      <div>${esc(state.clerkEnquiryPrecheckMsg)}</div>
+                      ${
+                        state.clerkEnquiryDidYouMean
+                          ? `<div style="margin-top:0.4rem;display:flex;gap:0.4rem;flex-wrap:wrap;">
+                               <button type="button" id="btn-clerk-didyoumean-yes" class="btn btn-brass btn-compact">
+                                 Yes, request “${esc(state.clerkEnquiryDidYouMean.label)}”
+                               </button>
+                               <button type="button" id="btn-clerk-didyoumean-no" class="btn btn-compact">
+                                 No, request what I typed instead
+                               </button>
+                             </div>`
+                          : ''
+                      }
+                    </div>`
                   : ''
               }
               <label style="font-size:0.8rem;color:var(--text-secondary);">
                 2. Why do you want this? (Saved privately for your debrief — spelling never matters):
-                <input id="input-clerk-reason" class="input-field" type="text" placeholder="Optional note on what you hope to check…" style="margin-top:0.2rem;" />
+                <div style="display:flex;gap:0.35rem;align-items:center;margin-top:0.2rem;">
+                  <input id="input-clerk-reason" class="input-field" type="text" placeholder="Optional note on what you hope to check…" style="flex:1;" />
+                  <button type="button" id="btn-speak-clerk-reason" class="btn btn-compact" title="Speak your reason" style="min-height:38px;padding:0.2rem 0.55rem;white-space:nowrap;">
+                    ${renderSvgIcon('mic', 14)} Speak
+                  </button>
+                </div>
               </label>
-              <button type="submit" class="btn btn-brass btn-compact" ${leftAllow <= 0 || state.clerkEnquiryInFlight ? 'disabled' : ''}>
-                3. Request from Clerk (Uses 1 of ${leftAllow} left)
-              </button>
+              ${
+                state.clerkEnquiryPendingConfirm
+                  ? `<div id="clerk-confirm-box" style="padding:0.55rem;background:hsla(42,60%,20%,0.25);border:1px solid var(--accent-brass);border-radius:var(--radius-sm);font-size:0.82rem;">
+                      <div style="margin-bottom:0.4rem;">
+                        Confirm: use <strong>1 of ${leftAllow}</strong> remaining Clerk enquiries to request <strong>“${esc(state.clerkEnquiryPendingConfirm.label)}”</strong>?
+                      </div>
+                      <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+                        <button type="button" id="btn-clerk-confirm-yes" class="btn btn-brass btn-compact">Confirm Request</button>
+                        <button type="button" id="btn-clerk-confirm-cancel" class="btn btn-compact">Cancel</button>
+                      </div>
+                    </div>`
+                  : `<button type="submit" class="btn btn-brass btn-compact" ${leftAllow <= 0 || state.clerkEnquiryInFlight ? 'disabled' : ''}>
+                      3. Request from Clerk (Uses 1 of ${leftAllow} left)
+                    </button>`
+              }
             </form>
           </details>
         `;
@@ -1684,11 +1756,12 @@ function renderSpeakTab(c: CasePublic): string {
         (u) =>
           u.stage === c.currentStage &&
           u.speakerRole === 'PLAYER_COUNSEL' &&
-          u.isAdvocacyOnly
+          u.isAdvocacyOnly &&
+          !u.isPointOfOrder
       );
     const opponentOpeningUtt = isOpening
       ? c.courtTranscript.find(
-          (u) => u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly
+          (u) => u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly && !u.isPointOfOrder
         )
       : undefined;
 
@@ -1987,7 +2060,7 @@ function renderSpeakTab(c: CasePublic): string {
   const crownOpeningUtt =
     isExam && eff.subPhase === 'OPPONENT_OPENING_DUE'
       ? c.courtTranscript.find(
-          (u) => u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly
+          (u) => u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly && !u.isPointOfOrder
         )
       : undefined;
 
@@ -2736,7 +2809,7 @@ function renderSpeakTab(c: CasePublic): string {
                   return `
                 <div class="utterance-card ${u.speakerRole === 'PLAYER_COUNSEL' ? 'player' : ''} ${u.struckFromRecord ? 'struck' : ''}">
                   <div class="utterance-header">
-                    <span>#${u.sequenceNumber} · <strong>${esc(u.speakerName)}</strong> ${u.isAdvocacyOnly ? '(PROCEDURAL / ADVOCACY)' : ''}</span>
+                    <span>#${u.sequenceNumber} · <strong>${esc(u.speakerName)}</strong> ${u.isPointOfOrder ? '(Point of Order)' : u.isAdvocacyOnly ? '(Court Speech / Ruling)' : ''}</span>
                     <span style="display:inline-flex;align-items:center;gap:0.28rem;flex-wrap:wrap;">
                       ${u.struckFromRecord ? '<strong style="color:#e57373;">STRUCK</strong>' : ''}
                       ${
@@ -3170,22 +3243,24 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                 )
                 .join('')}
             </ul>
-            <div style="font-family:var(--font-mono);font-size:0.74rem;color:var(--ink-vellum-muted);margin-top:0.5rem;">
-              Court Record SHA-256: ${esc(c.verdict.inputRecordHash.slice(0, 24))}…
-            </div>
+            ${
+              state.devAuthorized
+                ? `<div style="font-family:var(--font-mono);font-size:0.74rem;color:var(--ink-vellum-muted);margin-top:0.5rem;">
+                    Court Record SHA-256: ${esc(c.verdict.inputRecordHash.slice(0, 24))}…
+                  </div>`
+                : ''
+            }
           </div>
 
           ${
             verdictRevealed
               ? `
                 <div data-testid="final-verdict-pronouncement" style="padding:0.85rem;background:var(--bg-vellum-alt);border:2px solid var(--accent-brass);border-radius:var(--radius-sm);margin-top:0.65rem;">
-                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.45rem;">
-                    <h2 style="font-size:1.7rem;margin:0;">VERDICT: ${esc(c.verdict.verdict.replace('_', ' '))}</h2>
-                    <span class="badge ${c.verdict.playerSucceeded ? 'badge-admitted' : 'badge-excluded'}" style="font-size:0.86rem;padding:0.35rem 0.7rem;">
-                      ${c.verdict.playerSucceeded ? 'COUNSEL SUCCEEDED' : 'COUNSEL DEFEATED'}
-                    </span>
-                  </div>
-                  <p style="font-weight:700;font-size:1.03rem;margin:0 0 0.45rem;">${esc(c.verdict.headlineSummary)}</p>
+                  ${renderLetterpressVerdictStamp(
+                    c.verdict.verdict,
+                    c.verdict.playerSucceeded ? 'COUNSEL SUCCEEDED' : 'COUNSEL DEFEATED'
+                  )}
+                  <p style="font-weight:700;font-size:1.03rem;margin:0.45rem 0;">${esc(c.verdict.headlineSummary)}</p>
                   ${
                     verdictSplit?.finalVerdictLine
                       ? `<div style="font-size:0.94rem;font-style:italic;">${esc(verdictSplit.finalVerdictLine)}</div>`
@@ -3194,9 +3269,12 @@ function renderDocketAndVerdictTab(c: CasePublic): string {
                 </div>
                 ${
                   !state.postVerdictReveal
-                    ? `<button id="btn-unseal-truth" class="btn btn-crimson btn-block" style="margin-top:1rem;" type="button">
-                        🔓 Break Wax Seal &amp; View Performance Score + Ground Truth
-                       </button>`
+                    ? `<div style="display:flex;flex-direction:column;align-items:center;gap:0.45rem;margin-top:1rem;">
+                        ${renderWaxSealSvg(false)}
+                        <button id="btn-unseal-truth" class="btn btn-crimson btn-block" type="button">
+                          Break Wax Seal &amp; View Performance Score + What Really Happened
+                        </button>
+                       </div>`
                     : ''
                 }
               `
@@ -3461,22 +3539,28 @@ function renderWorkspaceView(): string {
           style="background-image:linear-gradient(180deg,rgba(14,11,8,0.55),rgba(14,11,8,0.88)),url('${esc(backdrop)}');"
         >
           <div class="witness-box-shell">
-            <div class="voice-ring-indicator">
-              <span class="mic-dot ${audioCtrl.liveCallOpen && !audioCtrl.micMuted ? 'live' : ''}"></span>
-              <span>${
-                audioCtrl.liveCallOpen
-                  ? audioCtrl.micMuted
-                    ? 'MIC MUTED'
-                    : 'LIVE MICROPHONE · LISTENING'
-                  : esc(formatCastRoleDisplay(char, c))
-              }</span>
+            <div class="voice-ring-indicator" style="display:flex;align-items:center;justify-content:space-between;gap:0.4rem;">
+              <span style="display:inline-flex;align-items:center;gap:0.35rem;">
+                <span class="mic-dot ${audioCtrl.liveCallOpen && !audioCtrl.micMuted ? 'live' : ''}"></span>
+                <span>${
+                  audioCtrl.liveCallOpen
+                    ? audioCtrl.micMuted
+                      ? 'MIC MUTED'
+                      : 'LIVE MICROPHONE · LISTENING'
+                    : esc(formatCastRoleDisplay(char, c))
+                }</span>
+              </span>
+              <button type="button" class="btn btn-compact" data-open-leads-drawer="1" data-testid="btn-interview-leads-drawer" style="min-height:28px;padding:0.12rem 0.5rem;font-size:0.72rem;">
+                ${renderSvgIcon('leads', 12)} Leads (${(c.investigativeLeads || []).filter((l) => l.status === 'OPEN').length})
+              </button>
             </div>
 
             <div class="portrait-fallback-layer">
               <img
                 class="portrait-img"
-                src="${esc(char.avatarConfig.fallbackPortraitUrl)}"
+                src="${esc(char.avatarConfig.fallbackPortraitUrl || PORTRAIT_SILHOUETTE_SVG_DATA_URI)}"
                 alt="${esc(char.fullName)}"
+                onerror="this.onerror=null;this.src='${PORTRAIT_SILHOUETTE_SVG_DATA_URI}';"
               />
             </div>
 
@@ -3953,6 +4037,57 @@ function renderModal(): string {
             <button type="submit" class="btn btn-brass" style="flex:1;">Submit Point of Order</button>
           </div>
         </form>
+      </div>
+    `;
+  }
+
+  if (state.activeModal === 'LEADS_DRAWER' && state.currentCase) {
+    const c = state.currentCase;
+    const leads = c.investigativeLeads || [];
+    const openLeads = leads.filter((l) => l.status === 'OPEN');
+    const allow = c.requestAllowanceTotal ?? 8;
+    const used = c.requestsUsed ?? 0;
+    const left = Math.max(0, allow - used);
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet" data-testid="leads-drawer-modal" style="max-height:86vh;overflow-y:auto;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.45rem;">
+            <h2 style="font-size:1.3rem;margin:0;">${renderSvgIcon('leads', 16)} Leads &amp; Clerk Enquiries</h2>
+            <span class="badge badge-brass">${left} of ${allow} left</span>
+          </div>
+          <p style="font-size:0.83rem;color:var(--text-secondary);margin:0 0 0.65rem;">
+            Leads spotted automatically in documents, interviews, and courtroom testimony. Your requests remain private until used in open court.
+          </p>
+          ${
+            state.clerkEnquiryInFlight
+              ? `<div style="margin-bottom:0.6rem;padding:0.45rem 0.6rem;background:var(--bg-elevated);border-radius:var(--radius-sm);font-size:0.82rem;color:var(--accent-brass-strong);">
+                  The clerk is making enquiries in the background…
+                 </div>`
+              : ''
+          }
+          ${
+            openLeads.length === 0
+              ? `<p style="font-size:0.84rem;color:var(--text-muted);">No open leads listed yet. You can still submit a “Something else” enquiry in the Dossier.</p>`
+              : `<div style="display:flex;flex-direction:column;gap:0.45rem;margin-bottom:0.75rem;">
+                  ${openLeads
+                    .map(
+                      (l) => `
+                    <div style="padding:0.5rem 0.6rem;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);font-size:0.83rem;">
+                      <div style="font-weight:700;">${esc(l.label)} <span class="badge" style="margin-left:0.25rem;font-size:0.68rem;">${esc(l.sourceId)}</span></div>
+                      <div style="color:var(--text-secondary);font-size:0.78rem;margin-top:0.15rem;">“${esc(l.exactQuote)}”</div>
+                    </div>
+                  `
+                    )
+                    .join('')}
+                </div>`
+          }
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+            <button type="button" class="btn" data-close-modal="1">Close</button>
+            <button type="button" class="btn btn-brass" style="flex:1;" id="btn-leads-drawer-goto-clerk">
+              Open Clerk Request Form →
+            </button>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -4817,41 +4952,20 @@ function bindDomEvents(): void {
       state.clerkEnquiryPrecheckMsg = null;
     };
   }
-  const formClerk = document.getElementById('form-clerk-enquiry') as HTMLFormElement | null;
-  if (formClerk) {
-    formClerk.onsubmit = async (e) => {
-      e.preventDefault();
-      const leadVal = (document.getElementById('sel-clerk-lead') as HTMLSelectElement | null)?.value || '';
-      const otherVal =
-        (document.getElementById('input-clerk-something-else') as HTMLInputElement | null)?.value.trim() ||
-        '';
-      const reasonVal =
-        (document.getElementById('input-clerk-reason') as HTMLInputElement | null)?.value.trim() ||
-        '';
-      const isOther = leadVal === '__SOMETHING_ELSE__';
-
-      if (isOther && !state.clerkEnquiryPrecheckMsg) {
-        try {
-          const check = await apiClient.precheckClerkRequest(c.caseId, otherVal);
-          state.clerkEnquiryPrecheckMsg = check.neutralMessage;
-          render();
-          if (check.askAgainForFree || check.didYouMeanPrompt) {
-            return;
-          }
-        } catch {
-          // proceed normally if precheck unavailable
-        }
-      }
-
-      state.clerkEnquiryInFlight = true;
-      state.clerkEnquiryPrecheckMsg = null;
-      render();
+  const executeClerkSubmission = (reqParams: {
+    leadId?: string;
+    somethingElseQuery?: string;
+    playerReason: string;
+  }) => {
+    state.clerkEnquiryInFlight = true;
+    state.clerkEnquiryPrecheckMsg = null;
+    state.clerkEnquiryDidYouMean = null;
+    state.clerkEnquiryPendingConfirm = null;
+    render();
+    // Run asynchronously in background so the player can keep reading/interviewing (Item 4-UI)
+    void (async () => {
       try {
-        const out = await apiClient.submitClerkRequest(c.caseId, {
-          leadId: isOther ? undefined : leadVal,
-          somethingElseQuery: isOther ? otherVal : undefined,
-          playerReason: reasonVal,
-        });
+        const out = await apiClient.submitClerkRequest(c.caseId, reqParams);
         state.currentCase = out.caseData;
         state.guidedPrompt = out.guidedPrompt;
         showToast(
@@ -4864,6 +4978,163 @@ function bindDomEvents(): void {
         state.clerkEnquiryInFlight = false;
         render();
       }
+    })();
+  };
+
+  const btnSpeakClerkReason = document.getElementById('btn-speak-clerk-reason');
+  if (btnSpeakClerkReason) {
+    btnSpeakClerkReason.onclick = () => {
+      const win = window as unknown as {
+        SpeechRecognition?: new () => {
+          lang: string;
+          interimResults: boolean;
+          onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+          onerror: (() => void) | null;
+          start: () => void;
+        };
+        webkitSpeechRecognition?: new () => {
+          lang: string;
+          interimResults: boolean;
+          onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+          onerror: (() => void) | null;
+          start: () => void;
+        };
+      };
+      const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+      if (!SpeechRec) {
+        showToast('Speech input is not supported in this browser — please type your reason.', 'INFO');
+        return;
+      }
+      const rec = new SpeechRec();
+      rec.lang = 'en-GB';
+      rec.interimResults = false;
+      rec.onresult = (ev) => {
+        const spoken = ev.results?.[0]?.[0]?.transcript?.trim();
+        const inputEl = document.getElementById('input-clerk-reason') as HTMLInputElement | null;
+        if (spoken && inputEl) {
+          inputEl.value = inputEl.value ? `${inputEl.value} ${spoken}` : spoken;
+          showToast('Spoken reason captured.');
+        }
+      };
+      rec.onerror = () => {
+        showToast('Could not hear microphone — please try again or type your reason.', 'WARN');
+      };
+      rec.start();
+      showToast('Listening for your enquiry reason…');
+    };
+  }
+
+  const btnDidYouMeanYes = document.getElementById('btn-clerk-didyoumean-yes');
+  if (btnDidYouMeanYes && state.clerkEnquiryDidYouMean) {
+    const matched = state.clerkEnquiryDidYouMean;
+    btnDidYouMeanYes.onclick = () => {
+      const reasonVal =
+        (document.getElementById('input-clerk-reason') as HTMLInputElement | null)?.value.trim() || '';
+      executeClerkSubmission({
+        leadId: matched.leadId,
+        playerReason: reasonVal,
+      });
+    };
+  }
+  const btnDidYouMeanNo = document.getElementById('btn-clerk-didyoumean-no');
+  if (btnDidYouMeanNo) {
+    btnDidYouMeanNo.onclick = () => {
+      const otherVal =
+        (document.getElementById('input-clerk-something-else') as HTMLInputElement | null)?.value.trim() || '';
+      const reasonVal =
+        (document.getElementById('input-clerk-reason') as HTMLInputElement | null)?.value.trim() || '';
+      state.clerkEnquiryDidYouMean = null;
+      state.clerkEnquiryPrecheckMsg = null;
+      state.clerkEnquiryPendingConfirm = {
+        somethingElseQuery: otherVal,
+        label: otherVal || 'Custom enquiry',
+        reason: reasonVal,
+      };
+      render();
+    };
+  }
+
+  const btnClerkConfirmYes = document.getElementById('btn-clerk-confirm-yes');
+  if (btnClerkConfirmYes && state.clerkEnquiryPendingConfirm) {
+    const pending = state.clerkEnquiryPendingConfirm;
+    btnClerkConfirmYes.onclick = () => {
+      executeClerkSubmission({
+        leadId: pending.leadId,
+        somethingElseQuery: pending.somethingElseQuery,
+        playerReason: pending.reason,
+      });
+    };
+  }
+  const btnClerkConfirmCancel = document.getElementById('btn-clerk-confirm-cancel');
+  if (btnClerkConfirmCancel) {
+    btnClerkConfirmCancel.onclick = () => {
+      state.clerkEnquiryPendingConfirm = null;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-open-leads-drawer]').forEach((btn) => {
+    btn.onclick = () => {
+      state.activeModal = 'LEADS_DRAWER';
+      render();
+    };
+  });
+  const btnLeadsGotoClerk = document.getElementById('btn-leads-drawer-goto-clerk');
+  if (btnLeadsGotoClerk) {
+    btnLeadsGotoClerk.onclick = () => {
+      state.activeModal = null;
+      state.activeTab = 'DOSSIER';
+      render();
+      setTimeout(() => {
+        const det = document.getElementById('clerk-enquiries-panel') as HTMLDetailsElement | null;
+        if (det) {
+          det.open = true;
+          det.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }, 60);
+    };
+  }
+
+  const formClerk = document.getElementById('form-clerk-enquiry') as HTMLFormElement | null;
+  if (formClerk) {
+    formClerk.onsubmit = async (e) => {
+      e.preventDefault();
+      const leadSel = document.getElementById('sel-clerk-lead') as HTMLSelectElement | null;
+      const leadVal = leadSel?.value || '';
+      const otherVal =
+        (document.getElementById('input-clerk-something-else') as HTMLInputElement | null)?.value.trim() ||
+        '';
+      const reasonVal =
+        (document.getElementById('input-clerk-reason') as HTMLInputElement | null)?.value.trim() ||
+        '';
+      const isOther = leadVal === '__SOMETHING_ELSE__';
+
+      if (isOther && !state.clerkEnquiryPrecheckMsg) {
+        try {
+          const check = await apiClient.precheckClerkRequest(c.caseId, otherVal);
+          state.clerkEnquiryPrecheckMsg = check.neutralMessage;
+          state.clerkEnquiryDidYouMean =
+            check.didYouMeanPrompt && check.matchedLead?.leadId && check.matchedLead?.label
+              ? { leadId: check.matchedLead.leadId, label: check.matchedLead.label }
+              : null;
+          render();
+          if (check.askAgainForFree || check.didYouMeanPrompt) {
+            return;
+          }
+        } catch {
+          // proceed to confirmation if precheck unavailable
+        }
+      }
+
+      const selectedLeadObj = (c.investigativeLeads || []).find((l) => l.leadId === leadVal);
+      const label = isOther ? otherVal || 'Custom enquiry' : selectedLeadObj?.label || leadVal;
+      state.clerkEnquiryPendingConfirm = {
+        leadId: isOther ? undefined : leadVal,
+        somethingElseQuery: isOther ? otherVal : undefined,
+        label,
+        reason: reasonVal,
+      };
+      render();
     };
   }
 
@@ -6836,8 +7107,8 @@ function bindDomEvents(): void {
           void audioCtrl.playRecordedClipUrl(out.verdict.spokenAudioUrl, {
             bypassQuietMode: false,
             onStateChange: () => {
-              if (!audioCtrl.isClipPlaying && state.verdictOutcomeRevealedByCase[c.caseId] === false) {
-                state.verdictOutcomeRevealedByCase[c.caseId] = true;
+              if (!audioCtrl.isClipPlaying && !isVerdictOutcomeRevealed(c)) {
+                markVerdictOutcomeRevealed(c.caseId);
               }
               render();
             },
@@ -6859,7 +7130,7 @@ function bindDomEvents(): void {
 
   const revealVerdictOutcomeNow = () => {
     audioCtrl.stopRetiringDeliberationSfx();
-    state.verdictOutcomeRevealedByCase[c.caseId] = true;
+    markVerdictOutcomeRevealed(c.caseId);
     render();
   };
   const btnSkipVerdict = document.getElementById('btn-skip-to-final-verdict');
@@ -6876,15 +7147,15 @@ function bindDomEvents(): void {
         Number.isFinite(verdictAudioEl.duration) &&
         verdictAudioEl.duration > 4 &&
         verdictAudioEl.currentTime >= verdictAudioEl.duration - 3.5 &&
-        state.verdictOutcomeRevealedByCase[c.caseId] === false
+        !isVerdictOutcomeRevealed(c)
       ) {
-        state.verdictOutcomeRevealedByCase[c.caseId] = true;
+        markVerdictOutcomeRevealed(c.caseId);
         render();
       }
     };
     verdictAudioEl.onended = () => {
-      if (state.verdictOutcomeRevealedByCase[c.caseId] === false) {
-        state.verdictOutcomeRevealedByCase[c.caseId] = true;
+      if (!isVerdictOutcomeRevealed(c)) {
+        markVerdictOutcomeRevealed(c.caseId);
         render();
       }
     };

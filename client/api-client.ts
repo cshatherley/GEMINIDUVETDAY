@@ -426,7 +426,7 @@ export const apiClient = {
 
   precheckClerkRequest(caseId: string, query: string) {
     return requestJson<{
-      matchedLead?: CasePublic['investigativeLeads'] extends Array<infer T> ? T : never;
+      matchedLead?: NonNullable<CasePublic['investigativeLeads']>[number];
       didYouMeanPrompt?: string;
       askAgainForFree: boolean;
       canProceedDirectly: boolean;
