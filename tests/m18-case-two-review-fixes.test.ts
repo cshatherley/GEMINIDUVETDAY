@@ -496,6 +496,9 @@ test('Review Items 2, 3, 4, 5, 6, 7: Leads extraction on interview/court, hidden
   let incidentalPromptSeen = '';
   const mockLlm = async (req: { systemPrompt: string; userPrompt: string; operation: string }) => {
     incidentalPromptSeen += `${req.systemPrompt}\n${req.userPrompt}\n`;
+    if (req.operation === 'clerk_hunch_referee_judge') {
+      return JSON.stringify({ isGuiltOrInnocenceFishing: false, reason: 'Ordinary harbour background record.' });
+    }
     if (req.operation === 'clerk_incidental_verify') {
       return JSON.stringify({ consistent: true, revealsSealedTruth: false, reason: 'Consistent.' });
     }
@@ -1086,12 +1089,18 @@ test('Review Item 1: Real compiler Stage 5B populates hidden_evidence_vault, ver
                     clueLocations: [{ sourceId: 'DOC-101', clueExcerpt: 'Customs Clearance Slip #88' }],
                     documentPayload: {
                       title: 'Customs Clearance Slip #88',
-                      category: 'FINANCIAL_AND_TECHNICAL',
+                      category: 'LOGS_AND_RECORDS',
                       documentDate: '14 Nov 2026',
-                      provenance: 'Port Customs Desk',
-                      authorOrCustodian: 'Customs Clerk',
+                      sourceAttribution: 'Port Customs Desk',
+                      provenanceSummary: 'Signed customs clearance slip retained at Port Customs Desk.',
                       summary: 'Signed clearance slip from 22:12.',
-                      bodyText: 'Clearance Slip #88 signed at 22:12 at the Weighbridge.',
+                      pages: [
+                        {
+                          pageNumber: 1,
+                          heading: 'CUSTOMS CLEARANCE SLIP #88',
+                          body: 'Clearance Slip #88 signed at 22:12 at the Weighbridge Office by the night duty clerk. Consignment manifest reference 88-NW verified before gate release.',
+                        },
+                      ],
                     },
                   },
                   {
@@ -1105,10 +1114,16 @@ test('Review Item 1: Real compiler Stage 5B populates hidden_evidence_vault, ver
                       title: 'Weighbridge Terminal Access Log',
                       category: 'LOGS_AND_RECORDS',
                       documentDate: '14 Nov 2026',
-                      provenance: 'IT Security',
-                      authorOrCustodian: 'Dr Martin Osei',
+                      sourceAttribution: 'Port IT Security',
+                      provenanceSummary: 'Electronic badge access export from Weighbridge Office.',
                       summary: 'Badge swipe at Weighbridge at 22:13.',
-                      bodyText: 'Badge #402 swiped at Weighbridge terminal at 22:13.',
+                      pages: [
+                        {
+                          pageNumber: 1,
+                          heading: 'WEIGHBRIDGE ACCESS EXPORT',
+                          body: '22:13:04 — Badge #402 swiped at Weighbridge terminal door. Remote override session opened at 22:14:11 and closed at 22:16:40.',
+                        },
+                      ],
                     },
                   },
                   {
@@ -1125,13 +1140,12 @@ test('Review Item 1: Real compiler Stage 5B populates hidden_evidence_vault, ver
                       genderPresentation: 'MASCULINE',
                       publicBio: 'Night watchman on duty at Weighbridge.',
                       demeanorSummary: 'Blunt and steady.',
-                      verifiedPersonalObservations: [
-                        'Saw Nadia Patel enter the Weighbridge at 22:13.',
-                        'Locked the outer gate at 22:30.',
+                      privateMemories: [
+                        'Saw Nadia Patel enter the Weighbridge Office at 22:13 carrying a clipboard.',
+                        'Locked the outer Weighbridge gate at 22:30 after she hurried back toward Berth 4.',
                       ],
-                      honestMistakesInRecollection: [],
-                      genuineMemoryGapsAndBlindSpots: ['Did not see the computer screen.'],
-                      speechStyleAndMannerisms: 'Plain northern English.',
+                      knownFacts: ['The Weighbridge light stayed on until 22:25.'],
+                      speakingStyle: 'Plain northern English.',
                     },
                   },
                   ...[
@@ -1196,7 +1210,7 @@ test('Review Item 1: Real compiler Stage 5B populates hidden_evidence_vault, ver
       'Item 13: truthOutcomeTarget must reach Stage 1 prompt!'
     );
 
-    const compiledCase = (await courtEngine.getCase(status!.readyCaseId!))!;
+    let compiledCase = (await courtEngine.getCase(status!.readyCaseId!))!;
     const savedVault = await truthVault.getHiddenEvidenceVault(compiledCase.caseId);
     assert.ok(savedVault && savedVault.items.length >= 10, 'Item 1: Saved hidden_evidence_vault must be populated');
     assert.ok(
@@ -1211,6 +1225,9 @@ test('Review Item 1: Real compiler Stage 5B populates hidden_evidence_vault, ver
       savedVault.items.some((i) => i.category === 'UNAVAILABLE' && i.unavailableReason),
       'Item 1: Vault must contain UNAVAILABLE items with reasons'
     );
+    // Review 2 Item 2: Open DOC-101 and DOC-102 to surface their leads cleanly!
+    compiledCase = await courtEngine.markEvidenceRead(compiledCase.caseId, 'DOC-101', savedVault);
+    compiledCase = await courtEngine.markEvidenceRead(compiledCase.caseId, 'DOC-102', savedVault);
     assert.ok(
       (compiledCase.investigativeLeads?.length || 0) > (compiledCase.requestAllowanceTotal || 8),
       `Item 1: Total leads (${compiledCase.investigativeLeads?.length}) must exceed request allowance (${compiledCase.requestAllowanceTotal})`

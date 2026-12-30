@@ -478,7 +478,7 @@ export function createUmpireCompilationService(options?: {
               m.slot === 'ACCUSED'
                 ? 'char_accused'
                 : m.slot.startsWith('WITNESS_')
-                  ? `char_w${m.slot.replace('WITNESS_', '')}`
+                  ? `char_witness_${m.slot.replace('WITNESS_', '')}`
                   : `char_cast_${idx + 1}`,
             fullName: m.fullName,
             titleOrOccupation: m.titleOrOccupation,

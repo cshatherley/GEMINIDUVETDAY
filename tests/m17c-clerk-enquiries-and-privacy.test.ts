@@ -306,7 +306,8 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
       };
       await tv.saveHiddenEvidenceVault(vault);
 
-      // 1. Auto-extract Leads (B10 & B18)
+      // 1. Auto-extract Leads (B10 & B18) — only after opening DOC-190 (Review 2 Item 2)
+      await ce.markEvidenceRead(caseId, 'DOC-190');
       const caseSnap = (await ce.getCase(caseId))!;
       const leads = extractInvestigativeLeadsFromCase({ casePublic: caseSnap, hiddenVault: vault });
       assert.equal(leads.length, 7, `${provider}: all 7 mentioned leads should auto-extract (not the unmentioned one)`);
@@ -317,6 +318,11 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
       for (const l of leads) {
         assert.equal('category' in l, false, 'Public leads MUST never expose MATERIAL/INCIDENTAL/UNAVAILABLE');
       }
+      const leadIdByLabel = (substr: string) => {
+        const found = leads.find((l) => l.label.toLowerCase().includes(substr.toLowerCase()));
+        assert.ok(found, `Expected lead matching "${substr}"`);
+        return found.leadId;
+      };
       await ce.casesRepo.transact(caseId, (curr) => {
         if (!curr) throw new Error('missing');
         curr.investigativeLeads = leads;
@@ -347,10 +353,11 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
       const matRes = await submitClerkEnquiryRequest({
         caseId,
         actorSide: cWithLeads.playerRole,
-        leadId: 'lead_mat_key_log',
+        leadId: leadIdByLabel('Boiler-Room Key Sign-Out Sheet'),
         playerReason: 'wanna chek hoo took teh boyler keyz lol',
         courtEngine: ce,
         truthVault: tv,
+        minNormalizedDelayMs: 5,
       });
       assert.equal(modelCallCount, callsBeforeMat, 'MATERIAL hidden item must be prewritten (0 AI calls)');
       assert.equal(matRes.requestRecord.status, 'FULFILLED');
@@ -362,10 +369,11 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
       const marchRes = await submitClerkEnquiryRequest({
         caseId,
         actorSide: cWithLeads.playerRole,
-        leadId: 'lead_inc_march_bank',
+        leadId: leadIdByLabel('March 2026 Bank Statement'),
         playerReason: 'Check carried-over balance from March into April',
         courtEngine: ce,
         truthVault: tv,
+        minNormalizedDelayMs: 5,
       });
       assert.equal(marchRes.requestRecord.status, 'FULFILLED');
       const marchBody = marchRes.grantedEvidence!.pages[0]!.body;
@@ -377,23 +385,25 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
       const marchRepeat = await submitClerkEnquiryRequest({
         caseId,
         actorSide: cWithLeads.playerRole,
-        leadId: 'lead_inc_march_bank',
+        leadId: leadIdByLabel('March 2026 Bank Statement'),
         playerReason: 'Re-checking March bank statement',
         courtEngine: ce,
         truthVault: tv,
+        minNormalizedDelayMs: 5,
       });
       assert.equal(modelCallCount, callsBeforeCache, 'Cached INCIDENTAL must use 0 extra LLM calls');
       assert.equal(marchRepeat.grantedEvidence?.pages[0]?.body, marchBody);
 
       // 6. Request 4 more incidental items (total 5 distinct incidental items tested per E44!)
-      for (const lid of ['lead_inc_weather', 'lead_inc_tea', 'lead_inc_paint', 'lead_inc_parking']) {
+      for (const labelSub of ['Weather', 'Tea', 'Paint', 'Parking']) {
         const r = await submitClerkEnquiryRequest({
           caseId,
           actorSide: cWithLeads.playerRole,
-          leadId: lid,
+          leadId: leadIdByLabel(labelSub),
           playerReason: 'Checking background record',
           courtEngine: ce,
           truthVault: tv,
+          minNormalizedDelayMs: 5,
         });
         assert.equal(r.requestRecord.status, 'FULFILLED');
       }
@@ -403,10 +413,11 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
       const unavailRes = await submitClerkEnquiryRequest({
         caseId,
         actorSide: cWithLeads.playerRole,
-        leadId: 'lead_unavail_2019',
+        leadId: leadIdByLabel('2019'),
         playerReason: 'Check 2019 customs',
         courtEngine: ce,
         truthVault: tv,
+        minNormalizedDelayMs: 5,
       });
       assert.equal(unavailRes.requestRecord.status, 'UNAVAILABLE');
       assert.match(unavailRes.requestRecord.outcomeMessage || '', /pulped|retention/i);
@@ -422,6 +433,7 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
         playerReason: 'Checking tide gauge',
         courtEngine: ce,
         truthVault: tv,
+        minNormalizedDelayMs: 5,
       });
       forceProviderError = false;
       assert.equal(failRes.refunded, true);

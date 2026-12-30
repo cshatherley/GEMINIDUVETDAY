@@ -396,7 +396,7 @@ export function extractInvestigativeLeadsFromCase(params: {
 
   // Specific compound document noun phrases only — NO bare "will", "report", "contract", or "records" verbs!
   const DOC_LEAD_REGEX =
-    /\b((?:[A-Z][a-z]+|[a-z]{3,})\s+(?:[a-z]{3,}\s+)?(?:bank statement|delivery note|visitor log|keycard log|access log|call log|shift log|audit log|maintenance log|signing book|logbook|phone records?|call records?|bank records?|medical records?|mobile records?|CCTV(?:\s+footage|\s+recording)?|security footage|dashcam(?:\s+footage)?|weighbridge ticket|cargo manifest|customs slip|customs permit|parking permit|ferry timetable|tea rota|duty rota|shift rota|work rota|paint invoice|repair invoice|tax invoice|hotel receipt|bar receipt|till receipt|fuel receipt|cheque stub|payroll sheet|signed will|last will|employment contract|service contract|tenancy contract|supply contract|forensic report|police report|medical report|inspection report|surveyor['’]?s?\s+report|audit report|incident report|insurance policy|death certificate|birth certificate|marriage certificate|voicemail(?:\s+recording)?|text messages?)|(?:CCTV\s+footage|security\s+footage|visitor\s+log|delivery\s+note|signing\s+book|keycard\s+log|access\s+log|call\s+log|audit\s+log|shift\s+log|bank\s+statement|phone\s+records?|call\s+records?|duty\s+rota|weighbridge\s+ticket|cargo\s+manifest))\b/gi;
+    /\b((?:[A-Z][a-z]+|[a-z]{3,})\s+(?:[a-z]{3,}\s+)?(?:bank statement|delivery note|visitor log|keycard log|access log|call log|shift log|audit log|maintenance log|entry log|signing book|logbook|security ledger|cargo ledger|customs ledger|account ledger|fee ledger|ledger|phone records?|call records?|bank records?|medical records?|mobile records?|CCTV(?:\s+footage|\s+recording)?|security footage|dashcam(?:\s+footage)?|weighbridge ticket|cargo manifest|customs slip|customs permit|parking permit|ferry timetable|tea rota|duty rota|shift rota|work rota|paint invoice|repair invoice|maintenance invoice|tax invoice|hotel receipt|bar receipt|till receipt|fuel receipt|cheque stub|payroll sheet|signed will|last will|employment contract|service contract|tenancy contract|supply contract|forensic report|police report|medical report|inspection report|surveyor['’]?s?\s+report|audit report|incident report|insurance policy|death certificate|birth certificate|marriage certificate|voicemail(?:\s+recording)?|text messages?)|(?:CCTV\s+footage|security\s+footage|visitor\s+log|delivery\s+note|signing\s+book|keycard\s+log|access\s+log|call\s+log|audit\s+log|shift\s+log|bank\s+statement|phone\s+records?|call\s+records?|duty\s+rota|weighbridge\s+ticket|cargo\s+manifest))\b/gi;
   const PERSON_LEAD_REGEX =
     /\b((?:Mr|Mrs|Ms|Miss|Dr|Professor|Prof|Inspector|Sergeant|Detective|PC|DC|DI|DS)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/g;
 
@@ -656,31 +656,31 @@ async function judgeHunchForGuiltOrInnocenceFishing(params: {
       reason: 'Request seeks a confession, culprit identity, or proof of guilt/innocence.',
     };
   }
+  const raw = await callCaseProviderForIncidental({
+    casePublic: params.casePublic,
+    operation: 'clerk_hunch_referee_judge',
+    maxTokens: 160,
+    systemPrompt: [
+      'You are the Independent Referee of the High Court of Assize.',
+      'Decide whether a lawyer’s uncatalogued record request is fishing for direct proof of guilt or innocence (for example: a letter/note where someone admits committing the offence, a photo/video of someone committing the crime, a confession, or a document naming the real culprit) rather than an ordinary real-world background record (like a weather log, bank statement, rota, receipt, or parking permit).',
+      'Return ONLY strict JSON: {"isGuiltOrInnocenceFishing": true|false, "reason": "..."}',
+    ].join('\n'),
+    userPrompt: JSON.stringify({
+      caseTitle: params.casePublic.caseTitle,
+      indictmentCharge: params.casePublic.indictmentCharge,
+      requestedRecord: params.requestedLabel,
+      counselReason: params.playerReason,
+    }),
+    llmCaller: params.llmCaller,
+  });
+  const m = raw.match(/\{[\s\S]*\}/);
+  if (!m) {
+    return {
+      isGuiltOrInnocenceFishing: true,
+      reason: 'Referee semantic check returned unreadable output (failing closed).',
+    };
+  }
   try {
-    const raw = await callCaseProviderForIncidental({
-      casePublic: params.casePublic,
-      operation: 'clerk_hunch_referee_judge',
-      maxTokens: 160,
-      systemPrompt: [
-        'You are the Independent Referee of the High Court of Assize.',
-        'Decide whether a lawyer’s uncatalogued record request is fishing for direct proof of guilt or innocence (for example: a letter/note where someone admits committing the offence, a photo/video of someone committing the crime, a confession, or a document naming the real culprit) rather than an ordinary real-world background record (like a weather log, bank statement, rota, receipt, or parking permit).',
-        'Return ONLY strict JSON: {"isGuiltOrInnocenceFishing": true|false, "reason": "..."}',
-      ].join('\n'),
-      userPrompt: JSON.stringify({
-        caseTitle: params.casePublic.caseTitle,
-        indictmentCharge: params.casePublic.indictmentCharge,
-        requestedRecord: params.requestedLabel,
-        counselReason: params.playerReason,
-      }),
-      llmCaller: params.llmCaller,
-    });
-    const m = raw.match(/\{[\s\S]*\}/);
-    if (!m) {
-      return {
-        isGuiltOrInnocenceFishing: true,
-        reason: 'Referee semantic check returned unreadable output (failing closed).',
-      };
-    }
     const parsed = JSON.parse(m[0]) as { isGuiltOrInnocenceFishing?: unknown; reason?: string };
     if (parsed.isGuiltOrInnocenceFishing !== false) {
       return {
@@ -694,7 +694,7 @@ async function judgeHunchForGuiltOrInnocenceFishing(params: {
   } catch {
     return {
       isGuiltOrInnocenceFishing: true,
-      reason: 'Referee semantic check unavailable (failing closed).',
+      reason: 'Referee semantic check returned malformed JSON (failing closed).',
     };
   }
 }
@@ -1034,9 +1034,9 @@ function resolveUniformReleaseDelayMs(explicitOverride?: number): number {
     const hi = Number.isFinite(envMax) && envMax >= envMin ? envMax : envMin + 2000;
     return envMin + (hi > envMin ? crypto.randomInt(0, Math.floor(hi - envMin) + 1) : 0);
   }
-  // Uniform release window (12.5s–15.0s) covers 2–4 AI calls (including 2.5s/call & 6s/call mocks)
+  // Uniform release window (24.0s–28.0s) covers 2–4 AI calls even at 6s/call (up to 24s)
   // across MATERIAL, INCIDENTAL, UNAVAILABLE, and cached repeats so timing never reveals the kind.
-  return 12_500 + crypto.randomInt(0, 2_501);
+  return 24_000 + crypto.randomInt(0, 4_001);
 }
 
 /**
@@ -1067,23 +1067,26 @@ export async function enqueueClerkEnquiryBackgroundJob(params: {
   const inFlightKey = `${params.caseId}::${params.actorSide}::${dedupeToken}`;
   const existingInFlight = inFlightClerkByKey.get(inFlightKey);
   if (existingInFlight && !params.existingPendingRequestId) {
-    const currCase = (await params.courtEngine.getCase(params.caseId))!;
-    const pendingRec = [...(currCase.clerkRequests || [])]
-      .reverse()
-      .find((r) => r.status === 'PENDING' && (params.leadId ? r.leadId === params.leadId : true));
-    if (pendingRec) {
-      return {
-        caseData: currCase,
-        requestRecord: pendingRec,
-        completionPromise: existingInFlight,
-      };
-    }
     const done = await existingInFlight;
     return {
       caseData: done.caseData,
       requestRecord: done.requestRecord,
       completionPromise: existingInFlight,
     };
+  }
+
+  // Register synchronously BEFORE any await so concurrent double-clicks on the exact same tick
+  // share this single in-flight promise instead of racing into the mutex.
+  let resolveDeferred!: (res: SubmitClerkEnquiryResult) => void;
+  let rejectDeferred!: (err: unknown) => void;
+  const deferredInFlight = new Promise<SubmitClerkEnquiryResult>((res, rej) => {
+    resolveDeferred = res;
+    rejectDeferred = rej;
+  });
+  // Prevent unhandled rejection warnings if a caller only checks requestRecord.
+  deferredInFlight.catch(() => {});
+  if (!params.existingPendingRequestId) {
+    inFlightClerkByKey.set(inFlightKey, deferredInFlight);
   }
 
   type ClerkReservationResult =
@@ -1102,7 +1105,9 @@ export async function enqueueClerkEnquiryBackgroundJob(params: {
         snapshotCase: CasePublic;
       };
 
-  const reservation = await withCaseClerkMutex(params.caseId, async () => {
+  let reservation: ClerkReservationResult;
+  try {
+    reservation = await withCaseClerkMutex(params.caseId, async () => {
     const vault = await params.truthVault.getHiddenEvidenceVault(params.caseId);
     return params.courtEngine.casesRepo.transact<ClerkReservationResult>(params.caseId, (curr) => {
       if (!curr) {
@@ -1324,15 +1329,29 @@ export async function enqueueClerkEnquiryBackgroundJob(params: {
       };
     });
   });
+  } catch (err) {
+    if (!params.existingPendingRequestId) {
+      inFlightClerkByKey.delete(inFlightKey);
+    }
+    rejectDeferred(err);
+    throw err;
+  }
 
   if (reservation.alreadyResolved) {
     const resolvedPromise = (async () => {
-      const elapsed = Date.now() - startedAt;
-      if (effectiveMinDelayMs > 0 && elapsed < effectiveMinDelayMs) {
-        await new Promise((r) => setTimeout(r, effectiveMinDelayMs - elapsed));
+      try {
+        const elapsed = Date.now() - startedAt;
+        if (effectiveMinDelayMs > 0 && elapsed < effectiveMinDelayMs) {
+          await new Promise((r) => setTimeout(r, effectiveMinDelayMs - elapsed));
+        }
+        return reservation.alreadyResolved!;
+      } finally {
+        if (!params.existingPendingRequestId) {
+          inFlightClerkByKey.delete(inFlightKey);
+        }
       }
-      return reservation.alreadyResolved!;
     })();
+    resolvedPromise.then(resolveDeferred, rejectDeferred);
     return {
       caseData: reservation.alreadyResolved.caseData,
       requestRecord: reservation.alreadyResolved.requestRecord,
@@ -1354,40 +1373,6 @@ export async function enqueueClerkEnquiryBackgroundJob(params: {
   const runPromise = (async (): Promise<SubmitClerkEnquiryResult> => {
     try {
       let syntheticVaultItemCreated = false;
-      if (!vaultItem) {
-        const hunchVerdict = await judgeHunchForGuiltOrInnocenceFishing({
-          casePublic: snapshotCase,
-          requestedLabel,
-          playerReason: params.playerReason,
-          llmCaller: params.llmCaller,
-        });
-        if (hunchVerdict.isGuiltOrInnocenceFishing) {
-          vaultItem = {
-            itemId: `unavail_${crypto.randomBytes(4).toString('hex')}`,
-            category: 'UNAVAILABLE',
-            targetKind: 'DOCUMENT',
-            canonicalLabel: requestedLabel,
-            aliases: [requestedLabel],
-            clueLocations: [],
-            relevantFactIds: [],
-            unavailableReason: `The Clerk reports that no such record ("${requestedLabel}") is held within the Assize registry or disclosure holdings.`,
-            unlockedBySides: [],
-          };
-        } else {
-          vaultItem = {
-            itemId: `hunch_${crypto.randomBytes(4).toString('hex')}`,
-            category: 'INCIDENTAL',
-            targetKind: 'DOCUMENT',
-            canonicalLabel: requestedLabel,
-            aliases: [requestedLabel],
-            clueLocations: [],
-            relevantFactIds: [],
-            unlockedBySides: [],
-          };
-          syntheticVaultItemCreated = true;
-        }
-      }
-
       const nowIso = new Date().toISOString();
       let grantedEvidence: EvidenceItemPublic | undefined;
       let grantedWitness: CharacterPublicProfile | undefined;
@@ -1397,6 +1382,39 @@ export async function enqueueClerkEnquiryBackgroundJob(params: {
       let refunded = false;
 
       try {
+        if (!vaultItem) {
+          const hunchVerdict = await judgeHunchForGuiltOrInnocenceFishing({
+            casePublic: snapshotCase,
+            requestedLabel,
+            playerReason: params.playerReason,
+            llmCaller: params.llmCaller,
+          });
+          if (hunchVerdict.isGuiltOrInnocenceFishing) {
+            vaultItem = {
+              itemId: `unavail_${crypto.randomBytes(4).toString('hex')}`,
+              category: 'UNAVAILABLE',
+              targetKind: 'DOCUMENT',
+              canonicalLabel: requestedLabel,
+              aliases: [requestedLabel],
+              clueLocations: [],
+              relevantFactIds: [],
+              unavailableReason: `The Clerk reports that no such record ("${requestedLabel}") is held within the Assize registry or disclosure holdings.`,
+              unlockedBySides: [],
+            };
+          } else {
+            vaultItem = {
+              itemId: `hunch_${crypto.randomBytes(4).toString('hex')}`,
+              category: 'INCIDENTAL',
+              targetKind: 'DOCUMENT',
+              canonicalLabel: requestedLabel,
+              aliases: [requestedLabel],
+              clueLocations: [],
+              relevantFactIds: [],
+              unlockedBySides: [],
+            };
+            syntheticVaultItemCreated = true;
+          }
+        }
         if (vaultItem.category === 'UNAVAILABLE') {
           finalStatus = 'UNAVAILABLE';
           outcomeMessage =
@@ -1676,7 +1694,7 @@ export async function enqueueClerkEnquiryBackgroundJob(params: {
     }
   })();
 
-  inFlightClerkByKey.set(inFlightKey, runPromise);
+  runPromise.then(resolveDeferred, rejectDeferred);
   return {
     caseData: snapshotCase,
     requestRecord: pendingRecord,
