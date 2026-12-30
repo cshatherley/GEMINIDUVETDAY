@@ -309,10 +309,38 @@ function renderNewCaseCommissionSection(params: {
             : 'Dispatches the Umpire to construct a brand-new factual ledger, dossier, visual exhibits & live witness cast (~3–10 mins) without disturbing your saved briefs.'
         }
       </p>
-      <div class="role-selector-row" role="group" aria-label="Preferred Counsel Role" style="margin-bottom:0.65rem;">
+      <div class="role-selector-row" role="group" aria-label="Preferred Counsel Role" style="margin-bottom:0.55rem;">
         <button type="button" class="role-chip ${selectedNewGameRole === 'AUTO' ? 'active' : ''}" data-role-pick="AUTO">Balanced Auto</button>
         <button type="button" class="role-chip ${selectedNewGameRole === 'DEFENCE' ? 'active' : ''}" data-role-pick="DEFENCE">Defence Counsel</button>
         <button type="button" class="role-chip ${selectedNewGameRole === 'PROSECUTION' ? 'active' : ''}" data-role-pick="PROSECUTION">Crown Counsel</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.45rem;margin-bottom:0.65rem;">
+        <label style="font-size:0.78rem;color:var(--text-secondary);">
+          Difficulty (Clerk Requests)
+          <select id="sel-new-game-difficulty" class="select-field" style="margin-top:0.2rem;font-size:0.82rem;">
+            <option value="APPRENTICE">Apprentice (12 requests)</option>
+            <option value="BARRISTER" selected>Barrister (8 requests)</option>
+            <option value="KC">KC (5 requests)</option>
+          </select>
+        </label>
+        <label style="font-size:0.78rem;color:var(--text-secondary);">
+          Crime Category
+          <select id="sel-new-game-crime" class="select-field" style="margin-top:0.2rem;font-size:0.82rem;">
+            <option value="SURPRISE_ME" selected>Surprise Me (Varied)</option>
+            <option value="MURDER">Murder</option>
+            <option value="POISONING">Poisoning</option>
+            <option value="ARSON">Arson</option>
+            <option value="ROBBERY">Robbery</option>
+            <option value="ART_THEFT_AND_FORGERY">Art Theft &amp; Forgery</option>
+            <option value="BLACKMAIL">Blackmail</option>
+            <option value="KIDNAPPING">Kidnapping / Detention</option>
+            <option value="SABOTAGE">Sabotage</option>
+            <option value="SMUGGLING">Smuggling</option>
+            <option value="FRAUD">Fraud</option>
+            <option value="MARITIME_OR_COUNTRY_HOUSE_DEATH">Maritime / Country-House Death</option>
+            <option value="ECCENTRIC_ASSIZE_DISPUTE">Eccentric Assize Dispute</option>
+          </select>
+        </label>
       </div>
       <button id="btn-new-game" class="btn btn-brass btn-block" type="button">
         New Game — Dispatch Umpire Compiler

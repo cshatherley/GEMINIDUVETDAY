@@ -5,7 +5,7 @@
  *   and converts cleanly to 24 kHz 16-bit mono PCM chunks for `gpt-live-1.1`.
  * - Plays 24 kHz PCM16 voice chunks gaplessly when in Audio-Only / Portrait Fallback mode,
  *   with instant buffer flush on barge-in interruption.
- * - Integrates `@talkingavatar/sdk/live` (`LiveAvatarView`) inline `832x468` WebRTC video
+ * - Streams live two-way voice audio over WebSocket (static stock courtroom portraits)
  *   without forcing fullscreen or blocking the evidence drawer.
  * - Provides `MediaRecorder` + browser SpeechRecognition preview for spoken Opening/Closing
  *   monologues transcribed verbatim via `/api/transcribe` (`gpt-4o-transcribe`).
@@ -13,7 +13,6 @@
  *   and obeys individual Voice, Ambience, and Quiet Mode controls.
  */
 
-import { LiveAvatarView } from '@talkingavatar/sdk/live';
 import {
   getSavedEngineMode,
   getSavedPasscode,
@@ -24,7 +23,49 @@ export interface AudioMixSettings {
   quietMode: boolean;
   voiceVolume: number; // 0..1
   ambienceVolume: number; // 0..1
+  sfxVolume: number; // 0..1 (separate SFX volume, #7 / #21)
+  sfxMuted: boolean; // separate SFX mute toggle (#7 / #21)
   uiCuesEnabled: boolean;
+}
+
+export type CourtroomSfxKind =
+  | 'OBJECTION'
+  | 'RULING'
+  | 'EXHIBIT'
+  | 'PAGE_TURN'
+  | 'WAX_SEAL';
+
+const SFX_STORAGE_KEY = 'trs_sfx_settings_v1';
+
+function loadSavedSfxSettings(): { sfxVolume: number; sfxMuted: boolean } {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return { sfxVolume: 0.62, sfxMuted: false };
+    }
+    const raw = window.localStorage.getItem(SFX_STORAGE_KEY);
+    if (!raw) return { sfxVolume: 0.62, sfxMuted: false };
+    const parsed = JSON.parse(raw) as { sfxVolume?: unknown; sfxMuted?: unknown };
+    const vol =
+      typeof parsed.sfxVolume === 'number' && Number.isFinite(parsed.sfxVolume)
+        ? Math.max(0, Math.min(1, parsed.sfxVolume))
+        : 0.62;
+    return { sfxVolume: vol, sfxMuted: Boolean(parsed.sfxMuted) };
+  } catch {
+    return { sfxVolume: 0.62, sfxMuted: false };
+  }
+}
+
+function saveSfxSettings(sfxVolume: number, sfxMuted: boolean): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(
+        SFX_STORAGE_KEY,
+        JSON.stringify({ sfxVolume: Number(sfxVolume.toFixed(2)), sfxMuted })
+      );
+    }
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function floatTo24kPcm16Base64(input: Float32Array, inputSampleRate: number): string {
@@ -152,20 +193,29 @@ export class CourtAudioAndAvatarController {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micProcessor: ScriptProcessorNode | null = null;
   private micZeroGain: GainNode | null = null;
-  private avatarView: LiveAvatarView | null = null;
+  private avatarView: { disconnect: () => void; unmute: () => void } | null = null;
   private activeAvatarContainerEl: HTMLElement | null = null;
   private activeStatusCallback: ((state: string, detail?: string) => void) | null = null;
   private activeLevelCallback: ((level: number) => void) | null = null;
+
+  private sfxGain: GainNode | null = null;
+  private retiringLoopTimer: ReturnType<typeof setInterval> | null = null;
+  private retiringMurmurNode: AudioBufferSourceNode | null = null;
+  private retiringMurmurGain: GainNode | null = null;
 
   private scheduledPlayTime = 0;
   private activePlaybackNodes: AudioBufferSourceNode[] = [];
   private reportedPlaybackActive = false;
   private clipQueueToken = 0;
 
+  private initialSfx = loadSavedSfxSettings();
+
   public mix: AudioMixSettings = {
     quietMode: false,
     voiceVolume: 0.95,
     ambienceVolume: 0.16,
+    sfxVolume: this.initialSfx.sfxVolume,
+    sfxMuted: this.initialSfx.sfxMuted,
     uiCuesEnabled: true,
   };
 
@@ -173,7 +223,7 @@ export class CourtAudioAndAvatarController {
   public pushToTalkMode = false;
   public pushToTalkHeld = false;
   public liveCallOpen = false;
-  public avatarVideoEnabled = true;
+  public avatarVideoEnabled = false;
 
   public ensureAudioUnlocked(): AudioContext {
     if (!this.audioCtx) {
@@ -186,6 +236,10 @@ export class CourtAudioAndAvatarController {
       this.ambienceGain = this.audioCtx.createGain();
       this.ambienceGain.gain.value = 0;
       this.ambienceGain.connect(this.audioCtx.destination);
+
+      this.sfxGain = this.audioCtx.createGain();
+      this.sfxGain.gain.value = this.mix.sfxMuted ? 0 : this.mix.sfxVolume;
+      this.sfxGain.connect(this.audioCtx.destination);
     }
     if (this.audioCtx.state === 'suspended') {
       void this.audioCtx.resume();
@@ -195,6 +249,9 @@ export class CourtAudioAndAvatarController {
 
   public updateMix(patch: Partial<AudioMixSettings>): void {
     this.mix = { ...this.mix, ...patch };
+    if (patch.sfxVolume !== undefined || patch.sfxMuted !== undefined) {
+      saveSfxSettings(this.mix.sfxVolume, this.mix.sfxMuted);
+    }
     if (this.voiceGain && this.audioCtx) {
       this.voiceGain.gain.setTargetAtTime(
         this.mix.quietMode ? 0 : this.mix.voiceVolume,
@@ -211,57 +268,323 @@ export class CourtAudioAndAvatarController {
         0.2
       );
     }
+    if (this.sfxGain && this.audioCtx) {
+      const targetSfx = this.mix.sfxMuted ? 0 : this.mix.sfxVolume;
+      this.sfxGain.gain.setTargetAtTime(targetSfx, this.audioCtx.currentTime, 0.04);
+      if (this.mix.sfxMuted || this.mix.sfxVolume <= 0) {
+        this.stopRetiringDeliberationSfx();
+      }
+    }
   }
 
   /**
-   * Subtle procedural Chambers rain & oak-hall room tone (zero external media files).
+   * Section A (#7): True whenever any recorded voice clip, live duplex witness reply,
+   * or embedded `<audio>` element is speaking — guarantees sound effects NEVER play over speech!
    */
-  public startSubtleAmbience(): void {
-    if (this.ambienceSource || this.mix.quietMode) return;
-    const ctx = this.ensureAudioUnlocked();
-    const durationSec = 4;
-    const buf = ctx.createBuffer(1, ctx.sampleRate * durationSec, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    let lastOut = 0;
-    for (let i = 0; i < data.length; i++) {
-      const white = Math.random() * 2 - 1;
-      // Warm Brownian-filtered room tone
-      lastOut = (lastOut + 0.018 * white) / 1.018;
-      data[i] = lastOut * 0.25;
+  public isAnySpeechCurrentlyActive(): boolean {
+    if (
+      this.isClipPlaying ||
+      this.reportedPlaybackActive ||
+      this.activePlaybackNodes.length > 0
+    ) {
+      return true;
     }
-
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.loop = true;
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 340;
-
-    src.connect(filter);
-    filter.connect(this.ambienceGain!);
-    src.start();
-    this.ambienceSource = src;
-    this.updateMix({});
+    if (typeof document !== 'undefined') {
+      const els = document.querySelectorAll('audio');
+      for (let i = 0; i < els.length; i += 1) {
+        const a = els[i]!;
+        if (!a.paused && !a.ended && a.currentTime > 0) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
-  public playUiChime(kind: 'SEAL' | 'RULING' | 'READY'): void {
-    if (this.mix.quietMode || !this.mix.uiCuesEnabled) return;
+  private canPlaySfxNow(): boolean {
+    return (
+      !this.mix.sfxMuted &&
+      this.mix.sfxVolume > 0.005 &&
+      !this.isAnySpeechCurrentlyActive()
+    );
+  }
+
+  private createFilteredNoiseBurst(
+    ctx: AudioContext,
+    startTime: number,
+    durationSec: number,
+    filterType: BiquadFilterType,
+    freqHz: number,
+    q: number,
+    peakGain: number
+  ): void {
+    if (!this.sfxGain) return;
+    const len = Math.max(1, Math.floor(ctx.sampleRate * durationSec));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i += 1) {
+      ch[i] = Math.random() * 2 - 1;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filt = ctx.createBiquadFilter();
+    filt.type = filterType;
+    filt.frequency.setValueAtTime(freqHz, startTime);
+    filt.Q.setValueAtTime(q, startTime);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, startTime);
+    g.gain.linearRampToValueAtTime(peakGain, startTime + Math.min(0.015, durationSec * 0.2));
+    g.gain.exponentialRampToValueAtTime(0.0001, startTime + durationSec);
+
+    src.connect(filt);
+    filt.connect(g);
+    g.connect(this.sfxGain);
+    src.start(startTime);
+    src.stop(startTime + durationSec + 0.01);
+  }
+
+  private createWoodImpulse(
+    ctx: AudioContext,
+    startTime: number,
+    bodyHz: number,
+    durationSec: number,
+    peakGain: number
+  ): void {
+    if (!this.sfxGain) return;
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(bodyHz * 1.45, startTime);
+    osc.frequency.exponentialRampToValueAtTime(bodyHz, startTime + 0.045);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, startTime);
+    g.gain.linearRampToValueAtTime(peakGain, startTime + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, startTime + durationSec);
+
+    osc.connect(g);
+    g.connect(this.sfxGain);
+    osc.start(startTime);
+    osc.stop(startTime + durationSec + 0.01);
+
+    // Subtle oak grain transient
+    this.createFilteredNoiseBurst(ctx, startTime, Math.min(0.045, durationSec * 0.5), 'bandpass', bodyHz * 3.1, 2.4, peakGain * 0.55);
+  }
+
+  /**
+   * Section A (#7): Authentic English Courtroom Foley (NO gavel — English judges never use gavels!).
+   */
+  public playCourtroomSfx(kind: CourtroomSfxKind): void {
+    if (!this.canPlaySfxNow()) return;
     try {
       const ctx = this.ensureAudioUnlocked();
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = kind === 'READY' ? 528 : kind === 'RULING' ? 392 : 440;
-      g.gain.setValueAtTime(0.06, ctx.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.35);
-      osc.connect(g);
-      g.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.36);
+      const now = ctx.currentTime;
+
+      switch (kind) {
+        case 'OBJECTION': {
+          // Brisk counsel silk gown & leather brief lift + palm on oak bar
+          this.createFilteredNoiseBurst(ctx, now, 0.16, 'bandpass', 1150, 1.4, 0.11);
+          this.createWoodImpulse(ctx, now + 0.03, 148, 0.14, 0.14);
+          break;
+        }
+        case 'RULING': {
+          // Dignified judicial fountain-pen ledger tap & oak bench settle (NEVER a gavel!)
+          this.createWoodImpulse(ctx, now, 210, 0.11, 0.11);
+          this.createFilteredNoiseBurst(ctx, now + 0.05, 0.14, 'highpass', 1800, 0.9, 0.045);
+          break;
+        }
+        case 'EXHIBIT': {
+          // Crisp archival sheaf sliding onto witness lectern
+          this.createFilteredNoiseBurst(ctx, now, 0.22, 'bandpass', 1650, 1.1, 0.095);
+          this.createWoodImpulse(ctx, now + 0.09, 175, 0.1, 0.07);
+          break;
+        }
+        case 'PAGE_TURN': {
+          // Soft vellum page turn
+          this.createFilteredNoiseBurst(ctx, now, 0.19, 'bandpass', 2400, 1.3, 0.075);
+          break;
+        }
+        case 'WAX_SEAL': {
+          // Brittle crimson sealing-wax crack into two halves + parchment release
+          this.createFilteredNoiseBurst(ctx, now, 0.038, 'highpass', 2900, 1.8, 0.19);
+          this.createWoodImpulse(ctx, now + 0.012, 420, 0.06, 0.12);
+          this.createFilteredNoiseBurst(ctx, now + 0.065, 0.045, 'bandpass', 2200, 2.2, 0.13);
+          this.createFilteredNoiseBurst(ctx, now + 0.13, 0.24, 'bandpass', 1350, 0.9, 0.07);
+          break;
+        }
+      }
+    } catch {
+      // ignore if audio context locked
+    }
+  }
+
+  /**
+   * Section A (#7): Judge Retiring loading sequence:
+   * Usher "All rise", benches/chairs scraping back, oak door closing, then slow brass pendulum clock + low corridor murmur.
+   */
+  public startJudgeRetiringSfx(): void {
+    this.stopRetiringDeliberationSfx();
+    if (!this.canPlaySfxNow()) return;
+    try {
+      const ctx = this.ensureAudioUnlocked();
+      const now = ctx.currentTime;
+
+      // 1. Court Usher "All rise" call (British English voice if Web Speech synthesis is present & idle)
+      if (
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        !window.speechSynthesis.speaking
+      ) {
+        try {
+          const usher = new SpeechSynthesisUtterance('All rise.');
+          usher.lang = 'en-GB';
+          usher.rate = 0.88;
+          usher.pitch = 0.86;
+          usher.volume = Math.max(0.15, Math.min(0.85, this.mix.sfxVolume));
+          const voices = window.speechSynthesis.getVoices();
+          const gbVoice = voices.find((v) => /en[-_]GB/i.test(v.lang));
+          if (gbVoice) usher.voice = gbVoice;
+          window.speechSynthesis.speak(usher);
+        } catch {
+          // ignore if Web Speech synthesis unsupported
+        }
+      }
+
+      // 2. Wooden courtroom chairs & counsel benches scraping back as court rises (0.30s .. 1.15s)
+      for (const offset of [0.32, 0.48, 0.67, 0.86]) {
+        this.createFilteredNoiseBurst(ctx, now + offset, 0.28, 'bandpass', 420 + offset * 140, 2.6, 0.085);
+        this.createWoodImpulse(ctx, now + offset + 0.04, 118, 0.16, 0.08);
+      }
+
+      // 3. Heavy panelled oak retiring-room door closing + brass latch (1.42s)
+      this.createWoodImpulse(ctx, now + 1.42, 78, 0.32, 0.22);
+      this.createFilteredNoiseBurst(ctx, now + 1.56, 0.045, 'highpass', 2400, 2.0, 0.09);
+
+      // 4. Low distant courtroom murmur loop while awaiting judgment
+      if (this.sfxGain) {
+        const dur = 3;
+        const mBuf = ctx.createBuffer(1, ctx.sampleRate * dur, ctx.sampleRate);
+        const data = mBuf.getChannelData(0);
+        let prev = 0;
+        for (let i = 0; i < data.length; i += 1) {
+          const w = Math.random() * 2 - 1;
+          prev = (prev + 0.03 * w) / 1.03;
+          data[i] = prev * (0.65 + 0.35 * Math.sin((i / ctx.sampleRate) * Math.PI * 1.4));
+        }
+        const mSrc = ctx.createBufferSource();
+        mSrc.buffer = mBuf;
+        mSrc.loop = true;
+        const mFilt = ctx.createBiquadFilter();
+        mFilt.type = 'bandpass';
+        mFilt.frequency.value = 285;
+        mFilt.Q.value = 0.9;
+        const mGain = ctx.createGain();
+        mGain.gain.setValueAtTime(0.0001, now + 1.6);
+        mGain.gain.linearRampToValueAtTime(0.085, now + 2.4);
+        mSrc.connect(mFilt);
+        mFilt.connect(mGain);
+        mGain.connect(this.sfxGain);
+        mSrc.start(now + 1.6);
+        this.retiringMurmurNode = mSrc;
+        this.retiringMurmurGain = mGain;
+      }
+
+      // 5. Slow brass Assize pendulum clock tick-tock (every 1.15s, stops immediately if speech starts)
+      let isTick = true;
+      this.retiringLoopTimer = setInterval(() => {
+        if (!this.canPlaySfxNow()) {
+          this.stopRetiringDeliberationSfx();
+          return;
+        }
+        const t = ctx.currentTime;
+        this.createWoodImpulse(ctx, t, isTick ? 620 : 495, 0.055, 0.065);
+        isTick = !isTick;
+      }, 1150);
     } catch {
       // ignore if audio locked
     }
+  }
+
+  public stopRetiringDeliberationSfx(): void {
+    if (this.retiringLoopTimer) {
+      clearInterval(this.retiringLoopTimer);
+      this.retiringLoopTimer = null;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window &&
+      window.speechSynthesis.speaking
+    ) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.retiringMurmurGain && this.audioCtx) {
+      try {
+        this.retiringMurmurGain.gain.setTargetAtTime(0.0001, this.audioCtx.currentTime, 0.03);
+      } catch {
+        // ignore
+      }
+    }
+    if (this.retiringMurmurNode) {
+      const node = this.retiringMurmurNode;
+      this.retiringMurmurNode = null;
+      this.retiringMurmurGain = null;
+      setTimeout(() => {
+        try {
+          node.stop();
+          node.disconnect();
+        } catch {
+          // ignore
+        }
+      }, 90);
+    }
+  }
+
+  /**
+   * Section A (#7): Judge Returning cue — three crisp oak knocks, then courtroom hush,
+   * completing BEFORE judicial speech begins so SFX never overlaps speech.
+   */
+  public async playJudgeReturningSfx(): Promise<void> {
+    this.stopRetiringDeliberationSfx();
+    if (!this.canPlaySfxNow()) return;
+    try {
+      const ctx = this.ensureAudioUnlocked();
+      const now = ctx.currentTime;
+      // Three deliberate knocks on the Judge's oak chamber door
+      this.createWoodImpulse(ctx, now + 0.04, 165, 0.13, 0.21);
+      this.createWoodImpulse(ctx, now + 0.34, 168, 0.13, 0.22);
+      this.createWoodImpulse(ctx, now + 0.64, 162, 0.15, 0.24);
+      // Soft courtroom hush breath settling before His/Her Lordship speaks
+      this.createFilteredNoiseBurst(ctx, now + 0.78, 0.34, 'lowpass', 520, 0.7, 0.055);
+      await new Promise((r) => setTimeout(r, 1180));
+    } catch {
+      // ignore
+    }
+  }
+
+  public playUiChime(kind: 'SEAL' | 'RULING' | 'READY'): void {
+    if (kind === 'SEAL') {
+      this.playCourtroomSfx('WAX_SEAL');
+      return;
+    }
+    if (kind === 'RULING') {
+      this.playCourtroomSfx('RULING');
+      return;
+    }
+    if (!this.canPlaySfxNow() || !this.mix.uiCuesEnabled) return;
+    try {
+      const ctx = this.ensureAudioUnlocked();
+      this.createCourtBelllessReadyTap(ctx);
+    } catch {
+      // ignore if audio locked
+    }
+  }
+
+  private createCourtBelllessReadyTap(ctx: AudioContext): void {
+    this.createWoodImpulse(ctx, ctx.currentTime, 260, 0.09, 0.075);
   }
 
   public activeClipUrl: string | null = null;
@@ -269,6 +592,35 @@ export class CourtAudioAndAvatarController {
   public isClipPlaying = false;
   private activeClipNode: AudioBufferSourceNode | null = null;
   private activeClipFallbackAudio: HTMLAudioElement | null = null;
+
+  public startSubtleAmbience(): void {
+    if (this.ambienceSource || this.mix.quietMode) return;
+    try {
+      const ctx = this.ensureAudioUnlocked();
+      const durationSec = 4;
+      const buf = ctx.createBuffer(1, ctx.sampleRate * durationSec, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      let lastOut = 0;
+      for (let i = 0; i < data.length; i++) {
+        const white = Math.random() * 2 - 1;
+        lastOut = (lastOut + 0.018 * white) / 1.018;
+        data[i] = lastOut * 0.25;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 340;
+      src.connect(filter);
+      filter.connect(this.ambienceGain!);
+      src.start();
+      this.ambienceSource = src;
+      this.updateMix({});
+    } catch {
+      // ignore if audio context locked
+    }
+  }
 
   public stopRecordedClip(onStateChange?: () => void): void {
     this.clipQueueToken += 1;
@@ -296,6 +648,9 @@ export class CourtAudioAndAvatarController {
     this.isClipPlaying = false;
     this.activeClipUrl = null;
     this.activeClipLabel = null;
+    if (this.activePlaybackNodes.length === 0) {
+      this.notifyServerPlaybackState(false);
+    }
     if (wasPlaying && onStateChange) {
       onStateChange();
     }
@@ -336,6 +691,9 @@ export class CourtAudioAndAvatarController {
       this.isClipPlaying = false;
       this.activeClipUrl = null;
       this.activeClipLabel = null;
+      if (this.activePlaybackNodes.length === 0) {
+        this.notifyServerPlaybackState(false);
+      }
       opts?.onClipChange?.(null);
       opts?.onStateChange?.();
     }
@@ -356,8 +714,10 @@ export class CourtAudioAndAvatarController {
     }
     if (this.clipQueueToken !== expectedToken) return false;
 
+    this.stopRetiringDeliberationSfx();
     this.activeClipUrl = url;
     this.isClipPlaying = true;
+    this.notifyServerPlaybackState(true);
     onStateChange?.();
 
     try {
@@ -417,10 +777,8 @@ export class CourtAudioAndAvatarController {
   }
 
   /**
-   * Plays a recorded MP3 clip (such as the Chief Clerk greeting, recorded audio
-   * exhibit, or spoken judicial verdict) via the unlocked Web Audio `AudioContext`
-   * so background UI polling / DOM re-renders can NEVER interrupt playback,
-   * with an off-DOM `HTMLAudioElement` fallback if `decodeAudioData` is unsupported.
+   * Plays a recorded MP3/WAV clip via the unlocked Web Audio `AudioContext`
+   * without activating the microphone, triggering STT, generating a model reply, or advancing proceedings.
    */
   public async playRecordedClipUrl(
     url: string,
@@ -438,6 +796,9 @@ export class CourtAudioAndAvatarController {
       this.isClipPlaying = false;
       this.activeClipUrl = null;
       this.activeClipLabel = null;
+      if (this.activePlaybackNodes.length === 0) {
+        this.notifyServerPlaybackState(false);
+      }
       opts?.onStateChange?.();
     }
     return ok;
@@ -473,6 +834,7 @@ export class CourtAudioAndAvatarController {
 
   private playPcm24kChunk(b64: string, onLevel?: (rms: number) => void): void {
     if (this.mix.quietMode) return;
+    this.stopRetiringDeliberationSfx();
     const ctx = this.ensureAudioUnlocked();
     const samples = base64Pcm16ToFloat32(b64);
     if (samples.length === 0) return;
@@ -491,9 +853,6 @@ export class CourtAudioAndAvatarController {
     src.connect(this.voiceGain!);
 
     const now = ctx.currentTime;
-    // Start a new reply stream with a smooth 90ms mobile Wi-Fi jitter cushion;
-    // once playing, only re-anchor on an actual buffer underrun (`scheduledPlayTime < now`)
-    // so micro-jitter never injects mid-word gaps over 20+ minute calls!
     if (this.activePlaybackNodes.length === 0 || this.scheduledPlayTime < now) {
       this.scheduledPlayTime = now + 0.09;
     }
@@ -623,104 +982,8 @@ export class CourtAudioAndAvatarController {
               : 'Listening — live two-way voice active'
           );
         } else if (type === 'avatar_ready') {
-          const endpoint = String(msg.endpoint || '');
-          if (endpoint && this.avatarVideoEnabled) {
-            // Render CONNECTING state FIRST, then resolve the LIVE mounted DOM node in document.body!
-            params.onAvatarVideoState('CONNECTING', 'Connecting live witness video…');
-            const liveMountEl =
-              params.getAvatarContainerEl?.() ||
-              document.getElementById('talking-avatar-mount') ||
-              params.avatarContainerEl;
-            if (!liveMountEl) {
-              params.onAvatarVideoState(
-                'FALLBACK',
-                'Portrait + Live Voice (Video viewport collapsed)'
-              );
-              return;
-            }
-            this.activeAvatarContainerEl = liveMountEl;
-            liveMountEl.innerHTML = '';
-
-            if (this.avatarConnectWatchdog) clearTimeout(this.avatarConnectWatchdog);
-            this.avatarConnectWatchdog = setTimeout(() => {
-              this.avatarConnectWatchdog = null;
-              if (this.ws !== socket) return;
-              if (this.avatarView) {
-                try {
-                  this.avatarView.disconnect();
-                } catch {
-                  // ignore
-                }
-                this.avatarView = null;
-              }
-              params.onAvatarVideoState(
-                'FALLBACK',
-                'Live face video timed out on this network — using Portrait + Live Voice'
-              );
-            }, 12_000);
-
-            this.avatarView = new LiveAvatarView({
-              container: liveMountEl,
-              endpoint: async (body) => {
-                const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-                if (tok) headers['X-Court-Session'] = tok;
-                if (pc) headers['X-Court-Passcode'] = pc;
-                const r = await fetch(endpoint, {
-                  method: 'POST',
-                  headers,
-                  body: JSON.stringify(body),
-                });
-                if (!r.ok) throw new Error(`Avatar signaling HTTP ${r.status}`);
-                return await r.json();
-              },
-              onStatus: (st) => {
-                if (this.ws !== socket) return;
-                if (st === 'live') {
-                  if (this.avatarConnectWatchdog) {
-                    clearTimeout(this.avatarConnectWatchdog);
-                    this.avatarConnectWatchdog = null;
-                  }
-                  this.notifyServerPlaybackState(false);
-                  if (socket.readyState === WebSocket.OPEN) {
-                    socket.send(JSON.stringify({ type: 'avatar_view_connected' }));
-                  }
-                  params.onAvatarVideoState('LIVE');
-                } else if (st === 'muted') {
-                  if (this.avatarConnectWatchdog) {
-                    clearTimeout(this.avatarConnectWatchdog);
-                    this.avatarConnectWatchdog = null;
-                  }
-                  params.onAvatarVideoState('MUTED', 'Tap Unmute Video Sound');
-                } else if (st === 'closed') {
-                  if (this.avatarConnectWatchdog) {
-                    clearTimeout(this.avatarConnectWatchdog);
-                    this.avatarConnectWatchdog = null;
-                  }
-                  params.onAvatarVideoState(
-                    'FALLBACK',
-                    'Portrait + Live Voice (Avatar video closed)'
-                  );
-                }
-              },
-              onError: (err) => {
-                if (this.ws !== socket) return;
-                if (this.avatarConnectWatchdog) {
-                  clearTimeout(this.avatarConnectWatchdog);
-                  this.avatarConnectWatchdog = null;
-                }
-                params.onAvatarVideoState(
-                  'FALLBACK',
-                  err instanceof Error
-                    ? `Portrait + Live Voice (${err.message})`
-                    : 'Portrait + Live Voice'
-                );
-              },
-            });
-            if (typeof msg.startupLatencyMs === 'number') {
-              params.onLatencyMeasured('AVATAR', msg.startupLatencyMs);
-            }
-            this.avatarView.connect();
-          }
+          // Section C1 (#22): Talking-face video has been removed completely — always use crisp portraits + live voice.
+          params.onAvatarVideoState('FALLBACK');
         } else if (type === 'avatar_fallback') {
           if (this.avatarConnectWatchdog) {
             clearTimeout(this.avatarConnectWatchdog);
@@ -771,7 +1034,7 @@ export class CourtAudioAndAvatarController {
             documentDate: typeof msg.documentDate === 'string' ? msg.documentDate : undefined,
           });
         } else if (type === 'court_objection_ruled') {
-          this.playUiChime('RULING');
+          this.playCourtroomSfx('RULING');
           params.onObjectionRuled({
             raisedBy: String(msg.raisedBy || 'Opposing Counsel'),
             ground: String(msg.ground || ''),
@@ -814,8 +1077,10 @@ export class CourtAudioAndAvatarController {
 
     this.micProcessor.onaudioprocess = (e) => {
       if (!this.liveCallOpen || socket.readyState !== WebSocket.OPEN) return;
+      // Section A (#5) & Item #43: Gate mic transmission while any saved clip is replaying so
+      // loudspeaker replay NEVER triggers speech recognition or generates a model response!
       const shouldTransmit =
-        !this.micMuted && (!this.pushToTalkMode || this.pushToTalkHeld);
+        !this.micMuted && !this.isClipPlaying && (!this.pushToTalkMode || this.pushToTalkHeld);
       if (!shouldTransmit) {
         onLevel(0);
         return;

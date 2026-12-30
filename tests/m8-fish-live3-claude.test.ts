@@ -73,10 +73,10 @@ test('M8.1 — Fish Live 3 cast voice assignment, keyterm bounds, selectable eng
   assert.equal(/fish-live3-bridge/.test(judgeSrc), false);
   assert.equal(/live-voice-bridge/.test(judgeSrc), false);
 
-  // 2. Verify all 12 official Fish Live 3 preset IDs are unique 32-hex reference IDs
-  assert.equal(FISH_LIVE3_VOICES.length, 12);
+  // 2. Verify all 22 approved Fish Live 3 preset IDs are unique 32-hex reference IDs
+  assert.equal(FISH_LIVE3_VOICES.length, 22);
   const refSet = new Set(FISH_LIVE3_VOICES.map((v) => v.referenceId));
-  assert.equal(refSet.size, 12);
+  assert.equal(refSet.size, 22);
   for (const v of FISH_LIVE3_VOICES) {
     assert.match(v.referenceId, /^[a-f0-9]{32}$/);
   }

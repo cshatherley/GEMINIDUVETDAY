@@ -778,3 +778,287 @@ export function isSpeechSegmentAudioComplete(params: {
   const minPlausibleSec = Math.max(0.6, words * 0.115);
   return params.durationSec >= minPlausibleSec;
 }
+
+/**
+ * Section A (#1): Full-sentence prosody flushing for Fish Live 3 Duplex.
+ *
+ * Replaces the previous `pendingClause.length >= 24 && /[\s.,?!]$/.test(...)` check (which broke
+ * spoken prose on EVERY space after 24 chars into choppy 4-word fragments) with complete-sentence
+ * flushing so Fish `live-3` synthesizes full British sentence intonation contours naturally.
+ */
+const TRAILING_ABBREVIATION_RE =
+  /(?:^|\s)(?:Mr|Mrs|Ms|Dr|Prof|Sir|St|Hon|Rev|Sgt|Insp|Det|Supt|Capt|Col|Gen|No|Ref|Doc|Ex|Fig|Sec|Art|Vol|vs?|Ltd|Plc|Co|Inc|Jr|Sr|[A-Z])\.\s*$/;
+
+export function shouldFlushDuplexSentenceChunk(pendingClause: string): boolean {
+  if (!pendingClause) return false;
+  const trimmedEnd = pendingClause.trimEnd();
+  if (trimmedEnd.length < 22) return false;
+
+  // 1. Complete sentence boundary (. ! ? optionally followed by closing quote/paren and whitespace)
+  if (/[.?!]["'”’)\]]?\s*$/.test(pendingClause) && !TRAILING_ABBREVIATION_RE.test(pendingClause)) {
+    return true;
+  }
+
+  // 2. Long multi-clause sentence (>165 chars) ending on a natural clause pause (, ; —) with trailing space
+  if (pendingClause.length >= 165 && /[,;—–]["'”’)\]]?\s+$/.test(pendingClause)) {
+    return true;
+  }
+
+  // 3. Safety ceiling for very long unpunctuated run-ons (>380 chars) ending on whitespace
+  if (pendingClause.length >= 380 && /\s$/.test(pendingClause)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Section A (#4): Prompt directive + deterministic post-generation rewording for the 8 English
+ * homographs (`records`, `object`, `present`, `contest`, `conduct`, `read`, `lead`, `minute`)
+ * that TTS engines can mispronounce. Applied identically BEFORE persisting screen text AND before
+ * voice synthesis so screen text and spoken audio ALWAYS match 100%.
+ *
+ * NOTE: Never run on player-submitted text (`sanitizePlayerSubmittedText` preserves player words).
+ */
+export const COURTROOM_HOMOGRAPH_AVOIDANCE_RULE =
+  'PRONUNCIATION CLARITY RULE: Avoid ambiguous two-way homographs ("records", "object", "present", "contest", "conduct", "read", "lead", "minute"). Use clear courtroom wording instead (e.g., "the log shows" or "the files", "raise an objection" or "item", "in attendance" or "put forward", "dispute", "behaviour" or "carry out", "perused" or "looked through", "senior" or "inquiry", "brief" or "tiny") so spoken audio and written transcript match unambiguously.';
+
+function matchCaseFirstLetter(source: string, replacement: string): string {
+  if (!source || !replacement) return replacement;
+  if (source === source.toUpperCase() && source.length > 1) {
+    return replacement.toUpperCase();
+  }
+  const first = source[0]!;
+  if (first >= 'A' && first <= 'Z') {
+    return replacement[0]!.toUpperCase() + replacement.slice(1);
+  }
+  return replacement;
+}
+
+export function rewordCourtroomHomographs(rawText: string): string {
+  if (!rawText) return '';
+  let out = rawText;
+
+  // 1. "records" (verb /rɪˈkɔːdz/ vs plural noun /ˈrɛkɔːdz/)
+  out = out.replace(
+    /\b(it|this|that|which|what|who|export|table|entry|book|ledger|sheet|page|log|file|register|system|portal|document|statement|note|receipt|camera|device|meter|sensor|chart)\s+(records)\b/gi,
+    (_m, subj: string, verb: string) => `${subj} ${matchCaseFirstLetter(verb, 'logs')}`
+  );
+  out = out.replace(
+    /\b(the|these|those|our|their|his|her|its|official|server|audit|phone|telephone|call|bank|medical|hospital|harbour|shipping|custody|lodge|portal|system|access|financial|billing|personnel|employment|attendance|maintenance|police|written|digital|contemporaneous|public|municipal)\s+(records)\s+(show|indicate|confirm|establish|prove|demonstrate|reveal|reflect|place|suggest)\b/gi,
+    (_m, det: string, noun: string, v: string) =>
+      `${det} ${matchCaseFirstLetter(noun, 'logs')} ${v}`
+  );
+  out = out.replace(
+    /\b(audit|server|phone|telephone|call|bank|medical|hospital|harbour|shipping|custody|lodge|portal|system|access|financial|billing|personnel|employment|attendance|maintenance|police)\s+(records)\b/gi,
+    (_m, mod: string, noun: string) => `${mod} ${matchCaseFirstLetter(noun, 'logs')}`
+  );
+  out = out.replace(
+    /\b(in|from|on|among|within|check|checked|checking|examine|examined|inspect|inspected)\s+(the|our|their|his|her|those|these)\s+(records)\b/gi,
+    (_m, prep: string, det: string, noun: string) =>
+      `${prep} ${det} ${matchCaseFirstLetter(noun, 'files')}`
+  );
+
+  // 2. "minute" (adjective /maɪˈnjuːt/ vs time noun /ˈmɪnɪt/)
+  out = out.replace(
+    /\b(a|an|any|some|every|each|very|most|such)\s+(minute)\s+(discrepancy|discrepancies|inspection|examination|scrutiny|inquiry|Pause)\b/gi,
+    (_m, det: string, adj: string, noun: string) => {
+      const cleanDet = /^an$/i.test(det) ? matchCaseFirstLetter(det, 'a') : det;
+      return `${cleanDet} ${matchCaseFirstLetter(adj, 'brief')} ${noun}`;
+    }
+  );
+  out = out.replace(
+    /\b(a|an|any|some|every|each|very|most|such)?\s*(minute)\s+(detail|details|amount|amounts|trace|traces|fraction|fractions|quantity|quantities|difference|differences|variation|variations|crack|cracks|particle|particles|fragment|fragments|sample|samples|drop|drops|stain|stains)\b/gi,
+    (_m, det: string | undefined, adj: string, noun: string) => {
+      const prefix = det
+        ? `${/^an$/i.test(det) ? matchCaseFirstLetter(det, 'a') : det} `
+        : '';
+      return `${prefix}${matchCaseFirstLetter(adj, 'tiny')} ${noun}`;
+    }
+  );
+
+  // 3. "lead" (role/verb /liːd/ vs metal/past /lɛd/)
+  out = out.replace(
+    /\b(the|a|an|our|their|his|her|its)\s+(lead)\s+(investigator|officer|detective|counsel|barrister|advocate|auditor|engineer|analyst|scientist|pathologist|inspector|witness|architect|author|clinician|surgeon|examiner)\b/gi,
+    (_m, det: string, adj: string, role: string) =>
+      `${det} ${matchCaseFirstLetter(adj, 'senior')} ${role}`
+  );
+
+  // 4. "present" (verb /prɪˈzɛnt/ vs adjective/noun /ˈprɛzənt/)
+  out = out.replace(
+    /\b(at)\s+(present)\b/gi,
+    (_m, _at: string, w: string) => matchCaseFirstLetter(_at, matchCaseFirstLetter(w, 'currently'))
+  );
+  out = out.replace(
+    /\b(was|were|is|are|been|being)\s+(not\s+|never\s+|also\s+|still\s+)?(present)\s+(at|in|inside|during|when|on|outside|near)\b/gi,
+    (_m, aux: string, adv: string | undefined, w: string, prep: string) =>
+      `${aux} ${adv || ''}${matchCaseFirstLetter(w, 'in attendance')} ${prep}`
+  );
+  out = out.replace(
+    /\b(to|will|would|shall|should|can|could|may|might|must|did\s+not|does\s+not|do\s+not)\s+(present)\s+(a|an|the|this|that|our|their|his|her|any|further)\b/gi,
+    (_m, aux: string, v: string, det: string) =>
+      `${aux} ${matchCaseFirstLetter(v, 'put forward')} ${det}`
+  );
+  out = out.replace(
+    /\b(logs|files|facts|documents|exhibits|entries|figures)\s+(present)\s+(a|an|the|no|any)\b/gi,
+    (_m, subj: string, v: string, det: string) =>
+      `${subj} ${matchCaseFirstLetter(v, 'show')} ${det}`
+  );
+
+  // 5. "object" (noun /ˈɒbdʒɪkt/ vs verb /əbˈdʒɛkt/)
+  out = out.replace(
+    /\b(a|an|the|this|that|heavy|blunt|sharp|metal|wooden|solid|small|dark|foreign|physical|unidentified)\s+(object)\b(?!\s+to\b)/gi,
+    (_m, det: string, noun: string) => {
+      const fixedDet = /^a$/i.test(det) ? matchCaseFirstLetter(det, 'an') : det;
+      return `${fixedDet} ${matchCaseFirstLetter(noun, 'item')}`;
+    }
+  );
+  out = out.replace(
+    /\b(did\s+not|do\s+not|does\s+not|would\s+not|cannot|never)\s+(object)\s+to\b/gi,
+    (_m, aux: string, v: string) =>
+      `${aux} ${matchCaseFirstLetter(v, 'raise an objection')} to`
+  );
+
+  // 6. "contest" (verb /kənˈtɛst/ vs noun /ˈkɒntɛst/)
+  out = out.replace(
+    /\b(to|will|would|can|could|may|might|must|shall|should|not|never|do\s+not|does\s+not|did\s+not)\s+(contest)\b/gi,
+    (_m, aux: string, v: string) => `${aux} ${matchCaseFirstLetter(v, 'dispute')}`
+  );
+
+  // 7. "conduct" (noun /ˈkɒndʌkt/ vs verb /kənˈdʌkt/)
+  out = out.replace(
+    /\b(his|her|their|my|your|own|such|improper|corrupt|dishonest|professional|personal|official|unlawful|criminal|reckless|careless)\s+(conduct)\b/gi,
+    (_m, det: string, noun: string) => `${det} ${matchCaseFirstLetter(noun, 'behaviour')}`
+  );
+  out = out.replace(
+    /\b(to|will|would|can|could|did|shall|should|must)\s+(conduct)\s+(a|an|the|any|further|their|his|her|our)\b/gi,
+    (_m, aux: string, v: string, det: string) =>
+      `${aux} ${matchCaseFirstLetter(v, 'carry out')} ${det}`
+  );
+
+  // 8. "read" (past /rɛd/ vs present /riːd/)
+  out = out.replace(
+    /\b(have|has|had|having)\s+(never\s+|not\s+|already\s+|carefully\s+|just\s+|also\s+)?(read)\b/gi,
+    (_m, aux: string, adv: string | undefined, v: string) =>
+      `${aux} ${adv || ''}${matchCaseFirstLetter(v, 'looked through')}`
+  );
+  out = out.replace(
+    /\b(was|were|been|being)\s+(never\s+|not\s+|already\s+)?(read)\s+(out|aloud)\b/gi,
+    (_m, aux: string, adv: string | undefined, v: string, dir: string) =>
+      `${aux} ${adv || ''}${matchCaseFirstLetter(v, 'spoken')} ${dir}`
+  );
+
+  return out;
+}
+
+/**
+ * Section A (#6): Splits a Written Judgment into:
+ * - `reasonsText`: all judicial reasoning paragraphs BEFORE the final verdict pronouncement (with
+ *   zero premature Guilty/Not Guilty verdict declaration line), and
+ * - `finalVerdictLine`: the final verdict pronouncement delivered AFTER a dramatic pause.
+ *
+ * Preserves 100% of the Judge's words across `reasonsText + "\n\n" + finalVerdictLine`.
+ */
+export function splitJudgmentReasonsAndFinalVerdict(
+  fullWrittenJudgment: string,
+  verdictOutcome: 'GUILTY' | 'NOT_GUILTY'
+): {
+  reasonsText: string;
+  finalVerdictLine: string;
+} {
+  const prepared = prepareFinalSpokenJudgmentText(fullWrittenJudgment, verdictOutcome);
+  const paragraphs = prepared
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const fallbackVerdictLine = `Verdict: ${verdictOutcome === 'GUILTY' ? 'Guilty' : 'Not Guilty'}.`;
+  if (paragraphs.length === 0) {
+    return { reasonsText: '', finalVerdictLine: fallbackVerdictLine };
+  }
+
+  const lastPara = paragraphs[paragraphs.length - 1]!;
+  // Case 1: The final paragraph itself begins with "Verdict:" / "Final Verdict:"
+  if (/^(?:final\s+)?verdict\b[\s:—-]*/i.test(lastPara) && paragraphs.length > 1) {
+    return {
+      reasonsText: paragraphs.slice(0, -1).join('\n\n'),
+      finalVerdictLine: lastPara,
+    };
+  }
+
+  // Case 2: The final paragraph ends with a trailing "Verdict: Guilty / Not Guilty..." sentence
+  const inlineMatch = lastPara.match(
+    /^(.*?)(\s*(?:final\s+)?verdict\b[\s:—-]*(?:not\s+guilty|guilty)\b[\s\S]*)$/i
+  );
+  if (inlineMatch && inlineMatch[1]!.trim().length > 0) {
+    const updatedParas = [...paragraphs.slice(0, -1), inlineMatch[1]!.trim()];
+    return {
+      reasonsText: updatedParas.join('\n\n'),
+      finalVerdictLine: inlineMatch[2]!.trim(),
+    };
+  }
+
+  return {
+    reasonsText: paragraphs.join('\n\n'),
+    finalVerdictLine: fallbackVerdictLine,
+  };
+}
+
+/**
+ * Section A (#6): Builds a valid MPEG Layer III zero-energy silent frame buffer matching the exact
+ * MPEG version, sample rate, and channel mode of `referenceCleanFrames` (defaulting to Fish `s3-pro`
+ * MPEG-1 Layer III 192 kbps 44.1 kHz mono `0xff 0xfb 0xb0 0xc4`) so a genuine ~1.4s judicial pause
+ * precedes the final spoken verdict pronouncement without decoder glitches.
+ */
+export function buildSilentMp3FramesBuffer(
+  pauseDurationSec = 1.4,
+  referenceCleanFrames?: Buffer
+): { frames: Buffer; durationSec: number } {
+  let b0 = 0xff;
+  let b1 = 0xfb; // MPEG-1 Layer III no-CRC
+  let b2 = 0xb0; // 192 kbps, 44100 Hz, padding=0
+  let b3 = 0xc4; // Mono
+
+  if (
+    referenceCleanFrames &&
+    referenceCleanFrames.length >= 4 &&
+    referenceCleanFrames[0] === 0xff &&
+    (referenceCleanFrames[1]! & 0xe0) === 0xe0
+  ) {
+    b0 = 0xff;
+    b1 = referenceCleanFrames[1]! | 0x01; // Ensure protection_bit=1 (no CRC bytes needed)
+    b2 = referenceCleanFrames[2]! & ~0x02; // Clear padding bit for exact deterministic frame length
+    b3 = referenceCleanFrames[3]!;
+  }
+
+  const versionBits = (b1 >> 3) & 0x03;
+  const isMpeg1 = versionBits === 3;
+  const bitrateIdx = (b2 >> 4) & 0x0f;
+  const srIdx = (b2 >> 2) & 0x03;
+  const bitrateKbps =
+    (isMpeg1 ? MPEG1_BITRATES_KBPS[bitrateIdx] : MPEG2_BITRATES_KBPS[bitrateIdx]) || 192;
+  const sampleRate =
+    (isMpeg1
+      ? MPEG1_SAMPLE_RATES[srIdx]
+      : versionBits === 2
+        ? MPEG2_SAMPLE_RATES[srIdx]
+        : MPEG25_SAMPLE_RATES[srIdx]) || 44100;
+  const samplesPerFrame = isMpeg1 ? 1152 : 576;
+  const coeff = isMpeg1 ? 144 : 72;
+  const frameLen = Math.max(36, Math.floor((coeff * bitrateKbps * 1000) / sampleRate));
+  const frameDurationSec = samplesPerFrame / sampleRate;
+  const count = Math.max(1, Math.round(pauseDurationSec / frameDurationSec));
+
+  const singleFrame = Buffer.alloc(frameLen, 0);
+  singleFrame[0] = b0;
+  singleFrame[1] = b1;
+  singleFrame[2] = b2;
+  singleFrame[3] = b3;
+  // Remaining side-info and main_data bytes = 0x00 (main_data_begin=0, part2_3_length=0 -> pure silence)
+
+  return {
+    frames: Buffer.concat(Array.from({ length: count }, () => singleFrame)),
+    durationSec: count * frameDurationSec,
+  };
+}
+

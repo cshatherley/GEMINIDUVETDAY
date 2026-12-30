@@ -12,9 +12,12 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { DuplexTextRules } from 'fish-audio';
 import {
+  COURTROOM_HOMOGRAPH_AVOIDANCE_RULE,
   isGenuineStageDirectionSpan,
   isStructurallyCompleteProse,
   mergeContinuationWithoutDuplication,
+  rewordCourtroomHomographs,
+  shouldFlushDuplexSentenceChunk,
   stripAllStageDirections,
 } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getDedicatedGameProviderKey } from '../../config.js';
@@ -239,8 +242,9 @@ export function buildFishLive3SpokenFormattingDirective(rules?: DuplexTextRules 
   const lines = [
     'SPOKEN FULL-DUPLEX VOICE FORMATTING RULES (FISH LIVE 3):',
     '- Output ONLY the natural spoken words coming out of your mouth. NEVER write stage directions, asterisks (*...*), brackets, markdown, bullet lists, or speaker prefixes.',
-    '- Aim for 2 to 5 spoken sentences during ordinary single-topic questioning, with full flexibility to answer multi-part questions completely and finish every sentence naturally.',
+    '- Aim for 2 to 5 complete spoken sentences during ordinary single-topic questioning, with full flexibility to answer multi-part questions completely and finish every sentence naturally.',
     '- VARY how you begin answers. NEVER begin consecutive answers with "Yeah", NEVER say "Yeah, no", and do NOT prepend repetitive filler acknowledgements ("Okay,", "Sure,", "Yeah,"). Start directly with your natural in-character answer.',
+    `- ${COURTROOM_HOMOGRAPH_AVOIDANCE_RULE}`,
   ];
   if (rules?.numbers === 'written') {
     lines.push('- Write numbers in standard written form, preserving exact figures and timestamps.');
@@ -262,7 +266,8 @@ export function buildFishLive3SpokenFormattingDirective(rules?: DuplexTextRules 
 /**
  * Streams a role-scoped witness/client reply from `claude-haiku-5-5` (thinking disabled for ~450ms TTFT)
  * directly into Fish Live 3 `call.replyText(...)`, supporting instant `AbortSignal` cancellation on barge-in,
- * physical stage-direction stripping, and automatic non-duplicating sentence completion so replies NEVER cut off mid-sentence.
+ * physical stage-direction stripping, full-sentence prosody flushing, homograph disambiguation, and automatic
+ * non-duplicating sentence completion so replies NEVER cut off mid-sentence.
  */
 export async function streamClaudeDuplexWitnessReply(params: {
   caseId: string;
@@ -303,16 +308,20 @@ export async function streamClaudeDuplexWitnessReply(params: {
   };
   let lastFailReason = 'Claude witness stream returned empty, refused, or incomplete reply';
   let usageRecorded = false;
+  let sawUpstreamError = false;
 
   const recordAccumulatedClaudeDuplexUsage = async (): Promise<void> => {
     if (usageRecorded) return;
     const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
-    if (summary.totalInputTokens <= 0 && summary.outputTokens <= 0) return;
+    if (summary.totalInputTokens <= 0 && summary.outputTokens <= 0 && !sawUpstreamError) return;
     usageRecorded = true;
     await recordProviderUsage({
       caseId: params.caseId,
       provider: 'anthropic',
-      operation: 'fish_live3_claude_witness_turn',
+      operation:
+        summary.totalInputTokens <= 0 && summary.outputTokens <= 0
+          ? 'fish_live3_claude_witness_turn_failed'
+          : 'fish_live3_claude_witness_turn',
       model: SERVER_CONFIG.models.claudeCharacterFastModel,
       inputTokens: summary.totalInputTokens,
       cachedInputTokens: summary.cachedInputTokens,
@@ -327,6 +336,7 @@ export async function streamClaudeDuplexWitnessReply(params: {
     const stageStripper = createStreamingStageDirectionStripper();
     let fullSpokenText = '';
     let pendingClause = '';
+    let emittedFinalText = '';
     let chunksSentCount = 0;
     let hitMaxTokens = false;
     let sawRefusal = false;
@@ -407,13 +417,11 @@ export async function streamClaudeDuplexWitnessReply(params: {
           fullSpokenText += cleanPiece;
           pendingClause += cleanPiece;
 
-          // Flush on natural word/clause boundaries (<= 900 bytes, well inside Fish 4096-byte limit)
-          if (
-            pendingClause.length >= 24 &&
-            (/[\s.,?!]$/.test(pendingClause) || Buffer.byteLength(pendingClause, 'utf8') >= 600)
-          ) {
-            const toSend = pendingClause;
+          // Section A (#1 & #4): Flush complete sentences with matching homograph-clean wording
+          if (shouldFlushDuplexSentenceChunk(pendingClause)) {
+            const toSend = rewordCourtroomHomographs(pendingClause);
             pendingClause = '';
+            emittedFinalText += toSend;
             chunksSentCount += 1;
             await params.onTextChunk(toSend);
           }
@@ -450,10 +458,15 @@ export async function streamClaudeDuplexWitnessReply(params: {
       }
       commitAttemptUsage();
     } catch (err) {
+      sawUpstreamError = true;
       commitAttemptUsage();
       if (params.abortSignal.aborted) {
         await recordAccumulatedClaudeDuplexUsage();
-        return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
+        return {
+          fullGeneratedText: stripAllStageDirections(
+            emittedFinalText || rewordCourtroomHomographs(fullSpokenText)
+          ),
+        };
       }
       lastFailReason = err instanceof Error ? err.message : 'Claude witness stream error';
       // Item 3: Retry ONLY if NOTHING has been sent to onTextChunk yet!
@@ -520,21 +533,31 @@ export async function streamClaudeDuplexWitnessReply(params: {
 
     if (params.abortSignal.aborted) {
       await recordAccumulatedClaudeDuplexUsage();
-      return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
+      return {
+        fullGeneratedText: stripAllStageDirections(
+          emittedFinalText || rewordCourtroomHomographs(fullSpokenText)
+        ),
+      };
     }
 
-    const cleanedFinal = stripAllStageDirections(fullSpokenText).trim();
+    const cleanedCandidate = stripAllStageDirections(fullSpokenText).trim();
     const persistentlyIncomplete =
-      !recoveryErrored && hitMaxTokens && !isStructurallyCompleteProse(cleanedFinal);
+      !recoveryErrored && hitMaxTokens && !isStructurallyCompleteProse(cleanedCandidate);
 
-    if (!sawRefusal && cleanedFinal.length > 0 && !persistentlyIncomplete) {
+    if (!sawRefusal && cleanedCandidate.length > 0 && !persistentlyIncomplete) {
       if (pendingClause.trim().length > 0) {
-        chunksSentCount += 1;
-        await params.onTextChunk(pendingClause);
+        const sentTail = rewordCourtroomHomographs(pendingClause);
         pendingClause = '';
+        emittedFinalText += sentTail;
+        chunksSentCount += 1;
+        await params.onTextChunk(sentTail);
       }
       await recordAccumulatedClaudeDuplexUsage();
-      return { fullGeneratedText: cleanedFinal };
+      return {
+        fullGeneratedText: stripAllStageDirections(
+          emittedFinalText || rewordCourtroomHomographs(cleanedCandidate)
+        ).trim(),
+      };
     }
 
     // Item 3: If anything has already been sent to onTextChunk, NEVER launch a second answer retry!
@@ -567,7 +590,9 @@ export async function generateCompleteCharacterTextReply(params: {
 
   const client = new Anthropic({ apiKey, timeout: 60_000, maxRetries: 0 });
   const startMs = Date.now();
-  const cachedSystem = buildCachedSystemBlocks(params.systemPrompt);
+  const cachedSystem = buildCachedSystemBlocks(
+    `${params.systemPrompt}\n\n${COURTROOM_HOMOGRAPH_AVOIDANCE_RULE}`
+  );
   const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
     ...params.history.slice(-160),
     { role: 'user', content: params.currentUserQuestion },
@@ -579,6 +604,7 @@ export async function generateCompleteCharacterTextReply(params: {
     outputTokens: 0,
   };
   let lastFailReason = 'Claude witness response was empty, refused, or incomplete';
+  let sawUpstreamError = false;
 
   try {
     for (let retryAttempt = 0; retryAttempt < 2; retryAttempt += 1) {
@@ -592,6 +618,7 @@ export async function generateCompleteCharacterTextReply(params: {
           messages,
         });
       } catch (err) {
+        sawUpstreamError = true;
         lastFailReason = err instanceof Error ? err.message : 'Claude witness turn failed';
         if (retryAttempt === 0) continue;
         wrapClaudeError(err);
@@ -651,7 +678,7 @@ export async function generateCompleteCharacterTextReply(params: {
         }
       }
 
-      const trimmed = outText.trim();
+      const trimmed = rewordCourtroomHomographs(outText.trim());
       const persistentlyIncomplete =
         !recoveryErrored && hitMax && !isStructurallyCompleteProse(trimmed);
 
@@ -668,11 +695,14 @@ export async function generateCompleteCharacterTextReply(params: {
     throw new CaseProviderUnavailableError('CLAUDE', lastFailReason);
   } finally {
     const summary = finalizeAnthropicCost(usageAcc, 1.0, 5.0);
-    if (summary.totalInputTokens > 0 || summary.outputTokens > 0) {
+    if (summary.totalInputTokens > 0 || summary.outputTokens > 0 || sawUpstreamError) {
       await recordProviderUsage({
         caseId: params.caseId,
         provider: 'anthropic',
-        operation: 'persona_text_fallback_turn',
+        operation:
+          summary.totalInputTokens <= 0 && summary.outputTokens <= 0
+            ? 'persona_text_fallback_turn_failed'
+            : 'persona_text_fallback_turn',
         model: SERVER_CONFIG.models.claudeCharacterFastModel,
         inputTokens: summary.totalInputTokens,
         cachedInputTokens: summary.cachedInputTokens,
@@ -701,7 +731,9 @@ export async function callClaudeNonJudgeText(params: {
 
   const client = new Anthropic({ apiKey, timeout: 65_000, maxRetries: 1 });
   const startMs = Date.now();
-  const cachedSystem = buildCachedSystemBlocks(params.systemPrompt);
+  const cachedSystem = buildCachedSystemBlocks(
+    `${params.systemPrompt}\n\n${COURTROOM_HOMOGRAPH_AVOIDANCE_RULE}`
+  );
   const usageAcc: AnthropicUsageAccumulator = {
     uncachedInputTokens: 0,
     cacheReadInputTokens: 0,
@@ -719,6 +751,16 @@ export async function callClaudeNonJudgeText(params: {
       messages: [{ role: 'user', content: params.userPrompt }],
     });
   } catch (err) {
+    await recordProviderUsage({
+      caseId: params.caseId,
+      provider: 'anthropic',
+      operation: `${params.operation}_failed`,
+      model: SERVER_CONFIG.models.claudeCharacterFastModel,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      latencyMs: Date.now() - startMs,
+    }).catch(() => undefined);
     wrapClaudeError(err);
   }
 
@@ -792,7 +834,7 @@ export async function callClaudeNonJudgeText(params: {
     );
   }
 
-  return outText;
+  return rewordCourtroomHomographs(outText);
 }
 
 export class LlmOutputTruncatedError extends Error {
@@ -884,7 +926,7 @@ export async function callClaudeNonJudgeJson<T>(params: {
   }
 
   const textBlock = resp.content.find((b) => b.type === 'text');
-  const rawText = textBlock && textBlock.type === 'text' ? textBlock.text : '{}';
+  const rawText = textBlock && textBlock.type === 'text' ? textBlock.text : '';
 
   addAnthropicUsage(usageAcc, resp.usage);
   const inRate = isArchitect ? 3.0 : 1.0;
@@ -912,6 +954,13 @@ export async function callClaudeNonJudgeJson<T>(params: {
   ) {
     throw new LlmOutputTruncatedError(
       `Claude response ended with stop_reason="${resp.stop_reason}" after ${summary.outputTokens} output tokens during ${params.operation}.`
+    );
+  }
+
+  if (!rawText.trim()) {
+    const blockTypes = resp.content.map((b) => b.type).join(',') || 'none';
+    throw new Error(
+      `Claude returned no text content during ${params.operation} (stop_reason="${resp.stop_reason}", blocks=[${blockTypes}], outputTokens=${summary.outputTokens}).`
     );
   }
 

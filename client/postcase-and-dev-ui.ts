@@ -21,6 +21,7 @@ import type {
   ThinkingProvider,
 } from '../src/shared/types.js';
 import type { SessionUsageSummaryPublic, VaultRotationStatusPublic } from './api-client.js';
+import { renderSvgIcon } from './assize-svg-art.js';
 
 function esc(s: string | number | undefined | null): string {
   return String(s ?? '')
@@ -28,6 +29,27 @@ function esc(s: string | number | undefined | null): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function formatPlainEvidenceRole(role: string | undefined | null): string {
+  switch (String(role || '').toUpperCase()) {
+    case 'KEY_INCULPATORY_PROOF':
+    case 'KEY_PROOF':
+      return 'Key Prosecution Evidence';
+    case 'KEY_EXCULPATORY_ANCHOR':
+    case 'EXCULPATORY_ANCHOR':
+      return 'Key Defence Evidence';
+    case 'PLAUSIBLE_RED_HERRING':
+    case 'RED_HERRING':
+      return 'Misleading Lead';
+    case 'AMBIGUOUS_DUAL_USE':
+      return 'Double-Edged Evidence';
+    case 'CORROBORATING_CONTEXT':
+    case 'CORROBORATING_DETAIL':
+      return 'Supporting Context';
+    default:
+      return String(role || 'Supporting Evidence').replace(/_/g, ' ');
+  }
 }
 
 export function renderPostCaseScoringAndAnalysis(
@@ -40,7 +62,7 @@ export function renderPostCaseScoringAndAnalysis(
   return `
     <section id="post-case-analysis-root" class="chamber-card" style="border-color:var(--accent-brass);padding:1rem;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.6rem;">
-        <span class="badge badge-brass">POST-TRIAL ADVOCACY REVIEW &amp; UNSEALED RECORD</span>
+        <span class="badge badge-brass">POST-TRIAL ADVOCACY REVIEW &amp; WHAT REALLY HAPPENED</span>
         <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
           <button
             id="btn-copy-postcase-report"
@@ -48,7 +70,7 @@ export function renderPostCaseScoringAndAnalysis(
             class="btn-copy-chip"
             data-copy-postcase="1"
           >
-            📋 Copy Full Report
+            ${renderSvgIcon('copy', 13)} Copy Full Report
           </button>
           <span class="badge badge-crimson">${esc(rev.verdictVsTruthOutcome.replace(/_/g, ' '))}</span>
         </div>
@@ -127,7 +149,7 @@ export function renderPostCaseScoringAndAnalysis(
                       <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.3rem;">
                         <strong>${esc(me.evidenceId)}: ${esc(me.title)}</strong>
                         <div>
-                          <span class="badge">${esc(me.trueRole.replace(/_/g, ' '))}</span>
+                          <span class="badge">${esc(formatPlainEvidenceRole(me.trueRole))}</span>
                           <span class="badge badge-crimson">${esc(me.statusAtClose.replace(/_/g, ' '))}</span>
                         </div>
                       </div>
@@ -190,7 +212,7 @@ export function renderPostCaseScoringAndAnalysis(
             <span class="badge ${vj.playerSucceeded ? 'badge-admitted' : 'badge-excluded'}">${esc(vj.verdict.replace(/_/g, ' '))}</span>
           </div>
           <p style="font-size:0.84rem;color:var(--text-secondary);margin:0 0 0.5rem;">
-            <strong>${esc(vj.presidingJudgeName)}</strong> decided strictly on the closed Court Record under <em>${esc(vj.burdenAndStandardApplied)}</em>—with zero access to the Truth Vault.
+            <strong>${esc(vj.presidingJudgeName)}</strong> decided strictly on the closed Court Record (${esc(vj.burdenAndStandardApplied)})—with no knowledge of what really happened behind the scenes.
           </p>
           ${
             vj.acceptedFacts.length > 0
@@ -234,7 +256,7 @@ export function renderPostCaseScoringAndAnalysis(
       <!-- 5. Full Revelation of What Objectively Happened -->
       <div style="margin-bottom:1.1rem;padding:0.75rem;background:hsla(356,50%,16%,0.25);border:1px solid var(--accent-crimson);border-radius:var(--radius-sm);">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.35rem;">
-          <h3 style="font-size:1.25rem;">What Actually Happened (Unsealed Ground Truth)</h3>
+          <h3 style="font-size:1.25rem;">What Actually Happened (Unsealed Record)</h3>
           <span class="badge badge-crimson">${esc(rev.actualAccusedGuilt.replace(/_/g, ' '))}</span>
         </div>
         <p style="white-space:pre-wrap;font-size:0.92rem;margin:0 0 0.7rem;">${esc(rev.objectiveNarrativeSummary)}</p>
@@ -326,16 +348,177 @@ export function renderPostCaseScoringAndAnalysis(
           .join('')}
       </div>
 
+      <!-- 6B. Hidden Evidence, Clerk Enquiries & Fair 4-Group Unused Evidence Debrief (Items 11 & 12) -->
+      ${(() => {
+        const hd = rev.hiddenEvidenceDebrief;
+        if (!hd) return '';
+        const pendingClarifications = hd.ambiguousReadUnusedEvidence || [];
+        const groupMeta: Array<{
+          key: 'HELD_BACK_ON_PURPOSE' | 'NOT_NEEDED' | 'MISSED' | 'NEVER_UNCOVERED';
+          label: string;
+          badgeClass: string;
+          note: string;
+        }> = [
+          {
+            key: 'HELD_BACK_ON_PURPOSE',
+            label: 'Held Back on Purpose (No Penalty)',
+            badgeClass: 'badge-admitted',
+            note: 'Tactical withholdings, double-edged files, or distractions you wisely kept off the Court Record.',
+          },
+          {
+            key: 'NOT_NEEDED',
+            label: 'Not Needed (No Penalty)',
+            badgeClass: 'badge',
+            note: 'Background records or supporting context not required to prove your case.',
+          },
+          {
+            key: 'MISSED',
+            label: 'Missed Helpful Evidence',
+            badgeClass: 'badge-crimson',
+            note: 'Helpful available exhibits left unread or confirmed missed.',
+          },
+          {
+            key: 'NEVER_UNCOVERED',
+            label: 'Never Uncovered (Clued Hidden Evidence)',
+            badgeClass: 'badge-brass',
+            note: 'Material hidden documents or witnesses clued in the file that were never requested from the Clerk.',
+          },
+        ];
+        return `
+          <div id="hidden-evidence-debrief-root" style="margin-bottom:1.1rem;padding:0.75rem;background:var(--bg-panel);border:1px solid var(--accent-brass);border-radius:var(--radius-sm);">
+            <h3 style="font-size:1.2rem;margin:0 0 0.45rem;">Hidden Evidence, Clerk Enquiries &amp; Unused Files</h3>
+
+            ${
+              pendingClarifications.length > 0
+                ? `<div id="scoring-clarification-prompt" style="margin-bottom:0.75rem;padding:0.65rem;background:hsla(42,60%,22%,0.22);border:1px solid var(--accent-brass);border-radius:var(--radius-sm);">
+                    <div style="font-family:var(--font-mono);font-size:0.74rem;color:var(--accent-brass-strong);margin-bottom:0.3rem;">QUICK CHECK BEFORE FINALISING YOUR SCORE</div>
+                    <p style="font-size:0.84rem;margin:0 0 0.5rem;">You read the following helpful document(s) in Chambers without putting them before the Judge. Let the scorer know whether you held each one back deliberately:</p>
+                    <div style="display:flex;flex-direction:column;gap:0.45rem;">
+                      ${pendingClarifications
+                        .map(
+                          (item) => `
+                        <div style="padding:0.5rem;background:var(--bg-elevated);border-radius:4px;font-size:0.84rem;">
+                          <div style="margin-bottom:0.35rem;"><strong>${esc(item.evidenceId)}: ${esc(item.title)}</strong></div>
+                          <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+                            <button type="button" class="btn btn-compact btn-brass" data-clarify-evidence="${esc(item.evidenceId)}" data-clarify-choice="HELD_BACK_ON_PURPOSE">Held back on purpose (no penalty)</button>
+                            <button type="button" class="btn btn-compact" data-clarify-evidence="${esc(item.evidenceId)}" data-clarify-choice="MISSED">I missed it</button>
+                          </div>
+                        </div>
+                      `
+                        )
+                        .join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
+
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0.55rem;margin-bottom:0.75rem;">
+              <div style="padding:0.55rem;background:var(--bg-elevated);border-radius:4px;font-size:0.83rem;">
+                <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass);margin-bottom:0.2rem;">WHAT REALLY HAPPENED</div>
+                <div>${esc(hd.whatReallyHappenedSummary)}</div>
+              </div>
+              <div style="padding:0.55rem;background:var(--bg-elevated);border-radius:4px;font-size:0.83rem;">
+                <div style="font-family:var(--font-mono);font-size:0.71rem;color:var(--accent-brass);margin-bottom:0.2rem;">WHAT WAS PROVED IN COURT</div>
+                <div>${esc(hd.whatWasProvedInCourtSummary)}</div>
+              </div>
+            </div>
+
+            ${
+              hd.materialItems.length > 0
+                ? `<div style="margin-bottom:0.7rem;">
+                    <div style="font-family:var(--font-mono);font-size:0.73rem;color:var(--accent-brass);margin-bottom:0.25rem;">HIDDEN MATERIAL EVIDENCE (${hd.materialItems.filter((m) => m.uncoveredByPlayer).length}/${hd.materialItems.length} UNCOVERED)</div>
+                    <div style="display:flex;flex-direction:column;gap:0.35rem;">
+                      ${hd.materialItems
+                        .map(
+                          (m) => `
+                        <div style="padding:0.48rem 0.6rem;background:var(--bg-elevated);border-radius:4px;font-size:0.83rem;">
+                          <div style="display:flex;justify-content:space-between;gap:0.35rem;flex-wrap:wrap;">
+                            <strong>${esc(m.label)}</strong>
+                            <div>
+                              <span class="badge">${esc(m.targetKind)}</span>
+                              <span class="badge ${m.uncoveredByPlayer ? 'badge-admitted' : 'badge-crimson'}">${m.uncoveredByPlayer ? 'Uncovered' : 'Not Requested'}</span>
+                            </div>
+                          </div>
+                          ${m.clueLocations.length > 0 ? `<div style="font-size:0.78rem;color:var(--text-secondary);margin-top:0.2rem;">Clue: ${esc(m.clueLocations.join(' · '))}</div>` : ''}
+                        </div>
+                      `
+                        )
+                        .join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
+
+            ${
+              hd.incidentalItemsRequested.length > 0 || hd.unavailableItemsRequested.length > 0
+                ? `<div style="margin-bottom:0.7rem;">
+                    <div style="font-family:var(--font-mono);font-size:0.73rem;color:var(--accent-brass);margin-bottom:0.25rem;">OTHER CLERK ENQUIRIES (INCIDENTAL &amp; UNAVAILABLE — CREDITED, NO PENALTY)</div>
+                    <div style="display:flex;flex-direction:column;gap:0.3rem;">
+                      ${hd.incidentalItemsRequested
+                        .map(
+                          (inc) => `
+                        <div style="padding:0.42rem 0.55rem;background:var(--bg-elevated);border-radius:4px;font-size:0.82rem;">
+                          <strong>${esc(inc.label)}</strong> <span class="badge">Background Record</span>
+                          <div style="color:var(--text-secondary);font-size:0.78rem;">Your reason: ${esc(inc.playerReason)}</div>
+                        </div>
+                      `
+                        )
+                        .join('')}
+                      ${hd.unavailableItemsRequested
+                        .map(
+                          (un) => `
+                        <div style="padding:0.42rem 0.55rem;background:var(--bg-elevated);border-radius:4px;font-size:0.82rem;">
+                          <strong>${esc(un.label)}</strong> <span class="badge">Unavailable</span>
+                          <div style="color:var(--text-secondary);font-size:0.78rem;">${esc(un.refusalReason)}</div>
+                        </div>
+                      `
+                        )
+                        .join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
+
+            <div style="font-family:var(--font-mono);font-size:0.73rem;color:var(--accent-brass);margin-bottom:0.35rem;">UNUSED EVIDENCE AUDIT (4 GROUPS)</div>
+            <div style="display:flex;flex-direction:column;gap:0.5rem;">
+              ${groupMeta
+                .map((gm) => {
+                  const items = (hd.unusedEvidenceByGroup || []).filter((e) => e.group === gm.key);
+                  if (items.length === 0) return '';
+                  return `
+                    <div style="padding:0.5rem 0.6rem;background:var(--bg-elevated);border-radius:4px;font-size:0.83rem;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.25rem;">
+                        <strong>${esc(gm.label)}</strong>
+                        <span class="badge ${gm.badgeClass}">${items.length}</span>
+                      </div>
+                      <div style="font-size:0.76rem;color:var(--text-muted);margin-bottom:0.3rem;">${esc(gm.note)}</div>
+                      <ul style="margin:0;padding-left:1.1rem;display:flex;flex-direction:column;gap:0.25rem;">
+                        ${items
+                          .map(
+                            (it) =>
+                              `<li><strong>${esc(it.itemId)}: ${esc(it.title)}</strong> — ${esc(it.reason)}${it.clueLocation ? ` <span style="color:var(--text-muted);">(Clue: ${esc(it.clueLocation)})</span>` : ''}</li>`
+                          )
+                          .join('')}
+                      </ul>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+        `;
+      })()}
+
       <!-- 7. Complete Dossier Truth Audit -->
       <details style="margin-bottom:1rem;">
-        <summary style="cursor:pointer;font-weight:600;color:var(--accent-brass-strong);">Full 9-Item Dossier Truth &amp; Admission Matrix</summary>
+        <summary style="cursor:pointer;font-weight:600;color:var(--accent-brass-strong);">Full Dossier Truth &amp; Admission Matrix (${rev.crucialEvidenceAudit.length} items)</summary>
         <div style="display:flex;flex-direction:column;gap:0.4rem;margin-top:0.5rem;">
           ${rev.crucialEvidenceAudit
             .map(
               (ea) => `
             <div style="padding:0.55rem;background:var(--bg-panel);border-radius:var(--radius-sm);font-size:0.84rem;">
               <strong>${esc(ea.evidenceId)}: ${esc(ea.title)}</strong>
-              <span class="badge" style="margin-left:0.35rem;">${esc(ea.trueRoleInCase)}</span>
+              <span class="badge" style="margin-left:0.35rem;">${esc(formatPlainEvidenceRole(ea.trueRoleInCase))}</span>
               <span class="badge ${ea.wasAdmittedInCourt ? 'badge-admitted' : ''}" style="margin-left:0.25rem;">${ea.wasAdmittedInCourt ? 'Admitted' : ea.wasExaminedByPlayer ? 'Read Only' : 'Unread'}</span>
               <div style="color:var(--text-secondary);margin-top:0.2rem;">${esc(ea.impactNote)}</div>
             </div>
@@ -347,7 +530,7 @@ export function renderPostCaseScoringAndAnalysis(
 
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.5rem;margin-top:0.8rem;">
         <button id="btn-postgame-new-case" class="btn btn-brass" style="grid-column:span 2;" type="button">
-          Compile Fresh Next Case (3 Consultations) →
+          Prepare Fresh Next Case (3 Consultations) →
         </button>
         <button type="button" class="btn btn-compact" data-replay-case="${esc(c.caseId)}" data-replay-role="${esc(c.playerRole)}">Replay Same Role</button>
         <button type="button" class="btn btn-compact" data-replay-case="${esc(c.caseId)}" data-replay-role="${c.playerRole === 'DEFENCE' ? 'PROSECUTION' : 'DEFENCE'}">Replay Opposite Role</button>

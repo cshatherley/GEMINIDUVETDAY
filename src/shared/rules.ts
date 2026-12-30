@@ -102,7 +102,7 @@ export const STAGE_LABELS: Record<ProceduralStage, string> = {
   TRIAL_CLOSING: 'Closing Speeches to the Bench',
   VERDICT_DELIBERATION: 'Judicial Deliberation',
   VERDICT_LOCKED: 'Judgment Delivered & Locked',
-  POST_TRIAL_REVEAL: 'Unsealed Canonical Truth Comparison',
+  POST_TRIAL_REVEAL: 'Post-Trial Review & Case Reveal',
 };
 
 export const STAGE_ORDER: ProceduralStage[] = [

@@ -29,6 +29,8 @@ import {
   type VerdictLockedPublic,
 } from '../../../src/shared/types.js';
 import { DomainRepository } from '../../storage/store.js';
+import type { HiddenEvidenceVault } from '../truth-vault/schema.js';
+import { extractInvestigativeLeadsFromCase } from '../referee/clerk-enquiries.js';
 
 export class LegalRuleError extends Error {
   public readonly statusCode: number;
@@ -372,6 +374,9 @@ export function createCourtEngine(baseDir?: string) {
     immutableOnceWritten: true,
     baseDir,
   });
+  const hiddenVaultRepo = new DomainRepository<HiddenEvidenceVault>('hidden_evidence_vault', {
+    baseDir,
+  });
 
   async function requireOwnedCase(caseId: string, _playerId?: string): Promise<CasePublic> {
     const c = await casesRepo.get(caseId);
@@ -431,7 +436,11 @@ export function createCourtEngine(baseDir?: string) {
     /**
      * Mark evidence as read, toggle bookmark, or update private notebook.
      */
-    async markEvidenceRead(caseId: string, evidenceId: string): Promise<CasePublic> {
+    async markEvidenceRead(
+      caseId: string,
+      evidenceId: string,
+      hiddenVault?: HiddenEvidenceVault | null
+    ): Promise<CasePublic> {
       return casesRepo.transact(caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${caseId} not found.`);
         const exists = curr.dossier.some((d) => d.evidenceId === evidenceId);
@@ -443,6 +452,13 @@ export function createCourtEngine(baseDir?: string) {
         }
         if (curr.isGuidedTutorial && !curr.hints.completedTutorialCheckpoints.includes('READ_FIRST_DOCUMENT')) {
           curr.hints.completedTutorialCheckpoints.push('READ_FIRST_DOCUMENT');
+        }
+        // Review 2 Item 2: Surface leads ONLY once the player actually opens the document mentioning them!
+        if (hiddenVault !== undefined) {
+          curr.investigativeLeads = extractInvestigativeLeadsFromCase({
+            casePublic: curr,
+            hiddenVault,
+          });
         }
         curr.updatedAt = new Date().toISOString();
         return { next: curr, result: curr };
@@ -628,8 +644,13 @@ export function createCourtEngine(baseDir?: string) {
       speakerName: string;
       speakerRole: TranscriptUtterance['speakerRole'];
       text: string;
+      spokenAudioUrl?: string;
       referencedEvidenceIds?: string[];
     }): Promise<{ caseState: CasePublic; utterance: TranscriptUtterance }> {
+      const hiddenVault =
+        params.speakerRole !== 'PLAYER_COUNSEL'
+          ? await hiddenVaultRepo.get(params.caseId).catch(() => null)
+          : null;
       return casesRepo.transact(params.caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
         const interview = curr.interviews.find((i) => i.interviewId === params.interviewId);
@@ -654,6 +675,7 @@ export function createCourtEngine(baseDir?: string) {
             ? sanitizePlayerSubmittedText(params.text)
             : stripAllStageDirections(params.text),
           ...(isPlayer ? { rawSubmittedText: params.text.trim() } : {}),
+          ...(params.spokenAudioUrl ? { spokenAudioUrl: params.spokenAudioUrl } : {}),
           referencedEvidenceIds: validRefs,
           struckFromRecord: false,
           isAdvocacyOnly: false,
@@ -695,6 +717,13 @@ export function createCourtEngine(baseDir?: string) {
             exhibitStatus: 'DISCLOSED_FILE',
           };
           curr.dossier.push(newDoc);
+        }
+
+        if (params.speakerRole !== 'PLAYER_COUNSEL') {
+          curr.investigativeLeads = extractInvestigativeLeadsFromCase({
+            casePublic: curr,
+            hiddenVault,
+          });
         }
 
         curr.updatedAt = new Date().toISOString();
@@ -1279,7 +1308,19 @@ export function createCourtEngine(baseDir?: string) {
       referencedEvidenceIds?: string[];
       isAdvocacyOnly: boolean;
       isProceduralWrapUp?: boolean;
+      isPointOfOrder?: boolean;
     }): Promise<{ caseState: CasePublic; utterance: TranscriptUtterance }> {
+      const isWitnessCourtAnswer =
+        !params.isAdvocacyOnly &&
+        !params.isPointOfOrder &&
+        params.speakerRole !== 'PLAYER_COUNSEL' &&
+        params.speakerRole !== 'OPPOSING_COUNSEL' &&
+        params.speakerRole !== 'PRESIDING_JUDGE' &&
+        params.speakerRole !== 'REFEREE_CLERK';
+      const hiddenVault = isWitnessCourtAnswer
+        ? await hiddenVaultRepo.get(params.caseId).catch(() => null)
+        : null;
+
       return casesRepo.transact(params.caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', `Case ${params.caseId} not found.`);
         if (curr.verdict) {
@@ -1295,11 +1336,13 @@ export function createCourtEngine(baseDir?: string) {
           ? sanitizePlayerSubmittedText(params.text)
           : stripAllStageDirections(params.text);
 
-        // Item #2, #42 & Review Point 7: Upsert in-place if Player Counsel is updating their Opening or Closing speech before Verdict.
+        // Item #2, #42 & Review Point 7 (plus Item 8): Upsert in-place if Player Counsel is updating their Opening or Closing speech before Verdict.
         // Once Opposing Counsel has ALREADY delivered a subsequent reply in this stage, allow mishearing corrections ONLY!
+        // Point of Order submissions (`isPointOfOrder: true`) NEVER share this path!
         if (
           params.isAdvocacyOnly &&
           !params.isProceduralWrapUp &&
+          !params.isPointOfOrder &&
           isPlayer &&
           (curr.currentStage === 'TRIAL_OPENING' || curr.currentStage === 'TRIAL_CLOSING')
         ) {
@@ -1310,6 +1353,7 @@ export function createCourtEngine(baseDir?: string) {
                 u.stage === curr.currentStage &&
                 u.speakerRole === 'PLAYER_COUNSEL' &&
                 u.isAdvocacyOnly &&
+                !u.isPointOfOrder &&
                 !u.struckFromRecord
             );
           if (existingSpeech) {
@@ -1318,6 +1362,7 @@ export function createCourtEngine(baseDir?: string) {
                 u.stage === curr.currentStage &&
                 u.speakerRole === 'OPPOSING_COUNSEL' &&
                 u.isAdvocacyOnly &&
+                !u.isPointOfOrder &&
                 !u.struckFromRecord &&
                 u.sequenceNumber > existingSpeech.sequenceNumber
             );
@@ -1378,8 +1423,16 @@ export function createCourtEngine(baseDir?: string) {
           referencedEvidenceIds: validRefs,
           struckFromRecord: false,
           isAdvocacyOnly: params.isAdvocacyOnly,
+          ...(params.isPointOfOrder ? { isPointOfOrder: true } : {}),
         };
         curr.courtTranscript.push(utterance);
+
+        if (isWitnessCourtAnswer) {
+          curr.investigativeLeads = extractInvestigativeLeadsFromCase({
+            casePublic: curr,
+            hiddenVault,
+          });
+        }
 
         if (
           (curr.currentStage === 'TRIAL_PROSECUTION_CASE' ||
@@ -1435,7 +1488,7 @@ export function createCourtEngine(baseDir?: string) {
           };
         }
 
-        if (curr.currentStage === 'TRIAL_OPENING' && params.isAdvocacyOnly) {
+        if (curr.currentStage === 'TRIAL_OPENING' && params.isAdvocacyOnly && !params.isPointOfOrder) {
           if (params.speakerRole === 'PLAYER_COUNSEL') curr.openingDeliveredByPlayer = true;
           if (params.speakerRole === 'OPPOSING_COUNSEL') curr.openingDeliveredByOpponent = true;
           curr.courtEvents.push(
@@ -1447,7 +1500,7 @@ export function createCourtEngine(baseDir?: string) {
               `${params.speakerName} delivered Opening Address (recorded as advocacy).`
             )
           );
-        } else if (curr.currentStage === 'TRIAL_CLOSING' && params.isAdvocacyOnly) {
+        } else if (curr.currentStage === 'TRIAL_CLOSING' && params.isAdvocacyOnly && !params.isPointOfOrder) {
           if (params.speakerRole === 'PLAYER_COUNSEL') {
             curr.closingDeliveredByPlayer = true;
             curr.playerClosingTranscript = utterance.text;
@@ -1531,6 +1584,7 @@ export function createCourtEngine(baseDir?: string) {
 
         const isAdvocacyMonologue =
           utt.isAdvocacyOnly &&
+          !utt.isPointOfOrder &&
           (utt.stage === 'TRIAL_OPENING' || utt.stage === 'TRIAL_CLOSING');
 
         const opponentHasRepliedAfter =
@@ -1540,6 +1594,7 @@ export function createCourtEngine(baseDir?: string) {
               u.stage === utt.stage &&
               u.speakerRole === 'OPPOSING_COUNSEL' &&
               u.isAdvocacyOnly &&
+              !u.isPointOfOrder &&
               !u.struckFromRecord &&
               u.sequenceNumber > utt.sequenceNumber
           );
@@ -1597,7 +1652,7 @@ export function createCourtEngine(baseDir?: string) {
         utt.rawSubmittedText = rawTrimmed;
         utt.sttCorrected = true;
 
-        if (utt.stage === 'TRIAL_CLOSING' && utt.isAdvocacyOnly) {
+        if (utt.stage === 'TRIAL_CLOSING' && utt.isAdvocacyOnly && !utt.isPointOfOrder) {
           curr.playerClosingTranscript = utt.text;
           curr.rawPlayerClosingSubmitted = rawTrimmed;
         }

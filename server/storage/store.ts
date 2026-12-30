@@ -27,7 +27,9 @@ export type StorageNamespace =
   | 'generated_media'
   | 'player_accounts'
   | 'player_account_links'
-  | 'judge_audit_vault';
+  | 'judge_audit_vault'
+  | 'hidden_evidence_vault'
+  | 'past_cases_history';
 
 const keyLocks = new Map<string, Promise<unknown>>();
 

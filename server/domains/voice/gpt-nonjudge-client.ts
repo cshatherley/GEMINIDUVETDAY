@@ -19,8 +19,11 @@ import crypto from 'node:crypto';
 import OpenAI from 'openai';
 import type { DuplexTextRules } from 'fish-audio';
 import {
+  COURTROOM_HOMOGRAPH_AVOIDANCE_RULE,
   isStructurallyCompleteProse,
   mergeContinuationWithoutDuplication,
+  rewordCourtroomHomographs,
+  shouldFlushDuplexSentenceChunk,
   stripAllStageDirections,
 } from '../../../src/shared/completion-utils.js';
 import { SERVER_CONFIG, getDedicatedGameProviderKey } from '../../config.js';
@@ -237,9 +240,10 @@ export async function streamGptDuplexWitnessReply(params: {
   const startMs = Date.now();
   let lastUpstreamErr: unknown = null;
   let usageRecorded = false;
+  let sawUpstreamError = false;
 
   const recordAccumulatedGptDuplexUsage = async (): Promise<void> => {
-    if (usageRecorded || (totalInTok <= 0 && totalOutTok <= 0)) return;
+    if (usageRecorded || (totalInTok <= 0 && totalOutTok <= 0 && !sawUpstreamError)) return;
     usageRecorded = true;
     const estUsd = computeGptCachedCostUsd({
       model,
@@ -251,7 +255,10 @@ export async function streamGptDuplexWitnessReply(params: {
     await recordProviderUsage({
       caseId: params.caseId,
       provider: 'openai',
-      operation: 'fish_live3_gpt_witness_turn',
+      operation:
+        totalInTok <= 0 && totalOutTok <= 0
+          ? 'fish_live3_gpt_witness_turn_failed'
+          : 'fish_live3_gpt_witness_turn',
       model,
       inputTokens: totalInTok,
       cachedInputTokens: totalCachedTok,
@@ -266,6 +273,7 @@ export async function streamGptDuplexWitnessReply(params: {
     const stageStripper = createStreamingStageDirectionStripper();
     let fullSpokenText = '';
     let pendingClause = '';
+    let emittedFinalText = '';
     let chunksSentCount = 0;
     let hitMaxTokens = false;
     let sawRefusal = false;
@@ -345,12 +353,11 @@ export async function streamGptDuplexWitnessReply(params: {
           if (!cleanPiece) continue;
           fullSpokenText += cleanPiece;
           pendingClause += cleanPiece;
-          if (
-            pendingClause.length >= 24 &&
-            (/[\s.,?!]$/.test(pendingClause) || Buffer.byteLength(pendingClause, 'utf8') >= 600)
-          ) {
-            const toSend = pendingClause;
+          // Section A (#1 & #4): Flush complete sentences with matching homograph-clean wording
+          if (shouldFlushDuplexSentenceChunk(pendingClause)) {
+            const toSend = rewordCourtroomHomographs(pendingClause);
             pendingClause = '';
+            emittedFinalText += toSend;
             chunksSentCount += 1;
             await params.onTextChunk(toSend);
           }
@@ -365,10 +372,15 @@ export async function streamGptDuplexWitnessReply(params: {
       }
       commitAttemptUsage();
     } catch (err) {
+      sawUpstreamError = true;
       commitAttemptUsage();
       if (params.abortSignal.aborted) {
         await recordAccumulatedGptDuplexUsage();
-        return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
+        return {
+          fullGeneratedText: stripAllStageDirections(
+            emittedFinalText || rewordCourtroomHomographs(fullSpokenText)
+          ),
+        };
       }
       lastUpstreamErr = err;
       // Item 3: Retry ONLY if NOTHING has been sent to onTextChunk yet!
@@ -456,21 +468,31 @@ export async function streamGptDuplexWitnessReply(params: {
 
     if (params.abortSignal.aborted) {
       await recordAccumulatedGptDuplexUsage();
-      return { fullGeneratedText: stripAllStageDirections(fullSpokenText) };
+      return {
+        fullGeneratedText: stripAllStageDirections(
+          emittedFinalText || rewordCourtroomHomographs(fullSpokenText)
+        ),
+      };
     }
 
-    const cleanedFinal = stripAllStageDirections(fullSpokenText).trim();
+    const cleanedCandidate = stripAllStageDirections(fullSpokenText).trim();
     const isPersistentlyIncomplete =
-      !recoveryErrored && hitMaxTokens && !isStructurallyCompleteProse(cleanedFinal);
+      !recoveryErrored && hitMaxTokens && !isStructurallyCompleteProse(cleanedCandidate);
 
-    if (!sawRefusal && cleanedFinal.length > 0 && !isPersistentlyIncomplete) {
+    if (!sawRefusal && cleanedCandidate.length > 0 && !isPersistentlyIncomplete) {
       if (pendingClause.trim().length > 0) {
-        chunksSentCount += 1;
-        await params.onTextChunk(pendingClause);
+        const sentTail = rewordCourtroomHomographs(pendingClause);
         pendingClause = '';
+        emittedFinalText += sentTail;
+        chunksSentCount += 1;
+        await params.onTextChunk(sentTail);
       }
       await recordAccumulatedGptDuplexUsage();
-      return { fullGeneratedText: cleanedFinal };
+      return {
+        fullGeneratedText: stripAllStageDirections(
+          emittedFinalText || rewordCourtroomHomographs(cleanedCandidate)
+        ).trim(),
+      };
     }
 
     // Item 3: If anything has already been sent to onTextChunk, NEVER launch a second answer retry!
@@ -523,6 +545,8 @@ export async function generateCompleteGptCharacterTextReply(params: {
   let cacheWriteTok = 0;
   let outTok = 0;
   let lastFailReason = 'Witness response was empty, refused, or incomplete';
+  let sawUpstreamError = false;
+  const developerPromptWithHomographs = `${params.systemPrompt}\n\n${COURTROOM_HOMOGRAPH_AVOIDANCE_RULE}`;
 
   try {
     for (let retryAttempt = 0; retryAttempt < 2; retryAttempt += 1) {
@@ -541,7 +565,7 @@ export async function generateCompleteGptCharacterTextReply(params: {
               content: [
                 {
                   type: 'input_text',
-                  text: params.systemPrompt,
+                  text: developerPromptWithHomographs,
                   prompt_cache_breakpoint: { mode: 'explicit' },
                 },
               ],
@@ -551,6 +575,7 @@ export async function generateCompleteGptCharacterTextReply(params: {
           ],
         });
       } catch (err) {
+        sawUpstreamError = true;
         lastFailReason = err instanceof Error ? err.message : 'OpenAI witness turn failed';
         if (retryAttempt === 0) continue;
         throw new CaseProviderUnavailableError('GPT', lastFailReason);
@@ -592,7 +617,7 @@ export async function generateCompleteGptCharacterTextReply(params: {
                 content: [
                   {
                     type: 'input_text',
-                    text: params.systemPrompt,
+                    text: developerPromptWithHomographs,
                     prompt_cache_breakpoint: { mode: 'explicit' },
                   },
                 ],
@@ -622,7 +647,7 @@ export async function generateCompleteGptCharacterTextReply(params: {
         }
       }
 
-      const trimmed = outText.trim();
+      const trimmed = rewordCourtroomHomographs(outText.trim());
       const persistentlyIncomplete =
         !recoveryErrored && hitMax && !isStructurallyCompleteProse(trimmed);
 
@@ -638,11 +663,14 @@ export async function generateCompleteGptCharacterTextReply(params: {
 
     throw new CaseProviderUnavailableError('GPT', lastFailReason);
   } finally {
-    if (inTok > 0 || outTok > 0) {
+    if (inTok > 0 || outTok > 0 || sawUpstreamError) {
       await recordProviderUsage({
         caseId: params.caseId,
         provider: 'openai',
-        operation: params.operation || 'persona_text_gpt_turn',
+        operation:
+          inTok <= 0 && outTok <= 0
+            ? `${params.operation || 'persona_text_gpt_turn'}_failed`
+            : params.operation || 'persona_text_gpt_turn',
         model,
         inputTokens: inTok,
         cachedInputTokens: cachedTok,
@@ -688,6 +716,7 @@ export async function callGptNonJudgeText(params: {
 
   const client = new OpenAI({ apiKey, timeout: 90_000, maxRetries: 1 });
   const startMs = Date.now();
+  const developerPromptWithHomographs = `${params.systemPrompt}\n\n${COURTROOM_HOMOGRAPH_AVOIDANCE_RULE}`;
   let resp;
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -703,7 +732,7 @@ export async function callGptNonJudgeText(params: {
           content: [
             {
               type: 'input_text',
-              text: params.systemPrompt,
+              text: developerPromptWithHomographs,
               prompt_cache_breakpoint: { mode: 'explicit' },
             },
           ],
@@ -712,6 +741,16 @@ export async function callGptNonJudgeText(params: {
       ],
     });
   } catch (err) {
+    await recordProviderUsage({
+      caseId: params.caseId,
+      provider: 'openai',
+      operation: `${params.operation}_failed`,
+      model,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      latencyMs: Date.now() - startMs,
+    }).catch(() => undefined);
     throw new CaseProviderUnavailableError(
       'GPT',
       err instanceof Error ? err.message : 'OpenAI request failed'
@@ -747,7 +786,7 @@ export async function callGptNonJudgeText(params: {
             content: [
               {
                 type: 'input_text',
-                text: params.systemPrompt,
+                text: developerPromptWithHomographs,
                 prompt_cache_breakpoint: { mode: 'explicit' },
               },
             ],
@@ -799,7 +838,7 @@ export async function callGptNonJudgeText(params: {
     );
   }
 
-  return outText;
+  return rewordCourtroomHomographs(outText);
 }
 
 /**

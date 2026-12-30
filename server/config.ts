@@ -7,6 +7,8 @@
 
 import dotenv from 'dotenv';
 
+import { getStockPortraitByUrl } from './domains/umpire/stock-portraits.js';
+
 dotenv.config();
 
 export interface ProviderRuntimeOverrides {
@@ -14,7 +16,6 @@ export interface ProviderRuntimeOverrides {
   ANTHROPIC_API_KEY?: string;
   FISH_API_KEY?: string;
   QWEN_API_KEY?: string;
-  TALKINGAVATAR_API_KEY?: string;
   GEMINI_API_KEY?: string;
 }
 
@@ -48,22 +49,9 @@ export function getProviderKey(
     | 'ANTHROPIC_API_KEY'
     | 'FISH_API_KEY'
     | 'QWEN_API_KEY'
-    | 'TALKINGAVATAR_API_KEY'
     | 'GEMINI_API_KEY'
 ): string | undefined {
   const isCloudRun = Boolean(process.env.K_SERVICE);
-  if (name === 'TALKINGAVATAR_API_KEY') {
-    if (!isCloudRun && process.env.TRS_TALKINGAVATAR_API_KEY) {
-      return process.env.TRS_TALKINGAVATAR_API_KEY;
-    }
-    return (
-      runtimeVaultKeys.TALKINGAVATAR_API_KEY ||
-      process.env.TRS_TALKINGAVATAR_API_KEY ||
-      process.env.TALKINGAVATAR_API_KEY ||
-      process.env.TALKING_AVATAR_API_KEY ||
-      undefined
-    );
-  }
   // Outside Cloud Run (local / remote VM devbox), prefer live TRS_<NAME> session secret over any older local vault file,
   // EXCEPT when a unit test points ANTHROPIC_BASE_URL / OPENAI_BASE_URL to a 127.0.0.1 mock server (never send virtual tokens to localhost!)
   if (isLocalMockEndpointConfigured(name) && process.env[name]) {
@@ -251,87 +239,336 @@ export interface FishLive3VoicePreset {
   name: string;
   referenceId: string;
   presentation: 'FEMININE' | 'MASCULINE';
+  regionAccent: string;
+  ageBand: 'YOUNG_ADULT' | 'ADULT' | 'MATURE' | 'SENIOR';
+  registerClass: 'BENCH_AND_SILK' | 'PROFESSIONAL_SPECIALIST' | 'EVERYDAY_REGIONAL';
   characterTone: string;
 }
 
 /**
- * Official Verified Fish Audio Live 3 Conversational Voice Presets
- * (`https://docs.fish.audio/features/choose-voice-agent`)
+ * Legacy US starter preset IDs kept strictly for read-only backward lookup on historical
+ * archived cases (e.g. finished R v. Marchbank) that stored an explicit `fishVoiceReferenceId`.
+ * Never selected for new cases.
  */
-export const FISH_LIVE3_VOICES: readonly FishLive3VoicePreset[] = [
-  // Feminine (6 distinct courtroom personas)
+export const LEGACY_US_FISH_LIVE3_VOICES: readonly FishLive3VoicePreset[] = [
   {
     name: 'Clara',
     referenceId: '1c8ce946e6c847e6a3b32a88cce2a1e4',
     presentation: 'FEMININE',
-    characterTone: 'Warm, composed professional',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Nora',
     referenceId: 'ea43bb2019214265a675f69fe4bcc14e',
     presentation: 'FEMININE',
-    characterTone: 'Poised, articulate witness',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Harper',
     referenceId: '95df3b76803249da8b36795a55e9a535',
     presentation: 'FEMININE',
-    characterTone: 'Crisp, observant specialist',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Patricia',
     referenceId: 'c4e84d4cd97b4153bcd78560460f1c61',
     presentation: 'FEMININE',
-    characterTone: 'Authoritative senior figure',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'MATURE',
+    registerClass: 'BENCH_AND_SILK',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Maddie',
     referenceId: '90f9c20fa030430c85ddf3b6608ed1ad',
     presentation: 'FEMININE',
-    characterTone: 'Direct, candid observer',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'YOUNG_ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Brianna',
     referenceId: 'd50f7dccfb994c238f639be665dc325b',
     presentation: 'FEMININE',
-    characterTone: 'Expressive, guarded participant',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Archived preset',
   },
-  // Masculine (6 distinct courtroom personas)
   {
     name: 'Owen',
     referenceId: 'a47bfeff3bc1493cb92a04c8fe4eb762',
     presentation: 'MASCULINE',
-    characterTone: 'Measured, grounded witness',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'MATURE',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Marco',
     referenceId: 'b905eff67d954eb7bbe0754e6e62b3ea',
     presentation: 'MASCULINE',
-    characterTone: 'Firm, decisive professional',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'ADULT',
+    registerClass: 'BENCH_AND_SILK',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Milo',
     referenceId: 'f022291776c7474eb71403c454142ba6',
     presentation: 'MASCULINE',
-    characterTone: 'Quick, defensive observer',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'YOUNG_ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Jonah',
     referenceId: 'c2bc3b0c9c7943f3a49e5b7cdb730792',
     presentation: 'MASCULINE',
-    characterTone: 'Deep, grave senior officer',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'SENIOR',
+    registerClass: 'BENCH_AND_SILK',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Ethan',
     referenceId: '283c705d24334216964ff9ec67c6b987',
     presentation: 'MASCULINE',
-    characterTone: 'Careful, earnest clerk or analyst',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Archived preset',
   },
   {
     name: 'Tyler',
     referenceId: '6b352181d9064977b3ec46de5cf01b39',
     presentation: 'MASCULINE',
-    characterTone: 'Blunt, pragmatic specialist',
+    regionAccent: 'Legacy Archive',
+    ageBand: 'ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Archived preset',
+  },
+];
+
+/**
+ * Section A (#1 & #2): Verified British Isles & Regional Voice Roster (22 voices, state=trained)
+ * Compatible across BOTH Fish `live-3` Duplex (`session.start.voice.reference_id`) and Fish `s3-pro` TTS.
+ * Spans Southern British/Bench, London Estuary, Manchester/Northern, Light Yorkshire, English Midlands,
+ * Glasgow/Aberdeen/Dundee/Oban Scottish, Galway/Limerick Irish, and South Asian English — mixed regions
+ * and classes, never all posh, with one fixed voice locked per character everywhere.
+ */
+export const FISH_LIVE3_VOICES: readonly FishLive3VoicePreset[] = [
+  // Feminine (11 distinct British & regional personas)
+  {
+    name: 'Margaret',
+    referenceId: '22220edad3e748d386b68377ae0fe0f2',
+    presentation: 'FEMININE',
+    regionAccent: 'London / Assize Bench',
+    ageBand: 'MATURE',
+    registerClass: 'BENCH_AND_SILK',
+    characterTone: 'Commanding, composed senior London figure',
+  },
+  {
+    name: 'Miriam',
+    referenceId: 'c388da10f9444091949cd74eda1fe236',
+    presentation: 'FEMININE',
+    regionAccent: 'Cultured London',
+    ageBand: 'SENIOR',
+    registerClass: 'BENCH_AND_SILK',
+    characterTone: 'Rich low register, crisp, dry and deliberate',
+  },
+  {
+    name: 'Sophia',
+    referenceId: '0efe38923c0b445ab09382e851ae1e30',
+    presentation: 'FEMININE',
+    regionAccent: 'Southern British',
+    ageBand: 'ADULT',
+    registerClass: 'BENCH_AND_SILK',
+    characterTone: 'Poised, formal courtroom counsel or executive',
+  },
+  {
+    name: 'Imogen',
+    referenceId: '97658b3f0c3b48c99384bcd50851db3d',
+    presentation: 'FEMININE',
+    regionAccent: 'Standard British',
+    ageBand: 'ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Clear, analytical forensic or medical specialist',
+  },
+  {
+    name: 'Freya',
+    referenceId: '8abfa9ebd4c24a3399b68c3cdac8c7b5',
+    presentation: 'FEMININE',
+    regionAccent: 'Modern British',
+    ageBand: 'YOUNG_ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Brisk, assured junior professional or officer',
+  },
+  {
+    name: 'Megan',
+    referenceId: '705690224f264386b87fb598083ab022',
+    presentation: 'FEMININE',
+    regionAccent: 'London Estuary',
+    ageBand: 'YOUNG_ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Warm, candid everyday London Estuary speaker',
+  },
+  {
+    name: 'Mairi',
+    referenceId: '3897a3e651e84c53b4f6be15edcc89e2',
+    presentation: 'FEMININE',
+    regionAccent: 'Glasgow Scottish',
+    ageBand: 'YOUNG_ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Grounded, natural West of Scotland speaker',
+  },
+  {
+    name: 'Rhona',
+    referenceId: '3ddbbc599bc14f25b8e7430679737357',
+    presentation: 'FEMININE',
+    regionAccent: 'Aberdeen Scottish',
+    ageBand: 'ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Calm, steady North-East coastal Scottish speaker',
+  },
+  {
+    name: 'Edith',
+    referenceId: '70b6b1b0158e4a15a477bb05484583a8',
+    presentation: 'FEMININE',
+    regionAccent: 'Light Yorkshire',
+    ageBand: 'SENIOR',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Unhurried, observant older Yorkshire witness',
+  },
+  {
+    name: 'Eimear',
+    referenceId: 'b47bb94bf3ce42b2a7643c31af62c553',
+    presentation: 'FEMININE',
+    regionAccent: 'Galway Irish',
+    ageBand: 'ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Clear, empathetic Galway Irish speaker',
+  },
+  {
+    name: 'Priya',
+    referenceId: '18b1276891524bd786fb8a59ecd3630a',
+    presentation: 'FEMININE',
+    regionAccent: 'South Asian English',
+    ageBand: 'ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Crisp, articulate clinician or technical specialist',
+  },
+
+  // Masculine (11 distinct British & regional personas)
+  {
+    name: 'Richard',
+    referenceId: 'fbc1029c018041d4b17f2c1e57222dff',
+    presentation: 'MASCULINE',
+    regionAccent: 'Southern British / Assize Bench',
+    ageBand: 'SENIOR',
+    registerClass: 'BENCH_AND_SILK',
+    characterTone: 'Measured, authoritative Assize Judge baritone',
+  },
+  {
+    name: 'Rupert',
+    referenceId: 'f83f2e43d24b4bccb3bd3a63a950aa93',
+    presentation: 'MASCULINE',
+    regionAccent: 'Southern British',
+    ageBand: 'MATURE',
+    registerClass: 'BENCH_AND_SILK',
+    characterTone: 'Composed, formal King’s Counsel or senior official',
+  },
+  {
+    name: 'Alistair',
+    referenceId: '9a3a69c63dbc4774ac41b03945229dc8',
+    presentation: 'MASCULINE',
+    regionAccent: 'Standard British',
+    ageBand: 'ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Warm, clear Clerk of Assize or senior inspector',
+  },
+  {
+    name: 'Callum',
+    referenceId: '264f4b16b61a4d63b00c5959ed55dbb9',
+    presentation: 'MASCULINE',
+    regionAccent: 'Standard British',
+    ageBand: 'ADULT',
+    registerClass: 'PROFESSIONAL_SPECIALIST',
+    characterTone: 'Level, methodical forensic pathologist or engineer',
+  },
+  {
+    name: 'James',
+    referenceId: '08b4100b4c3747fe84ed8b57d26a95ba',
+    presentation: 'MASCULINE',
+    regionAccent: 'Manchester / Northern',
+    ageBand: 'YOUNG_ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Direct, level-headed Mancunian witness or constable',
+  },
+  {
+    name: 'Rhys',
+    referenceId: '43d0c55ea6814a9dab44a06ddfe03658',
+    presentation: 'MASCULINE',
+    regionAccent: 'Modern Everyday British',
+    ageBand: 'YOUNG_ADULT',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Relaxed, unpretentious everyday British witness',
+  },
+  {
+    name: 'Gordon',
+    referenceId: '8fc159b6d6e7417d85d49033be1e81a4',
+    presentation: 'MASCULINE',
+    regionAccent: 'Dundee Scottish',
+    ageBand: 'SENIOR',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Warm, unhurried East Coast Scottish elder',
+  },
+  {
+    name: 'Finlay',
+    referenceId: '75759b91a7044f9999e8967b19895e15',
+    presentation: 'MASCULINE',
+    regionAccent: 'West Highland Scottish',
+    ageBand: 'SENIOR',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Low, weathered maritime Highland Scot',
+  },
+  {
+    name: 'Arthur',
+    referenceId: 'cabdae8e470b4d90b3fea57956460c6a',
+    presentation: 'MASCULINE',
+    regionAccent: 'Light Yorkshire',
+    ageBand: 'SENIOR',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Practical, weathered light Yorkshire elder',
+  },
+  {
+    name: 'Dave',
+    referenceId: '0a2f7591bfb24419b2c940caa550c3db',
+    presentation: 'MASCULINE',
+    regionAccent: 'English Midlands',
+    ageBand: 'MATURE',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Grounded, working-class English Midlands speaker',
+  },
+  {
+    name: 'Cathal',
+    referenceId: '3fdb457debb744ca9cfe9e2ce99a2deb',
+    presentation: 'MASCULINE',
+    regionAccent: 'Limerick Irish',
+    ageBand: 'MATURE',
+    registerClass: 'EVERYDAY_REGIONAL',
+    characterTone: 'Warm, steady Irish tradesman or witness',
   },
 ];
 
@@ -362,43 +599,223 @@ const FEMININE_OPENAI_VOICES = new Set([
   'delta',
 ]);
 
-function inferCharacterPresentation(profile: CharacterPublicProfile): 'FEMININE' | 'MASCULINE' {
-  if (FEMININE_AVATAR_IDS.has(profile.avatarConfig.avatarId)) return 'FEMININE';
-  if (FEMININE_OPENAI_VOICES.has(profile.avatarConfig.voiceId)) return 'FEMININE';
+export function inferCharacterPresentation(
+  profile: Pick<CharacterPublicProfile, 'fullName' | 'avatarConfig'> & { portraitPresentation?: 'FEMININE' | 'MASCULINE' }
+): 'FEMININE' | 'MASCULINE' {
+  if (profile.portraitPresentation === 'FEMININE' || profile.portraitPresentation === 'MASCULINE') {
+    return profile.portraitPresentation;
+  }
+  const name = (profile.fullName || '').trim();
+  if (/^(?:Mrs|Ms|Miss|Dame|Lady)\b/i.test(name) || /\b(?:Mrs|Ms|Dame|Lady)\s+Justice\b/i.test(name)) {
+    return 'FEMININE';
+  }
+  if (/^(?:Mr|Sir|Lord)\b/i.test(name) || /\b(?:Mr|Lord)\s+Justice\b/i.test(name)) {
+    return 'MASCULINE';
+  }
+  if (profile.avatarConfig?.fishVoiceReferenceId) {
+    const known =
+      FISH_LIVE3_VOICES.find((v) => v.referenceId === profile.avatarConfig.fishVoiceReferenceId) ||
+      LEGACY_US_FISH_LIVE3_VOICES.find((v) => v.referenceId === profile.avatarConfig.fishVoiceReferenceId);
+    if (known) return known.presentation;
+  }
+  if (profile.avatarConfig?.avatarId && FEMININE_AVATAR_IDS.has(profile.avatarConfig.avatarId)) {
+    return 'FEMININE';
+  }
+  if (profile.avatarConfig?.voiceId && FEMININE_OPENAI_VOICES.has(profile.avatarConfig.voiceId)) {
+    return 'FEMININE';
+  }
   return 'MASCULINE';
 }
 
+function hashSeed32(seedStr: string): number {
+  let hash = 2166136261 >>> 0;
+  for (let i = 0; i < seedStr.length; i += 1) {
+    hash ^= seedStr.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function inferPreferredAgeBand(ageRange?: string): FishLive3VoicePreset['ageBand'] {
+  const nums = (ageRange || '').match(/\d{2}/g)?.map(Number) || [];
+  const avg = nums.length > 0 ? nums.reduce((a, b) => a + b, 0) / nums.length : 42;
+  if (avg >= 62) return 'SENIOR';
+  if (avg >= 48) return 'MATURE';
+  if (avg <= 31) return 'YOUNG_ADULT';
+  return 'ADULT';
+}
+
+function scoreVoiceSuitability(
+  voice: FishLive3VoicePreset,
+  member: CharacterPublicProfile,
+  targetAge: FishLive3VoicePreset['ageBand']
+): number {
+  let score = 0;
+  if (member.courtRole === 'PRESIDING_JUDGE') {
+    if (voice.registerClass === 'BENCH_AND_SILK') score += 50;
+    if (voice.ageBand === 'SENIOR' || voice.ageBand === 'MATURE') score += 25;
+  } else if (member.courtRole === 'OPPOSING_COUNSEL') {
+    if (voice.registerClass === 'BENCH_AND_SILK') score += 45;
+    else if (voice.registerClass === 'PROFESSIONAL_SPECIALIST') score += 30;
+  } else if (member.courtRole === 'REFEREE_CLERK') {
+    if (voice.registerClass === 'PROFESSIONAL_SPECIALIST' || voice.registerClass === 'BENCH_AND_SILK') {
+      score += 40;
+    }
+  } else if (member.courtRole === 'NEUTRAL_EXPERT_OR_WITNESS') {
+    if (voice.registerClass === 'PROFESSIONAL_SPECIALIST') score += 38;
+    else if (voice.registerClass === 'EVERYDAY_REGIONAL') score += 22;
+  } else {
+    // Lay witnesses & accused: strongly favour regional variety (not all posh!)
+    if (voice.registerClass === 'EVERYDAY_REGIONAL') score += 42;
+    else if (voice.registerClass === 'PROFESSIONAL_SPECIALIST') score += 24;
+  }
+
+  if (voice.ageBand === targetAge) score += 20;
+  else if (
+    (targetAge === 'SENIOR' && voice.ageBand === 'MATURE') ||
+    (targetAge === 'MATURE' && (voice.ageBand === 'SENIOR' || voice.ageBand === 'ADULT')) ||
+    (targetAge === 'YOUNG_ADULT' && voice.ageBand === 'ADULT')
+  ) {
+    score += 10;
+  }
+
+  // Subtle heritage/regional cue matching where appropriate without stereotyping
+  const bioBlob = `${member.fullName} ${member.titleOrOccupation || ''} ${member.publicBio || ''}`.toLowerCase();
+  if (
+    /\b(?:mac|mc|glasgow|edinburgh|aberdeen|dundee|highland|oban|clyde|firth|scots|scottish)\b/.test(bioBlob) &&
+    voice.regionAccent.includes('Scottish')
+  ) {
+    score += 24;
+  }
+  if (
+    /\b(?:o'|galway|dublin|limerick|cork|belfast|irish| Murphy|kelly|byrne|walsh|kavanagh|saoirse|cian|niamh)\b/i.test(
+      bioBlob
+    ) &&
+    voice.regionAccent.includes('Irish')
+  ) {
+    score += 24;
+  }
+  if (
+    /\b(?:york|leeds|sheffield|hull|whitby|scarborough|moor|dale)\b/.test(bioBlob) &&
+    voice.regionAccent.includes('Yorkshire')
+  ) {
+    score += 22;
+  }
+  if (
+    /\b(?:manchester|salford|lancashire|bolton|northern|liverpool|mersey)\b/.test(bioBlob) &&
+    voice.regionAccent.includes('Manchester')
+  ) {
+    score += 22;
+  }
+  if (
+    /\b(?:birmingham|coventry|leicester|nottingham|midlands|black country)\b/.test(bioBlob) &&
+    voice.regionAccent.includes('Midlands')
+  ) {
+    score += 22;
+  }
+
+  return score;
+}
+
 /**
- * Deterministically assigns each cast member a distinct, gender-matched Fish Live 3 voice
- * without collisions across a case's cast (and works on already-compiled archived cases).
+ * Section A (#2): Deterministically assigns EVERY cast member (Judge, Opposing Counsel, Clerk,
+ * Accused, Experts, and Lay Witnesses) ONE fixed, collision-free British/regional Fish voice
+ * used identically across Duplex live interviews, courtroom examination, and TTS speeches/rulings.
+ * Preserves any explicitly saved `fishVoiceReferenceId` on existing/archived cases.
  */
 export function resolveFishLive3VoiceForCharacter(
   profile: CharacterPublicProfile,
   cast: CharacterPublicProfile[],
   caseSalt = ''
 ): FishLive3VoicePreset {
-  if (profile.avatarConfig.fishVoiceReferenceId) {
-    const exact = FISH_LIVE3_VOICES.find(
-      (v) => v.referenceId === profile.avatarConfig.fishVoiceReferenceId
-    );
+  if (profile.avatarConfig?.fishVoiceReferenceId) {
+    const exact =
+      FISH_LIVE3_VOICES.find((v) => v.referenceId === profile.avatarConfig.fishVoiceReferenceId) ||
+      LEGACY_US_FISH_LIVE3_VOICES.find(
+        (v) => v.referenceId === profile.avatarConfig.fishVoiceReferenceId
+      );
     if (exact) return exact;
   }
 
-  const pres = inferCharacterPresentation(profile);
-  const pool = FISH_LIVE3_VOICES.filter((v) => v.presentation === pres);
-  const samePresCast = cast.filter((c) => inferCharacterPresentation(c) === pres);
-  const slotIdx = Math.max(
-    0,
-    samePresCast.findIndex((c) => c.characterId === profile.characterId)
-  );
+  // Sort cast in deterministic court-role priority so Bench -> Silk -> Clerk -> Experts -> Witnesses
+  // lock unique voices without collisions across the entire case.
+  const rolePriority: Record<CharacterPublicProfile['courtRole'], number> = {
+    PRESIDING_JUDGE: 0,
+    OPPOSING_COUNSEL: 1,
+    REFEREE_CLERK: 2,
+    NEUTRAL_EXPERT_OR_WITNESS: 3,
+    CLIENT_ACCUSED: 4,
+    PROSECUTION_WITNESS: 5,
+    DEFENCE_WITNESS: 6,
+  };
 
-  // Deterministic per-case rotation so Case 1..40 rotate starting voice across the 6 presets
-  let hash = 0;
-  const seedStr = `${caseSalt}:${samePresCast[0]?.fullName || profile.fullName}`;
-  for (let i = 0; i < seedStr.length; i++) {
-    hash = (hash * 31 + seedStr.charCodeAt(i)) >>> 0;
+  const orderedCast = [...(cast.length > 0 ? cast : [profile])].sort((a, b) => {
+    const pa = rolePriority[a.courtRole] ?? 9;
+    const pb = rolePriority[b.courtRole] ?? 9;
+    if (pa !== pb) return pa - pb;
+    return a.characterId.localeCompare(b.characterId);
+  });
+  if (!orderedCast.some((c) => c.characterId === profile.characterId)) {
+    orderedCast.push(profile);
   }
-  return pool[(hash + slotIdx) % pool.length]!;
+
+  const usedIds = new Set<string>();
+  for (const member of orderedCast) {
+    if (member.avatarConfig?.fishVoiceReferenceId) {
+      usedIds.add(member.avatarConfig.fishVoiceReferenceId);
+    }
+  }
+
+  for (const member of orderedCast) {
+    if (member.avatarConfig?.fishVoiceReferenceId) {
+      const pre =
+        FISH_LIVE3_VOICES.find((v) => v.referenceId === member.avatarConfig.fishVoiceReferenceId) ||
+        LEGACY_US_FISH_LIVE3_VOICES.find(
+          (v) => v.referenceId === member.avatarConfig.fishVoiceReferenceId
+        );
+      if (pre && member.characterId === profile.characterId) {
+        return pre;
+      }
+      continue;
+    }
+
+    const assignedFace = getStockPortraitByUrl(
+      member.avatarConfig?.posterUrl || member.avatarConfig?.fallbackPortraitUrl
+    );
+    const pres = assignedFace ? assignedFace.presentation : inferCharacterPresentation(member);
+    const samePresPool = FISH_LIVE3_VOICES.filter((v) => v.presentation === pres);
+    const availablePool = samePresPool.filter((v) => !usedIds.has(v.referenceId));
+    const candidatePool = availablePool.length > 0 ? availablePool : samePresPool;
+    const faceAgeBand: 'YOUNG_ADULT' | 'ADULT' | 'MATURE' | 'SENIOR' | undefined = assignedFace
+      ? assignedFace.ageBand === '30s'
+        ? 'YOUNG_ADULT'
+        : assignedFace.ageBand === '40s'
+          ? 'ADULT'
+          : assignedFace.ageBand === '50s'
+            ? 'MATURE'
+            : 'SENIOR'
+      : undefined;
+    const targetAge = faceAgeBand || inferPreferredAgeBand(member.ageRange);
+    const memberHash = hashSeed32(`${caseSalt}:${member.characterId}:${member.fullName}`);
+
+    const ranked = [...candidatePool].sort((va, vb) => {
+      const sa = scoreVoiceSuitability(va, member, targetAge) + (hashSeed32(`${memberHash}:${va.referenceId}`) % 17);
+      const sb = scoreVoiceSuitability(vb, member, targetAge) + (hashSeed32(`${memberHash}:${vb.referenceId}`) % 17);
+      return sb - sa;
+    });
+
+    const chosen = ranked[0]!;
+    usedIds.add(chosen.referenceId);
+    if (member.characterId === profile.characterId) {
+      return chosen;
+    }
+  }
+
+  const fallbackFace = getStockPortraitByUrl(
+    profile.avatarConfig?.posterUrl || profile.avatarConfig?.fallbackPortraitUrl
+  );
+  const fallbackPres = fallbackFace ? fallbackFace.presentation : inferCharacterPresentation(profile);
+  return FISH_LIVE3_VOICES.find((v) => v.presentation === fallbackPres) || FISH_LIVE3_VOICES[0]!;
 }
 
 /**
@@ -445,9 +862,6 @@ export function getProviderAvailabilitySummary(): Record<
     anthropicJudge: {
       configured: Boolean(getDedicatedGameProviderKey('ANTHROPIC_API_KEY')),
       notes: 'Dedicated per-game Anthropic thinking & judicial credentials',
-    },
-    talkingAvatar: {
-      configured: Boolean(getProviderKey('TALKINGAVATAR_API_KEY')),
     },
     fishAudio: {
       configured: Boolean(getProviderKey('FISH_API_KEY')),

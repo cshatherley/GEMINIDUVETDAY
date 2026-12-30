@@ -785,14 +785,21 @@ test('M10.3 — Developer Debug Mode HTTP Auth Gate, Zero Judge/Agent Contaminat
     assert.equal(usageAfterReset.usageTelemetry.globalSinceBaselineCostUsd, 0);
     assert.equal(usageAfterReset.usageTelemetry.globalSinceBaselineCallCount, 0);
 
-    // 9. Verify encrypted runtime key rotation merges without wiping pre-existing TalkingAvatar key (restore afterward)
+    // 9. Verify encrypted runtime key rotation merges without wiping pre-existing Qwen key (restore afterward)
     const origOpenAi = getProviderKey('OPENAI_API_KEY') || '';
     const origAnthropic = getProviderKey('ANTHROPIC_API_KEY') || '';
     const origFish = getProviderKey('FISH_API_KEY') || '';
-    const origTav = getProviderKey('TALKINGAVATAR_API_KEY') || '';
+    const origQwen = getProviderKey('QWEN_API_KEY') || '';
+    const savedTrsEnv: Record<string, string | undefined> = {
+      TRS_OPENAI_API_KEY: process.env.TRS_OPENAI_API_KEY,
+      TRS_ANTHROPIC_API_KEY: process.env.TRS_ANTHROPIC_API_KEY,
+      TRS_FISH_API_KEY: process.env.TRS_FISH_API_KEY,
+      TRS_QWEN_API_KEY: process.env.TRS_QWEN_API_KEY,
+    };
+    for (const k of Object.keys(savedTrsEnv)) delete process.env[k];
     try {
       await saveEncryptedRuntimeKeys({
-        TALKINGAVATAR_API_KEY: 'tav_preserved_existing_key',
+        QWEN_API_KEY: 'qwen_preserved_existing_key',
         OPENAI_API_KEY: 'sk-old-openai',
       });
       await saveEncryptedRuntimeKeys({
@@ -800,16 +807,20 @@ test('M10.3 — Developer Debug Mode HTTP Auth Gate, Zero Judge/Agent Contaminat
         OPENAI_API_KEY: 'sk-new-rotated-openai',
         ANTHROPIC_API_KEY: 'sk-ant-new-rotated',
       });
-      assert.equal(getProviderKey('TALKINGAVATAR_API_KEY'), 'tav_preserved_existing_key');
+      assert.equal(getProviderKey('QWEN_API_KEY'), 'qwen_preserved_existing_key');
       assert.equal(getProviderKey('FISH_API_KEY'), 'fish_new_rotated_key');
       assert.equal(getProviderKey('OPENAI_API_KEY'), 'sk-new-rotated-openai');
       assert.equal(getProviderKey('ANTHROPIC_API_KEY'), 'sk-ant-new-rotated');
     } finally {
+      for (const [k, v] of Object.entries(savedTrsEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
       await saveEncryptedRuntimeKeys({
         OPENAI_API_KEY: origOpenAi,
         ANTHROPIC_API_KEY: origAnthropic,
         FISH_API_KEY: origFish,
-        TALKINGAVATAR_API_KEY: origTav,
+        QWEN_API_KEY: origQwen,
       });
     }
   } finally {

@@ -92,15 +92,24 @@ import {
 import { createPostVerdictRevealService } from './domains/reveal/post-verdict.js';
 import { synthesizeSpokenClip } from './domains/umpire/media-pipeline.js';
 import {
+  enqueueClerkEnquiryBackgroundJob,
+  precheckSomethingElseLead,
+  recoverPendingClerkEnquiries,
+  submitClerkEnquiryRequest,
+} from './domains/referee/clerk-enquiries.js';
+import {
   LlmOutputTruncatedError,
+  callClaudeNonJudgeText,
   generateCompleteCharacterTextReply,
 } from './domains/voice/claude-nonjudge-client.js';
-import { generateCompleteGptCharacterTextReply } from './domains/voice/gpt-nonjudge-client.js';
+import {
+  callGptNonJudgeText,
+  generateCompleteGptCharacterTextReply,
+} from './domains/voice/gpt-nonjudge-client.js';
 import {
   askCharacterViaTextFallback,
   attachLiveVoiceWebSocketServer,
   closeAllActiveVoiceSessions,
-  getActiveAvatarForWebRtc,
 } from './domains/voice/live-voice-bridge.js';
 import { transcribeCourtroomAudio } from './domains/voice/stt-transcriber.js';
 import { verifyClosedCourtRecordBeforeDeliberation } from './domains/projections/case-projections.js';
@@ -431,7 +440,6 @@ export async function createAppServer(_overrides?: unknown) {
             ANTHROPIC_API_KEY: z.string().optional(),
             FISH_API_KEY: z.string().optional(),
             QWEN_API_KEY: z.string().optional(),
-            TALKINGAVATAR_API_KEY: z.string().optional(),
             DEVELOPER_ACCESS_CODE: z.string().optional(),
           })
           .optional(),
@@ -458,12 +466,9 @@ export async function createAppServer(_overrides?: unknown) {
             key === 'ANTHROPIC_API_KEY' ||
             key === 'FISH_API_KEY' ||
             key === 'QWEN_API_KEY' ||
-            key === 'TALKINGAVATAR_API_KEY' ||
             key === 'DEVELOPER_ACCESS_CODE'
           ) {
             parsed[key] = val;
-          } else if (key === 'TALKING_AVATAR_API_KEY' || key === 'TRS_TALKINGAVATAR_API_KEY') {
-            parsed.TALKINGAVATAR_API_KEY = val;
           } else if (key === 'TRS_FISH_API_KEY') {
             parsed.FISH_API_KEY = val;
           } else if (key === 'TRS_OPENAI_API_KEY') {
@@ -699,6 +704,24 @@ export async function createAppServer(_overrides?: unknown) {
     try {
       const Schema = z.object({
         requestedRole: z.enum(['PROSECUTION', 'DEFENCE']).optional(),
+        difficulty: z.enum(['APPRENTICE', 'BARRISTER', 'KC']).optional(),
+        crimeCategory: z
+          .enum([
+            'SURPRISE_ME',
+            'MURDER',
+            'POISONING',
+            'ARSON',
+            'ROBBERY',
+            'ART_THEFT_AND_FORGERY',
+            'BLACKMAIL',
+            'KIDNAPPING',
+            'SABOTAGE',
+            'SMUGGLING',
+            'FRAUD',
+            'MARITIME_OR_COUNTRY_HOUSE_DEATH',
+            'ECCENTRIC_ASSIZE_DISPUTE',
+          ])
+          .optional(),
         forceGuidedTutorial: z.boolean().optional(),
         engine: z.enum(['FISH_CLAUDE', 'OPENAI_LIVE']).optional(),
       });
@@ -706,6 +729,8 @@ export async function createAppServer(_overrides?: unknown) {
       const status = await defaultUmpireService.startNewGameCompilation({
         playerId: req.player!.playerId,
         requestedRole: body.requestedRole,
+        difficulty: body.difficulty,
+        crimeCategory: body.crimeCategory,
         forceGuidedTutorial: body.forceGuidedTutorial,
         engine: body.engine || req.header('X-Court-Engine') || null,
       });
@@ -782,6 +807,13 @@ export async function createAppServer(_overrides?: unknown) {
         res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
         return;
       }
+      if ((c.clerkRequests || []).some((r) => r.status === 'PENDING')) {
+        void recoverPendingClerkEnquiries({
+          caseId: c.caseId,
+          courtEngine: defaultCourtEngine,
+          truthVault: defaultTruthVault,
+        }).catch(() => {});
+      }
       const withRef = c.caseReferenceCode
         ? c
         : { ...c, caseReferenceCode: computeCaseReferenceCode(c.caseId) };
@@ -797,9 +829,11 @@ export async function createAppServer(_overrides?: unknown) {
   // Dossier & Notebook Actions
   app.post('/api/cases/:caseId/dossier/:evidenceId/read', async (req, res, next) => {
     try {
+      const hiddenVault = await defaultTruthVault.getHiddenEvidenceVault(req.params.caseId);
       const updated = await defaultCourtEngine.markEvidenceRead(
         req.params.caseId,
-        req.params.evidenceId
+        req.params.evidenceId,
+        hiddenVault
       );
       res.json({
         caseData: updated,
@@ -904,6 +938,236 @@ export async function createAppServer(_overrides?: unknown) {
     }
   });
 
+  // Section B (B13): Free "Something else" typo/mishearing pre-check (NEVER spends a request or leaks unmentioned items)
+  app.post('/api/cases/:caseId/clerk-request/precheck', async (req, res, next) => {
+    try {
+      const c = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!c) {
+        res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      const rawQuery = String(req.body?.query || '');
+      const result = precheckSomethingElseLead({ casePublic: c, rawQuery });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Section B (B11-B23): 3-Step Clerk Enquiry Request (MATERIAL / INCIDENTAL / UNAVAILABLE)
+  app.post('/api/cases/:caseId/clerk-request', async (req, res, next) => {
+    try {
+      const Schema = z.object({
+        leadId: z.string().optional(),
+        somethingElseQuery: z.string().max(300).optional(),
+        playerReason: z.string().max(1200).default(''),
+        async: z.boolean().optional(),
+      });
+      const body = Schema.parse(req.body);
+      const c = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!c) {
+        res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      if (body.async) {
+        const enqueued = await enqueueClerkEnquiryBackgroundJob({
+          caseId: c.caseId,
+          actorSide: c.playerRole,
+          leadId: body.leadId,
+          somethingElseQuery: body.somethingElseQuery,
+          playerReason: body.playerReason,
+          courtEngine: defaultCourtEngine,
+          truthVault: defaultTruthVault,
+        });
+        void enqueued.completionPromise.catch(() => {});
+        res.status(202).json({
+          caseData: enqueued.caseData,
+          requestRecord: enqueued.requestRecord,
+          pending: enqueued.requestRecord.status === 'PENDING',
+          refunded: false,
+          guidedPrompt: getGuidedApprenticeshipPromptForState(enqueued.caseData),
+        });
+        return;
+      }
+      const out = await submitClerkEnquiryRequest({
+        caseId: c.caseId,
+        actorSide: c.playerRole,
+        leadId: body.leadId,
+        somethingElseQuery: body.somethingElseQuery,
+        playerReason: body.playerReason,
+        courtEngine: defaultCourtEngine,
+        truthVault: defaultTruthVault,
+      });
+      res.json({
+        ...out,
+        guidedPrompt: getGuidedApprenticeshipPromptForState(out.caseData),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Section B (B28): Point of Order — active at ANY time in court, including during opening & closing speeches
+  app.post('/api/cases/:caseId/point-of-order', async (req, res, next) => {
+    try {
+      const Schema = z.object({
+        submission: z.string().min(4).max(1200),
+      });
+      const body = Schema.parse(req.body);
+      const c = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!c) {
+        res.status(404).json({ error: 'CASE_NOT_FOUND', message: 'Case not found.' });
+        return;
+      }
+      if (
+        c.currentStage === 'BRIEFING' ||
+        c.currentStage === 'PREPARATION' ||
+        c.currentStage === 'POST_TRIAL_REVEAL'
+      ) {
+        res.status(400).json({
+          error: 'COURT_NOT_IN_SESSION',
+          message: 'A Point of Order may be raised once the Court of Assize is in session.',
+        });
+        return;
+      }
+
+      const judgeMember = c.cast.find((m) => m.courtRole === 'PRESIDING_JUDGE');
+      const judgeName = judgeMember?.fullName || 'The Presiding Judge';
+      const counselLabel = c.playerRole === 'PROSECUTION' ? 'Crown Counsel' : 'Defence Counsel';
+      const recentTurns = c.courtTranscript
+        .filter((u) => !u.struckFromRecord)
+        .slice(-6)
+        .map((u) => `[#${u.sequenceNumber} ${u.speakerName}]: ${u.text.slice(0, 260)}`)
+        .join('\n');
+
+      const systemPrompt = [
+        `You are ${judgeName}, Presiding Judge of the High Court of Assize of New Albion (bench trial, no jury).`,
+        'Counsel has raised a Point of Order in open court. Deliver a concise, authoritative judicial ruling (2 to 4 sentences) grounded ONLY in courtroom procedure and the public record before you.',
+        'Do NOT assume facts not in evidence and NEVER invent unseen truth.',
+      ].join('\n');
+
+      const userPrompt = [
+        `Case: ${c.caseTitle} · Stage: ${c.currentStage}`,
+        `Recent Public Courtroom Record:\n${recentTurns || '(No prior turns yet)'}`,
+        `Point of Order raised by ${counselLabel}:\n"${body.submission.trim()}"`,
+        'Give your short reasoned ruling now (begin with "Point of Order noted." or "Ruling on Point of Order:").',
+      ].join('\n\n');
+
+      const provider = resolveCaseThinkingProvider(c);
+      let rulingText = '';
+      try {
+        if (provider === 'GPT') {
+          rulingText = (
+            await callGptNonJudgeText({
+              caseId: c.caseId,
+              operation: 'point_of_order_ruling',
+              systemPrompt,
+              userPrompt,
+              maxTokens: 260,
+              tier: 'FAST',
+            })
+          ).trim();
+        } else {
+          rulingText = (
+            await callClaudeNonJudgeText({
+              caseId: c.caseId,
+              operation: 'point_of_order_ruling',
+              systemPrompt,
+              userPrompt,
+              maxTokens: 260,
+            })
+          ).trim();
+        }
+      } catch (err) {
+        res.status(503).json({
+          error: 'JUDGE_RULING_UNAVAILABLE',
+          message:
+            'The Presiding Judge could not deliver a ruling right now. Nothing has been recorded on the court record — please try again.',
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+
+      const cleanRuling = sanitizeBenchFormsOfAddress(
+        stripAllStageDirections(rulingText),
+        judgeName
+      );
+      if (!cleanRuling) {
+        res.status(503).json({
+          error: 'JUDGE_RULING_UNAVAILABLE',
+          message:
+            'The Presiding Judge returned an empty ruling. Nothing has been recorded on the court record — please try again.',
+        });
+        return;
+      }
+
+      // Record both Counsel's Point of Order and the Judge's reasoned ruling on the court record
+      // using dedicated `isPointOfOrder: true` flag so speech lookups never confuse them with openings/closings.
+      const raised = await defaultCourtEngine.appendCourtUtterance({
+        caseId: c.caseId,
+        speakerId: 'player_counsel',
+        speakerName: counselLabel,
+        speakerRole: 'PLAYER_COUNSEL',
+        text: `[POINT OF ORDER] ${body.submission.trim()}`,
+        referencedEvidenceIds: [],
+        isAdvocacyOnly: true,
+        isPointOfOrder: true,
+      });
+      const ruled = await defaultCourtEngine.appendCourtUtterance({
+        caseId: c.caseId,
+        speakerId: judgeMember?.characterId || 'judge',
+        speakerName: judgeName,
+        speakerRole: 'PRESIDING_JUDGE',
+        text: `[RULING ON POINT OF ORDER] ${cleanRuling}`,
+        referencedEvidenceIds: [],
+        isAdvocacyOnly: true,
+        isPointOfOrder: true,
+      });
+
+      const updatedCase = await defaultCourtEngine.casesRepo.transact(c.caseId, (curr) => {
+        if (!curr) throw new Error('Case missing');
+        const seqBase = curr.courtEvents.length;
+        const now = new Date().toISOString();
+        const next: CasePublic = {
+          ...curr,
+          courtEvents: [
+            ...curr.courtEvents,
+            {
+              eventId: `ev_poo_${Date.now()}_1`,
+              sequenceNumber: seqBase + 1,
+              timestamp: now,
+              stage: curr.currentStage,
+              eventType: 'POINT_OF_ORDER_RAISED',
+              actorName: counselLabel,
+              summary: body.submission.trim().slice(0, 220),
+            },
+            {
+              eventId: `ev_poo_${Date.now()}_2`,
+              sequenceNumber: seqBase + 2,
+              timestamp: now,
+              stage: curr.currentStage,
+              eventType: 'POINT_OF_ORDER_RULED',
+              actorName: judgeName,
+              summary: cleanRuling.slice(0, 260),
+            },
+          ],
+          updatedAt: now,
+        };
+        return { next, result: next };
+      });
+
+      res.json({
+        rulingText: cleanRuling,
+        raisedUtteranceId: raised.utterance.utteranceId,
+        ruledUtteranceId: ruled.utterance.utteranceId,
+        caseData: updatedCase,
+        guidedPrompt: getGuidedApprenticeshipPromptForState(updatedCase),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   function getCastFishVoiceRef(c: CasePublic, characterId?: string, roleFallback?: string): string | undefined {
     const member =
       (characterId ? c.cast.find((m) => m.characterId === characterId) : undefined) ||
@@ -925,6 +1189,7 @@ export async function createAppServer(_overrides?: unknown) {
           u.stage === 'TRIAL_CLOSING' &&
           u.speakerRole === 'OPPOSING_COUNSEL' &&
           u.isAdvocacyOnly &&
+          !u.isPointOfOrder &&
           !u.struckFromRecord
       );
     if (!oppTurn?.text?.trim()) {
@@ -1589,6 +1854,9 @@ export async function createAppServer(_overrides?: unknown) {
   app.post('/api/cases/:caseId/stage', async (req, res, next) => {
     try {
       const targetStage = req.body?.targetStage as ProceduralStage;
+      if (typeof targetStage !== 'string' || !targetStage.trim()) {
+        throw new LegalRuleError('INVALID_STAGE', 'A valid targetStage is required.');
+      }
       const skipTts = Boolean(req.body?.skipTts);
       const reqEngine = req.header('X-Court-Engine') || null;
       let updated = await defaultCourtEngine.advanceStage(req.params.caseId, targetStage);
@@ -2438,7 +2706,11 @@ export async function createAppServer(_overrides?: unknown) {
 
       if (target === 'OPPONENT_OPENING') {
         const oppOpen = c.courtTranscript.find(
-          (u) => u.stage === 'TRIAL_OPENING' && u.speakerRole === 'OPPOSING_COUNSEL' && u.isAdvocacyOnly
+          (u) =>
+            u.stage === 'TRIAL_OPENING' &&
+            u.speakerRole === 'OPPOSING_COUNSEL' &&
+            u.isAdvocacyOnly &&
+            !u.isPointOfOrder
         );
         let audioWarning: string | undefined;
         if (oppOpen && !c.opponentOpeningAudioUrl) {
@@ -2503,23 +2775,72 @@ export async function createAppServer(_overrides?: unknown) {
     }
   });
 
-  // Talking Avatar WebRTC Signaling Route (`LiveAvatarView` -> `liveAvatar.handleView`)
-  app.post('/api/avatar/:voiceSessionId', async (req, res) => {
-    const avatar = getActiveAvatarForWebRtc(req.params.voiceSessionId);
-    if (!avatar) {
-      res.status(404).json({ error: 'AVATAR_SESSION_NOT_FOUND' });
-      return;
-    }
+  // Review Item 11: Record player's clarification on read-but-unused helpful exhibits
+  // ("Did you hold this back on purpose, or did you miss it?") and recompute the scorecard cleanly.
+  app.post('/api/cases/:caseId/scoring-clarifications', async (req, res, next) => {
     try {
-      const answer = await avatar.handleView(req.body);
-      res.json(answer);
-    } catch (err) {
-      res.status(503).json({
-        error: 'AVATAR_WEBRTC_FAILED',
-        message: err instanceof Error ? err.message : 'Avatar view negotiation failed',
+      const body = z
+        .object({
+          clarifications: z.record(z.string(), z.enum(['HELD_BACK_ON_PURPOSE', 'MISSED'])),
+        })
+        .parse(req.body);
+      const currCase = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!currCase) {
+        throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.', 404);
+      }
+      if (currCase.currentStage !== 'VERDICT_LOCKED' && currCase.currentStage !== 'POST_TRIAL_REVEAL') {
+        throw new LegalRuleError(
+          'VERDICT_NOT_LOCKED',
+          'Scoring clarifications can only be submitted after the verdict is locked.',
+          409
+        );
+      }
+      // Review 2 Item 10: Finished legacy cases without a hidden evidence vault (such as R v. Marchbank)
+      // MUST keep their saved score and refuse clarification recomputation.
+      const hiddenVault = await defaultTruthVault.getHiddenEvidenceVault(req.params.caseId);
+      if (!hiddenVault || hiddenVault.items.length === 0) {
+        throw new LegalRuleError(
+          'CLARIFICATIONS_NOT_SUPPORTED',
+          'This completed case does not use hidden-evidence scoring clarifications and its score is locked.',
+          409
+        );
+      }
+      const currentReveal = await revealService.unsealAndCompareTruth(currCase);
+      const allowedIds = new Set(
+        (currentReveal.hiddenEvidenceDebrief?.unusedEvidenceByGroup || [])
+          .filter((e) => e.needsPlayerClarification)
+          .map((e) => e.itemId)
+      );
+      const submittedKeys = Object.keys(body.clarifications);
+      if (submittedKeys.length === 0 || submittedKeys.some((k) => !allowedIds.has(k))) {
+        throw new LegalRuleError(
+          'INVALID_CLARIFICATION_EVIDENCE_ID',
+          'Clarifications may only be submitted for exhibits explicitly awaiting your confirmation.',
+          400
+        );
+      }
+
+      const updated = await defaultCourtEngine.casesRepo.transact(req.params.caseId, (curr) => {
+        if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
+        const merged = {
+          ...(curr.tacticalWithholdingClarifications || {}),
+          ...body.clarifications,
+        };
+        const nextCase: CasePublic = {
+          ...curr,
+          tacticalWithholdingClarifications: merged,
+          updatedAt: new Date().toISOString(),
+        };
+        return { next: nextCase, result: nextCase };
       });
+      const reveal = await revealService.unsealAndCompareTruth(updated, { forceRecompute: true });
+      res.json({ reveal, caseData: updated });
+    } catch (err) {
+      next(err);
     }
   });
+
+  // Stock portraits are served statically from /portraits; TalkingAvatar WebRTC route removed (Item 15).
 
   // Direct GPT-Live-1.1 Browser WebRTC SDP Exchange Route (Optional low-latency audio-only WebRTC path)
   app.post('/api/live/webrtc', async (req, res, next) => {

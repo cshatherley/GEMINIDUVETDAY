@@ -261,7 +261,6 @@ export const apiClient = {
       FISH_API_KEY?: string;
       OPENAI_API_KEY?: string;
       ANTHROPIC_API_KEY?: string;
-      TALKINGAVATAR_API_KEY?: string;
       QWEN_API_KEY?: string;
       DEVELOPER_ACCESS_CODE?: string;
     };
@@ -335,7 +334,12 @@ export const apiClient = {
     );
   },
 
-  startNewGame(params?: { requestedRole?: AdvocateRole; forceGuidedTutorial?: boolean }) {
+  startNewGame(params?: {
+    requestedRole?: AdvocateRole;
+    difficulty?: CasePublic['difficulty'];
+    crimeCategory?: CasePublic['crimeCategory'];
+    forceGuidedTutorial?: boolean;
+  }) {
     return requestJson<UmpireJobStatusPublic>('/api/umpire/new-game', {
       method: 'POST',
       body: JSON.stringify(params || {}),
@@ -417,6 +421,47 @@ export const apiClient = {
     }>(`/api/cases/${encodeURIComponent(caseId)}/consult`, {
       method: 'POST',
       body: JSON.stringify(params),
+    });
+  },
+
+  precheckClerkRequest(caseId: string, query: string) {
+    return requestJson<{
+      matchedLead?: NonNullable<CasePublic['investigativeLeads']>[number];
+      didYouMeanPrompt?: string;
+      askAgainForFree: boolean;
+      canProceedDirectly: boolean;
+      neutralMessage: string;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/clerk-request/precheck`, {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    });
+  },
+
+  submitClerkRequest(
+    caseId: string,
+    params: { leadId?: string; somethingElseQuery?: string; playerReason: string }
+  ) {
+    return requestJson<{
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+      refunded: boolean;
+      requestRecord: NonNullable<CasePublic['clerkRequests']>[number];
+    }>(`/api/cases/${encodeURIComponent(caseId)}/clerk-request`, {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  raisePointOfOrder(caseId: string, submission: string) {
+    return requestJson<{
+      rulingText: string;
+      raisedUtteranceId: string;
+      ruledUtteranceId: string;
+      caseData: CasePublic;
+      guidedPrompt: GuidedPromptInfo | null;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/point-of-order`, {
+      method: 'POST',
+      body: JSON.stringify({ submission }),
     });
   },
 
@@ -676,5 +721,18 @@ export const apiClient = {
       reveal: PostVerdictRevealPublic;
       caseData: CasePublic;
     }>(`/api/cases/${encodeURIComponent(caseId)}/reveal`);
+  },
+
+  submitScoringClarifications(
+    caseId: string,
+    clarifications: Record<string, 'HELD_BACK_ON_PURPOSE' | 'MISSED'>
+  ) {
+    return requestJson<{
+      reveal: PostVerdictRevealPublic;
+      caseData: CasePublic;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/scoring-clarifications`, {
+      method: 'POST',
+      body: JSON.stringify({ clarifications }),
+    });
   },
 };

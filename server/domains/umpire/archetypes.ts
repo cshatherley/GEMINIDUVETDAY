@@ -316,6 +316,7 @@ export const CASE_DOMAINS: CaseDomainSeed[] = [
 
 export interface TruthProofTopology {
   topologyId: string;
+  truthOutcomeKind: CaseTruthOutcomeVariety;
   actualGuiltSetting: 'ACTUALLY_COMMITTED_ACT' | 'ACTUALLY_INNOCENT' | 'PARTIAL_LESSER_OR_DIFFERENT_ACT';
   structuralBrief: string;
 }
@@ -323,40 +324,70 @@ export interface TruthProofTopology {
 export const TRUTH_PROOF_TOPOLOGIES: TruthProofTopology[] = [
   {
     topologyId: 'INNOCENT_FRAMED_BY_SUBTLE_SHIFT',
+    truthOutcomeKind: 'ACTUALLY_INNOCENT',
     actualGuiltSetting: 'ACTUALLY_INNOCENT',
     structuralBrief:
       'The Accused is objectively INNOCENT of the indicted offence, though they made an awkward, self-interested mistake (such as hiding a minor rule breach or personal meeting) that makes their initial alibi look shaky. Meanwhile, one of the witnesses quietly committed or enabled the act and uses selective half-truths rather than cartoon villainy.',
   },
   {
     topologyId: 'GUILTY_WITH_FRAGILE_CROWN_CHAIN',
+    truthOutcomeKind: 'ACTUALLY_GUILTY',
     actualGuiltSetting: 'ACTUALLY_COMMITTED_ACT',
     structuralBrief:
       'The Accused objectively COMMITTED the indicted act with rational motive, carefully covering their tracks. However, one seemingly strong Crown record has a genuine methodological or custody weakness, while the true proof lies in connecting two understated corroborating records.',
   },
   {
     topologyId: 'THIRD_PARTY_COINCIDENCE_AND_POLICY_BREACH',
+    truthOutcomeKind: 'GUILTY_OF_LESSER_ACT',
     actualGuiltSetting: 'PARTIAL_LESSER_OR_DIFFERENT_ACT',
     structuralBrief:
-      'The Accused committed an unindicted lesser policy violation at the exact scene and hour, leaving real physical/digital traces, while a different person independently caused the principal indicted loss. Both Crown and Defence have deeply plausible readings of the record.',
+      'The Accused committed an unindicted lesser policy violation or negligent act at the exact scene and hour, leaving real physical/digital traces, while a different person independently caused the principal indicted loss. Both Crown and Defence have deeply plausible readings of the record.',
   },
   {
     topologyId: 'EARNEST_MISTAKEN_WITNESS_AND_CLOCK_DRIFT',
+    truthOutcomeKind: 'ACTUALLY_INNOCENT',
     actualGuiltSetting: 'ACTUALLY_INNOCENT',
     structuralBrief:
-      'No witness is a malicious mastermind. An honest, confident eyewitness made a perceptual/timing error (e.g. uncalibrated system clock offset or sightline obstruction), combined with an anxious colleague tidying a logbook to hide lateness.',
+      'No witness is a malicious mastermind. An honest, confident eyewitness made a perceptual/timing error (e.g. uncalibrated system clock offset or sightline obstruction), combined with an anxious colleague tidying a logbook to hide lateness, while a separate party committed the actual act.',
   },
   {
     topologyId: 'COMPOSED_INSIDER_TRIANGULATION',
+    truthOutcomeKind: 'ACTUALLY_GUILTY',
     actualGuiltSetting: 'ACTUALLY_COMMITTED_ACT',
     structuralBrief:
       'The Accused is composed, articulate, and has a superficially watertight paper alibi. Uncovering the truth requires triangulating an innocuous physical constraint (weight, travel time, or system state) across three separate documents and testing it in cross-examination.',
   },
   {
     topologyId: 'MUTUAL_EVASION_CLOSE_CALL',
+    truthOutcomeKind: 'ACTUALLY_GUILTY',
     actualGuiltSetting: 'ACTUALLY_COMMITTED_ACT',
     structuralBrief:
       'The Accused committed the core act, yet a key Prosecution witness ALSO lied in their early statement to conceal their own negligence, giving Defence fertile impeachment ammunition even though the underlying guilt is real.',
   },
+  {
+    topologyId: 'TRAGIC_ACCIDENT_MISREAD_AS_CRIME',
+    truthOutcomeKind: 'GENUINE_ACCIDENT',
+    actualGuiltSetting: 'ACTUALLY_INNOCENT',
+    structuralBrief:
+      'NO CRIME WAS COMMITTED BY ANYONE. The loss, injury, or incident was a genuine accidental mechanical, environmental, or human failure. Circumstantial hostility, a poorly timed argument, and a panicked cover-up of an unrelated minor breach made investigators misread an accident as a deliberate crime.',
+  },
+  {
+    topologyId: 'LAWFUL_NO_CRIME_MISINTERPRETED',
+    truthOutcomeKind: 'NO_CRIME_COMMITTED',
+    actualGuiltSetting: 'ACTUALLY_INNOCENT',
+    structuralBrief:
+      'NO INDICTABLE CRIME OCCURRED. What looked like a criminal act was in fact an authorised, lawful, or genuinely mistaken transaction/event whose paperwork went missing or was misfiled during a chaotic handover, amplified by a rival’s suspicious assumptions.',
+  },
+];
+
+export const VARIED_CULPRIT_ARCHETYPES: string[] = [
+  'Trusted long-serving colleague quietly covering a personal debt',
+  'External contractor or supplier concealing a costly technical failure',
+  'Estranged relative or heir acting on an old grievance',
+  'Commercial rival exploiting a careless routine from outside',
+  'Junior insider coerced or misled by an undisclosed benefactor',
+  'Opportunistic third party with no prior connection to the accused',
+  'Respected professional protecting their reputation after an earlier mistake',
 ];
 
 export interface CaseDiversityFingerprint {
@@ -371,59 +402,321 @@ export interface CaseDiversityFingerprint {
   createdAt: string;
 }
 
+import type { CrimeCategorySelection } from '../../../src/shared/types.js';
+
+export interface CrimeCategorySeed {
+  category: Exclude<CrimeCategorySelection, 'SURPRISE_ME'>;
+  displayLabel: string;
+  setting: string;
+  statuteTheme: string;
+  physicalEnvironment: string;
+  evidenceFlavor: string;
+  culpritArchetype: string;
+  decidingEvidenceType: string;
+  contentSafetyNote: string;
+}
+
+export const CASE_CONTENT_SAFETY_RULES =
+  'STRICT CONTENT BOUNDARIES: Fictional adult cases only. NEVER include sexual offences, child victims, domestic abuse, or gratuitous gore/graphic violence. Keep every crime serious, clever, investigative, and grounded in British Assize courtroom drama.';
+
+export const OFFICE_PROCUREMENT_BLOCKLIST_REGEX =
+  /\b(procurement|sealed\s+tender|data\s+leak|office\s+politics|corporate\s+tender|municipal\s+tender|insider\s+dealing)\b/i;
+
+export const CRIME_CATEGORY_SEEDS: CrimeCategorySeed[] = [
+  {
+    category: 'MURDER',
+    displayLabel: 'Murder',
+    setting: 'The Lantern Theatre, Old Harbourfront, New Albion',
+    statuteTheme: 'Murder Contrary to Common Law during a Closing-Night Technical Dress Rehearsal',
+    physicalEnvironment: 'Fly-tower counterweight gallery, dressing-room corridor, stage-door lodge',
+    evidenceFlavor: 'Rigging counterweight log, stage-door sign-in ledger, prompt-book timing marks, chemist receipt',
+    culpritArchetype: 'Understudy or embittered stage carpenter protecting a hidden debt',
+    decidingEvidenceType: 'Counterweight balance calculation paired with stage-door clock offset',
+    contentSafetyNote: 'Bloodless rigging fall; focus on mechanics, timing, and motive, never gore.',
+  },
+  {
+    category: 'POISONING',
+    displayLabel: 'Poisoning',
+    setting: 'St. Bede’s Botanical Conservatory & Apothecary Trust',
+    statuteTheme: 'Administering a Noxious Thing with Intent to Endanger Life (s.23 Offences Against the Person Act)',
+    physicalEnvironment: 'Glasshouse herbarium, locked alkaloid cabinet, benefactors’ tea pavilion',
+    evidenceFlavor: 'Toxicology assay table, greenhouse key register, handwritten tisane recipe, delivery docket',
+    culpritArchetype: 'Senior botanist concealing a falsified fellowship grant',
+    decidingEvidenceType: 'Dispensing-cabinet weigh-in discrepancy and cup provenance',
+    contentSafetyNote: 'Non-graphic medical symptoms; focus on toxicology, access, and opportunity.',
+  },
+  {
+    category: 'ARSON',
+    displayLabel: 'Arson',
+    setting: 'Alderney Timber Yard & Canal Boatbuilding Sheds',
+    statuteTheme: 'Arson with Intent to Endanger Life and Defraud Insurers',
+    physicalEnvironment: 'Tar-soaked slipway, varnish store, towpath night-watchman hut',
+    evidenceFlavor: 'Fire-brigade origin diagram, marine insurance endorsement, paraffin invoice, canal lock CCTV timestamp',
+    culpritArchetype: 'Cash-strapped yard partner or rival timber merchant',
+    decidingEvidenceType: 'Burn-pattern ignition point vs padlock shackle toolmarks',
+    contentSafetyNote: 'Property & endangerment focus; no graphic injury descriptions.',
+  },
+  {
+    category: 'ROBBERY',
+    displayLabel: 'Robbery',
+    setting: 'The Sovereign Night Mail Van on the Pennine Moor Road',
+    statuteTheme: 'Robbery of Consigned Bullion and Watchmakers’ Cases',
+    physicalEnvironment: 'Fog-bound moorland lay-by, armoured parcel cage, roadside weighbridge café',
+    evidenceFlavor: 'Tachograph speed disc, tamper-evident seal register, weighbridge till receipt, radio dead-zone map',
+    culpritArchetype: 'Inside route dispatcher colluding with a former guard',
+    decidingEvidenceType: 'Tachograph unscheduled 9-minute stop vs seal serial sequence',
+    contentSafetyNote: 'Focus on logistics, alibis, and physical seals; no graphic violence.',
+  },
+  {
+    category: 'ART_THEFT_AND_FORGERY',
+    displayLabel: 'Art Theft & Forgery',
+    setting: 'Ashmolean-style County Picture Gallery & Conservation Studio',
+    statuteTheme: 'Theft and Fraudulent Substitution of a 17th-Century Maritime Canvas',
+    physicalEnvironment: 'North-light restoration studio, climate-controlled vault, auction preview room',
+    evidenceFlavor: 'Pigment XRF spectrum report, stretcher-bar dendrochronology note, customs crate bill, gallery humidity log',
+    culpritArchetype: 'Restorer pressured by a private collector’s undisclosed loan',
+    decidingEvidenceType: 'Titanium-white pigment trace paired with crate weight ticket',
+    contentSafetyNote: 'Intellectual property and provenance puzzle; completely non-violent.',
+  },
+  {
+    category: 'BLACKMAIL',
+    displayLabel: 'Blackmail',
+    setting: 'The Grand Esplanade Hotel & Winter Gardens, Saltwich',
+    statuteTheme: 'Blackmail with Menaces Concerning a Heritage Railway Trust',
+    physicalEnvironment: 'Ballroom balcony, hotel switchboard room, seafront pier kiosk',
+    evidenceFlavor: 'Typewriter ribbon impression, hotel switchboard call slip, cash withdrawal ledger, darkroom contact sheet',
+    culpritArchetype: 'Society photographer or disgruntled hotel concierge',
+    decidingEvidenceType: 'Typewriter letter-spacing fault matched to hotel office machine',
+    contentSafetyNote: 'Financial/reputational coercion only; strictly no sexual or sensitive material.',
+  },
+  {
+    category: 'KIDNAPPING',
+    displayLabel: 'Kidnapping / False Imprisonment',
+    setting: 'Moorgate Private Boarding & Horological Auction House',
+    statuteTheme: 'Unlawful Detention of an Expert Valuer Prior to a Sealed Estate Sale',
+    physicalEnvironment: 'Cellar strongroom, cobblestone mews, railway cloakroom',
+    evidenceFlavor: 'Cellar air-vent dust analysis, taxi meter receipt, cloakroom luggage ticket, pocket-watch stop time',
+    culpritArchetype: 'Estate executor trying to delay a valuation disclosure',
+    decidingEvidenceType: 'Cab mileage and railway ticket timestamp proving who held the key',
+    contentSafetyNote: 'Adult complainant safely released; focus on unlawful restraint and alibi.',
+  },
+  {
+    category: 'SABOTAGE',
+    displayLabel: 'Sabotage',
+    setting: 'Northumberland Tidal Barrage & Turbine Control House',
+    statuteTheme: 'Criminal Damage Reckless as to Endangering Coastal Works',
+    physicalEnvironment: 'Submerged turbine gallery, sluice control room, breakwater gantry',
+    evidenceFlavor: 'SCADA valve telemetry chart, tool-crib sign-out sheet, diver’s decompression log, tide table',
+    culpritArchetype: 'Subcontractor hiding a faulty turbine bearing before handover',
+    decidingEvidenceType: 'Manual override torque wrench mark vs automated valve log',
+    contentSafetyNote: 'Engineering and forensic failure analysis; no graphic harm.',
+  },
+  {
+    category: 'SMUGGLING',
+    displayLabel: 'Smuggling',
+    setting: 'Cromer-style Fishing Haven & Customs Bonded Warehouse',
+    statuteTheme: 'Fraudulent Evasion of Customs Duty and Harbour Manifest Falsification',
+    physicalEnvironment: 'Fish-auction quay, bonded spirits cellar, trawler wheelhouse',
+    evidenceFlavor: 'Harbourmaster tide & berth ledger, trawler fuel-bunker receipt, bonded cask stencil photo, VHF channel transcript',
+    culpritArchetype: 'Bonded-warehouse clerk working with a coastal skipper',
+    decidingEvidenceType: 'Draft-line tonnage discrepancy vs declared catch weight',
+    contentSafetyNote: 'Maritime customs and ledger puzzle; zero graphic violence.',
+  },
+  {
+    category: 'FRAUD',
+    displayLabel: 'Fraud',
+    setting: 'The Mercers’ Benevolent Endowment & Almshouse Charity',
+    statuteTheme: 'Fraud by Abuse of Position in a Historic Charitable Trust',
+    physicalEnvironment: 'Oak-panelled governors’ parlour, parchment deed room, high-street bank branch',
+    evidenceFlavor: 'Bank counter-cheque stub, trustees’ minute book, builder’s duplicate invoice, land registry extract',
+    culpritArchetype: 'Trust treasurer or estate surveyor syphoning repair funds',
+    decidingEvidenceType: 'Consecutive monthly bank statements with mismatched carried-over figures',
+    contentSafetyNote: 'Financial paper trail and trustee testimony; non-violent.',
+  },
+  {
+    category: 'MARITIME_OR_COUNTRY_HOUSE_DEATH',
+    displayLabel: 'Maritime or Country-House Death',
+    setting: 'Ravenscar Hall Estate & Private Boathouse on the Estuary',
+    statuteTheme: 'Unlawful Killing or Gross Negligence Manslaughter at an Autumn Shooting Weekend',
+    physicalEnvironment: 'Boathouse jetty, gun-room ledger desk, walled kitchen garden',
+    evidenceFlavor: 'Estuary tide chart, boathouse padlock inspection, barometric pressure log, guest-book arrival times',
+    culpritArchetype: 'Estate factor or estranged heir — or genuine tragic accident misread as murder',
+    decidingEvidenceType: 'Ebb-tide drift calculation paired with jetty lantern oil level',
+    contentSafetyNote: 'Classic Agatha-Christie-style country-house mystery; zero gratuitous gore.',
+  },
+  {
+    category: 'ECCENTRIC_ASSIZE_DISPUTE',
+    displayLabel: 'Eccentric Assize Dispute',
+    setting: 'The Royal New Albion Pigeon Fanciers’ & Clockmakers’ Guild',
+    statuteTheme: 'Conspiracy to Defraud in the National Long-Distance Racing Sweepstake',
+    physicalEnvironment: 'Rooftop timber loft, brass timing-clock workshop, railway parcel platform',
+    evidenceFlavor: 'Pigeon rubber-ring serial strip, brass timing-clock paper roll, railway guard’s van docket, weather-vane wind log',
+    culpritArchetype: 'Master clockmaker rigging the mechanical race-clock escapement',
+    decidingEvidenceType: 'Microscopic escapement file-marks vs express-train arrival timetable',
+    contentSafetyNote: 'Witty, high-stakes, quintessentially British Assize caper.',
+  },
+];
+
+export type CaseTruthOutcomeVariety =
+  | 'ACTUALLY_INNOCENT'
+  | 'ACTUALLY_GUILTY'
+  | 'GUILTY_OF_LESSER_ACT'
+  | 'GENUINE_ACCIDENT'
+  | 'NO_CRIME_COMMITTED';
+
+export interface PastCaseHistoryRecord {
+  caseId: string;
+  playerId: string;
+  crimeCategory: Exclude<CrimeCategorySelection, 'SURPRISE_ME'>;
+  setting: string;
+  culpritArchetype: string;
+  truthOutcome: CaseTruthOutcomeVariety;
+  decidingEvidenceType: string;
+  createdAt: string;
+}
+
+export interface DiverseCaseOutline {
+  index: number;
+  crimeCategory: Exclude<CrimeCategorySelection, 'SURPRISE_ME'>;
+  setting: string;
+  culpritArchetype: string;
+  truthOutcome: CaseTruthOutcomeVariety;
+  decidingEvidenceType: string;
+  oneParagraphOutline: string;
+}
+
+const TRUTH_OUTCOME_VARIETIES: CaseTruthOutcomeVariety[] = [
+  'ACTUALLY_INNOCENT',
+  'ACTUALLY_GUILTY',
+  'GUILTY_OF_LESSER_ACT',
+  'GENUINE_ACCIDENT',
+  'NO_CRIME_COMMITTED',
+];
+
+/**
+ * E45 & B30: Generates `count` distinct, non-office/non-procurement one-paragraph case outlines
+ * spanning varied crime categories, settings, culprit archetypes, truth outcomes, and deciding evidence.
+ */
+export function buildDiverseCaseOutlines(count = 10): DiverseCaseOutline[] {
+  const results: DiverseCaseOutline[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const seed = CRIME_CATEGORY_SEEDS[i % CRIME_CATEGORY_SEEDS.length]!;
+    const outcome = TRUTH_OUTCOME_VARIETIES[i % TRUTH_OUTCOME_VARIETIES.length]!;
+    const outcomePhrase =
+      outcome === 'ACTUALLY_INNOCENT'
+        ? 'the Accused is objectively innocent while a quiet insider shifted the timing record'
+        : outcome === 'ACTUALLY_GUILTY'
+          ? 'the Accused genuinely committed the act and relied on a plausible paper alibi'
+          : outcome === 'GUILTY_OF_LESSER_ACT'
+            ? 'the Accused committed only an unindicted lesser breach while another hand caused the main offence'
+            : outcome === 'GENUINE_ACCIDENT'
+              ? 'the incident was a genuine mechanical accident misread by anxious witnesses as foul play'
+              : 'no indictable crime was committed at all, only a panic-driven cover-up of negligence';
+
+    const oneParagraphOutline = `[${seed.displayLabel}] At ${seed.setting}, the Assize tries a charge of ${seed.statuteTheme}. Beneath the surface, ${outcomePhrase} (culprit archetype: ${seed.culpritArchetype}). The case turns on ${seed.decidingEvidenceType}, with starting clues pointing toward hidden records and uncalled witnesses alongside mundane incidental files.`;
+    results.push({
+      index: i + 1,
+      crimeCategory: seed.category,
+      setting: seed.setting,
+      culpritArchetype: seed.culpritArchetype,
+      truthOutcome: outcome,
+      decidingEvidenceType: seed.decidingEvidenceType,
+      oneParagraphOutline,
+    });
+  }
+  return results;
+}
+
 export function createDiversityManager(baseDir?: string) {
   const fingerprintRepo = new DomainRepository<CaseDiversityFingerprint>('case_fingerprints', {
+    baseDir,
+  });
+  const pastHistoryRepo = new DomainRepository<PastCaseHistoryRecord>('past_cases_history', {
     baseDir,
   });
 
   return {
     fingerprintRepo,
+    pastHistoryRepo,
 
     async selectFreshCaseSeed(params: {
       playerId: string;
       isGuidedTutorial: boolean;
       requestedRole?: AdvocateRole;
+      requestedCrimeCategory?: CrimeCategorySelection;
     }): Promise<{
       domain: CaseDomainSeed;
+      crimeCategorySeed: CrimeCategorySeed;
+      truthOutcomeTarget: CaseTruthOutcomeVariety;
       topology: TruthProofTopology;
       playerRole: AdvocateRole;
       priorTitlesToAvoid: string[];
       priorNamesToAvoid: string[];
+      pastHistorySummary: PastCaseHistoryRecord[];
     }> {
       const all = await fingerprintRepo.listAll();
+      const pastHistory = (await pastHistoryRepo.listAll()).sort((a, b) =>
+        a.createdAt.localeCompare(b.createdAt)
+      );
       const playerHistory = all
         .filter((f) => f.playerId === params.playerId)
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
       const recentGlobal = all.slice(-25);
-      const usedDomainCounts = new Map<string, number>();
+      const usedCategoryCounts = new Map<string, number>();
+      const usedOutcomeCounts = new Map<string, number>();
       const usedTopologyCounts = new Map<string, number>();
 
+      for (const h of pastHistory.slice(-25)) {
+        usedCategoryCounts.set(h.crimeCategory, (usedCategoryCounts.get(h.crimeCategory) || 0) + 1);
+        usedOutcomeCounts.set(h.truthOutcome, (usedOutcomeCounts.get(h.truthOutcome) || 0) + 1);
+      }
       for (const f of [...recentGlobal, ...playerHistory]) {
-        usedDomainCounts.set(f.domainId, (usedDomainCounts.get(f.domainId) || 0) + 1);
         usedTopologyCounts.set(f.topologyId, (usedTopologyCounts.get(f.topologyId) || 0) + 1);
       }
 
-      const lastDomains = new Set(playerHistory.slice(-4).map((f) => f.domainId));
-      const candidateDomains = CASE_DOMAINS.filter((d) => !lastDomains.has(d.domainId));
-      const sortedDomains = (candidateDomains.length > 0 ? candidateDomains : CASE_DOMAINS)
+      // Select crime category (respecting explicit user choice, otherwise picking least-used non-recent category)
+      let crimeCategorySeed: CrimeCategorySeed;
+      if (params.requestedCrimeCategory && params.requestedCrimeCategory !== 'SURPRISE_ME') {
+        crimeCategorySeed =
+          CRIME_CATEGORY_SEEDS.find((c) => c.category === params.requestedCrimeCategory) ||
+          CRIME_CATEGORY_SEEDS[0]!;
+      } else {
+        const recentCats = new Set(pastHistory.slice(-5).map((h) => h.crimeCategory));
+        const freshCats = CRIME_CATEGORY_SEEDS.filter((c) => !recentCats.has(c.category));
+        const pool = freshCats.length > 0 ? freshCats : CRIME_CATEGORY_SEEDS;
+        crimeCategorySeed = pool
+          .slice()
+          .sort(
+            (a, b) =>
+              (usedCategoryCounts.get(a.category) || 0) -
+                (usedCategoryCounts.get(b.category) || 0) || Math.random() - 0.5
+          )[0]!;
+      }
+
+      // Build a CaseDomainSeed directly from the selected CrimeCategorySeed (never office/procurement!)
+      const domain: CaseDomainSeed = {
+        domainId: `CRIME_${crimeCategorySeed.category}`,
+        setting: crimeCategorySeed.setting,
+        statuteTheme: crimeCategorySeed.statuteTheme,
+        physicalEnvironment: crimeCategorySeed.physicalEnvironment,
+        evidenceFlavor: crimeCategorySeed.evidenceFlavor,
+      };
+
+      const recentOutcomes = new Set(pastHistory.slice(-2).map((h) => h.truthOutcome));
+      const freshOutcomes = TRUTH_OUTCOME_VARIETIES.filter((o) => !recentOutcomes.has(o));
+      const truthOutcomeTarget = (freshOutcomes.length > 0 ? freshOutcomes : TRUTH_OUTCOME_VARIETIES)
         .slice()
         .sort(
-          (a, b) =>
-            (usedDomainCounts.get(a.domainId) || 0) - (usedDomainCounts.get(b.domainId) || 0) ||
-            Math.random() - 0.5
-        );
-      const domain = sortedDomains[0]!;
+          (a, b) => (usedOutcomeCounts.get(a) || 0) - (usedOutcomeCounts.get(b) || 0) || Math.random() - 0.5
+        )[0]!;
 
-      // For Guided Case 1, ensure clear, rewarding contradiction discovery while preserving genuine blind-judge uncertainty
-      const eligibleTopologies = params.isGuidedTutorial
-        ? TRUTH_PROOF_TOPOLOGIES.filter(
-            (t) =>
-              t.topologyId === 'INNOCENT_FRAMED_BY_SUBTLE_SHIFT' ||
-              t.topologyId === 'COMPOSED_INSIDER_TRIANGULATION' ||
-              t.topologyId === 'MUTUAL_EVASION_CLOSE_CALL'
-          )
-        : TRUTH_PROOF_TOPOLOGIES;
+      // Item 13: ONE single truthOutcomeTarget drives BOTH the topology AND the case-writing prompt!
+      const outcomeMatchedTopologies = TRUTH_PROOF_TOPOLOGIES.filter(
+        (t) => t.truthOutcomeKind === truthOutcomeTarget
+      );
+      const eligibleTopologies =
+        outcomeMatchedTopologies.length > 0 ? outcomeMatchedTopologies : TRUTH_PROOF_TOPOLOGIES;
 
       const lastTopologies = new Set(playerHistory.slice(-2).map((f) => f.topologyId));
       const filteredTopologies = eligibleTopologies.filter((t) => !lastTopologies.has(t.topologyId));
@@ -438,11 +731,26 @@ export function createDiversityManager(baseDir?: string) {
         );
       const topology = sortedTopologies[0]!;
 
+      // Item 13: Vary culprit types across cases rather than fixing one archetype per crime category
+      const recentCulprits = new Set(pastHistory.slice(-3).map((h) => h.culpritArchetype));
+      const culpritCandidates =
+        truthOutcomeTarget === 'GENUINE_ACCIDENT' || truthOutcomeTarget === 'NO_CRIME_COMMITTED'
+          ? ['No criminal culprit — genuine accident or misunderstood lawful act']
+          : [crimeCategorySeed.culpritArchetype, ...VARIED_CULPRIT_ARCHETYPES];
+      const freshCulprits = culpritCandidates.filter((c) => !recentCulprits.has(c));
+      const selectedCulpritArchetype =
+        (freshCulprits.length > 0 ? freshCulprits : culpritCandidates)[
+          Math.floor(Math.random() * (freshCulprits.length > 0 ? freshCulprits.length : culpritCandidates.length))
+        ] || crimeCategorySeed.culpritArchetype;
+      const effectiveCrimeSeed: CrimeCategorySeed = {
+        ...crimeCategorySeed,
+        culpritArchetype: selectedCulpritArchetype,
+      };
+
       let playerRole: AdvocateRole;
       if (params.requestedRole) {
         playerRole = params.requestedRole;
       } else if (params.isGuidedTutorial) {
-        // Defence in Case 1 unlocks Client Privilege Interview + Witness Cross-Examination!
         playerRole = 'DEFENCE';
       } else if (playerHistory.length > 0) {
         const lastRole = playerHistory[playerHistory.length - 1]?.playerRole;
@@ -455,22 +763,40 @@ export function createDiversityManager(baseDir?: string) {
 
       return {
         domain,
+        crimeCategorySeed: effectiveCrimeSeed,
+        truthOutcomeTarget,
         topology,
         playerRole,
         priorTitlesToAvoid: recentGlobal.map((f) => f.caseTitle).slice(-24),
         priorNamesToAvoid: [
           ...recentGlobal.map((f) => f.accusedName).slice(-24),
+          'Marchbank',
+          'Colebrook',
+          'Pardew',
+          'Ashcombe',
           'Vane',
           'Voss',
           'Verran',
           'Vann',
           'Thorne',
         ],
+        pastHistorySummary: pastHistory.slice(-15),
       };
     },
 
-    async recordFingerprint(fp: CaseDiversityFingerprint): Promise<void> {
+    async recordFingerprint(
+      fp: CaseDiversityFingerprint,
+      historyExtras?: Omit<PastCaseHistoryRecord, 'caseId' | 'playerId' | 'createdAt'>
+    ): Promise<void> {
       await fingerprintRepo.put(fp.caseId, fp);
+      if (historyExtras) {
+        await pastHistoryRepo.put(fp.caseId, {
+          caseId: fp.caseId,
+          playerId: fp.playerId,
+          createdAt: fp.createdAt,
+          ...historyExtras,
+        });
+      }
     },
   };
 }
