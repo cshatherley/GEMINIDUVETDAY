@@ -106,6 +106,54 @@ function detectTacticalWithholdingFromNotesAndInterviews(
  * 3. MISSED — unambiguously helpful role-favorable available evidence overlooked or confirmed missed
  * 4. NEVER_UNCOVERED — clued MATERIAL hidden items never requested via Clerk Enquiries (unclued items excluded!)
  */
+/**
+ * Review 2 Item 9: Merges sealed starting `truth.evidenceTruthLinks` with any discovered
+ * MATERIAL hidden vault documents (mapped to the actual DOC-20X ID assigned to the player),
+ * preserving `relevantFactIds`, `trueRole`, and `hiddenExplanation` from Stage 5B so found
+ * MATERIAL exhibits earn full evidence credit and are never mislabelled as background incidentals.
+ */
+export function buildEffectiveEvidenceTruthLinks(params: {
+  casePublic: CasePublic;
+  truth: CanonicalTruthPrivate;
+  hiddenVault?: HiddenEvidenceVault | null;
+}): CanonicalTruthPrivate['evidenceTruthLinks'] {
+  const { casePublic, truth, hiddenVault } = params;
+  const merged = [...truth.evidenceTruthLinks];
+  const existingIds = new Set(merged.map((l) => l.evidenceId));
+
+  const primaryRole =
+    casePublic.playerRole === 'PROSECUTION' ? 'KEY_INCULPATORY_PROOF' : 'KEY_EXCULPATORY_ANCHOR';
+
+  for (const item of hiddenVault?.items || []) {
+    if (item.category !== 'MATERIAL' || item.targetKind !== 'DOCUMENT') continue;
+    let assignedId = item.assignedEvidenceId;
+    if (!assignedId) {
+      const fulfilledReq = (casePublic.clerkRequests || []).find(
+        (r) =>
+          r.status === 'FULFILLED' &&
+          r.grantedEvidenceId &&
+          ((item.publicLeadId && r.leadId === item.publicLeadId) ||
+            r.leadId === `lead_${item.itemId}` ||
+            r.requestedLabel.trim().toLowerCase() === item.canonicalLabel.trim().toLowerCase())
+      );
+      assignedId = fulfilledReq?.grantedEvidenceId;
+    }
+    if (!assignedId || existingIds.has(assignedId)) continue;
+
+    merged.push({
+      evidenceId: assignedId,
+      trueRole: item.trueRole || primaryRole,
+      linkedFactIds: item.relevantFactIds || [],
+      hiddenExplanation:
+        item.hiddenExplanation ||
+        `Material hidden record ("${item.canonicalLabel}") uncovered via Clerk Enquiry.`,
+    });
+    existingIds.add(assignedId);
+  }
+
+  return merged;
+}
+
 export function classifyUnusedEvidenceFourGroups(params: {
   casePublic: CasePublic;
   truth: CanonicalTruthPrivate;
@@ -119,7 +167,8 @@ export function classifyUnusedEvidenceFourGroups(params: {
   );
   const excludedFactIds = new Set(hiddenVault?.uncluedFactIdsExcluded || []);
   const clarifications = casePublic.tacticalWithholdingClarifications || {};
-  const linkById = new Map(truth.evidenceTruthLinks.map((l) => [l.evidenceId, l]));
+  const effectiveLinks = buildEffectiveEvidenceTruthLinks({ casePublic, truth, hiddenVault });
+  const linkById = new Map(effectiveLinks.map((l) => [l.evidenceId, l]));
   const entries: UnusedEvidenceClassificationEntry[] = [];
 
   const primaryFavorableRole =
@@ -299,7 +348,13 @@ export function computeLegalPerformanceScorecard(params: {
   };
 
   // Core truth-bearing items (independent of side, excluding unclued fairness exclusions)
-  const coreLinks = truth.evidenceTruthLinks.filter(
+  const effectiveTruthLinks = buildEffectiveEvidenceTruthLinks({
+    casePublic,
+    truth,
+    hiddenVault,
+  });
+
+  const coreLinks = effectiveTruthLinks.filter(
     (l) =>
       !isEvidenceExcludedForFairness(l.evidenceId) &&
       (l.trueRole === 'KEY_INCULPATORY_PROOF' ||
@@ -313,7 +368,7 @@ export function computeLegalPerformanceScorecard(params: {
   // or confirmed via notes/interviews) are NEVER penalized in the denominator!
   const primaryRole =
     casePublic.playerRole === 'PROSECUTION' ? 'KEY_INCULPATORY_PROOF' : 'KEY_EXCULPATORY_ANCHOR';
-  const favorableCoreLinks = truth.evidenceTruthLinks.filter(
+  const favorableCoreLinks = effectiveTruthLinks.filter(
     (l) =>
       !isEvidenceExcludedForFairness(l.evidenceId) &&
       !heldBackOnPurposeIds.has(l.evidenceId) &&
@@ -375,7 +430,7 @@ export function computeLegalPerformanceScorecard(params: {
         : 0;
   const playerExcludedCount = excludedSet.size;
   const foundationPts = Math.max(0, 4 - playerExcludedCount * 2);
-  const redHerringsAdmitted = truth.evidenceTruthLinks.filter(
+  const redHerringsAdmitted = effectiveTruthLinks.filter(
     (l) => l.trueRole === 'PLAUSIBLE_RED_HERRING' && admittedSet.has(l.evidenceId)
   );
   const redHerringDisciplinePts =
@@ -994,8 +1049,14 @@ export function createPostVerdictRevealService(
         AMBIGUOUS_DUAL_USE: 'CORROBORATING_DETAIL',
       };
 
+      const hiddenVault = await truthVault.getHiddenEvidenceVault(casePublic.caseId);
+      const effectiveRevealLinks = buildEffectiveEvidenceTruthLinks({
+        casePublic,
+        truth,
+        hiddenVault,
+      });
       const crucialEvidenceAudit: PostVerdictRevealPublic['crucialEvidenceAudit'] =
-        truth.evidenceTruthLinks.map((link) => {
+        effectiveRevealLinks.map((link) => {
           const doc = casePublic.dossier.find((d) => d.evidenceId === link.evidenceId);
           return {
             evidenceId: link.evidenceId,
@@ -1065,7 +1126,7 @@ export function createPostVerdictRevealService(
       ];
 
       // Structured Judge's Verdict Justification & Admitted Evidence Influence
-      const linkById = new Map(truth.evidenceTruthLinks.map((l) => [l.evidenceId, l]));
+      const linkById = new Map(effectiveRevealLinks.map((l) => [l.evidenceId, l]));
       const verdictJustificationBreakdown: VerdictJustificationBreakdownPublic = {
         verdict: lockedVerdict.verdict,
         playerSucceeded: lockedVerdict.playerSucceeded,
@@ -1106,8 +1167,6 @@ export function createPostVerdictRevealService(
           };
         }),
       };
-
-      const hiddenVault = await truthVault.getHiddenEvidenceVault(casePublic.caseId);
 
       const performanceScorecard = computeLegalPerformanceScorecard({
         casePublic,

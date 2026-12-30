@@ -2781,14 +2781,44 @@ export async function createAppServer(_overrides?: unknown) {
           clarifications: z.record(z.string(), z.enum(['HELD_BACK_ON_PURPOSE', 'MISSED'])),
         })
         .parse(req.body);
+      const currCase = await defaultCourtEngine.getCase(req.params.caseId);
+      if (!currCase) {
+        throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.', 404);
+      }
+      if (currCase.currentStage !== 'VERDICT_LOCKED' && currCase.currentStage !== 'POST_TRIAL_REVEAL') {
+        throw new LegalRuleError(
+          'VERDICT_NOT_LOCKED',
+          'Scoring clarifications can only be submitted after the verdict is locked.',
+          409
+        );
+      }
+      // Review 2 Item 10: Finished legacy cases without a hidden evidence vault (such as R v. Marchbank)
+      // MUST keep their saved score and refuse clarification recomputation.
+      const hiddenVault = await defaultTruthVault.getHiddenEvidenceVault(req.params.caseId);
+      if (!hiddenVault || hiddenVault.items.length === 0) {
+        throw new LegalRuleError(
+          'CLARIFICATIONS_NOT_SUPPORTED',
+          'This completed case does not use hidden-evidence scoring clarifications and its score is locked.',
+          409
+        );
+      }
+      const currentReveal = await revealService.unsealAndCompareTruth(currCase);
+      const allowedIds = new Set(
+        (currentReveal.hiddenEvidenceDebrief?.unusedEvidenceByGroup || [])
+          .filter((e) => e.needsPlayerClarification)
+          .map((e) => e.itemId)
+      );
+      const submittedKeys = Object.keys(body.clarifications);
+      if (submittedKeys.length === 0 || submittedKeys.some((k) => !allowedIds.has(k))) {
+        throw new LegalRuleError(
+          'INVALID_CLARIFICATION_EVIDENCE_ID',
+          'Clarifications may only be submitted for exhibits explicitly awaiting your confirmation.',
+          400
+        );
+      }
+
       const updated = await defaultCourtEngine.casesRepo.transact(req.params.caseId, (curr) => {
         if (!curr) throw new LegalRuleError('CASE_NOT_FOUND', 'Case not found.');
-        if (curr.currentStage !== 'VERDICT_LOCKED' && curr.currentStage !== 'POST_TRIAL_REVEAL') {
-          throw new LegalRuleError(
-            'VERDICT_NOT_LOCKED',
-            'Scoring clarifications can only be submitted after the verdict is locked.'
-          );
-        }
         const merged = {
           ...(curr.tacticalWithholdingClarifications || {}),
           ...body.clarifications,
