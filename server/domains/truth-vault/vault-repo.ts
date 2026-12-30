@@ -65,6 +65,10 @@ export function createTruthVaultRepositories(baseDir?: string) {
       input: Omit<CanonicalTruthPrivate, 'truthHash' | 'sealedAt'>
     ): Promise<CanonicalTruthPrivate> {
       const truthHash = computeCanonicalTruthHash(input);
+      const existing = await truthRepo.get(input.caseId);
+      if (existing && existing.truthHash === truthHash) {
+        return existing;
+      }
       const full: CanonicalTruthPrivate = CanonicalTruthPrivateSchema.parse({
         ...input,
         truthHash,

@@ -668,7 +668,20 @@ export function createUmpireCompilationService(options?: {
             ])
           ).filter(Boolean);
 
-          const trueRole = docPayload?.trueRole || raw.trueRole;
+          const VALID_TRUE_ROLES = new Set([
+            'KEY_INCULPATORY_PROOF',
+            'KEY_EXCULPATORY_ANCHOR',
+            'PLAUSIBLE_RED_HERRING',
+            'AMBIGUOUS_DUAL_USE',
+            'CORROBORATING_CONTEXT',
+          ]);
+          const rawTrueRole = docPayload?.trueRole || raw.trueRole;
+          const trueRole =
+            typeof rawTrueRole === 'string' && VALID_TRUE_ROLES.has(rawTrueRole)
+              ? (rawTrueRole as HiddenEvidenceVaultItem['trueRole'])
+              : cat === 'MATERIAL'
+                ? 'CORROBORATING_CONTEXT'
+                : undefined;
           const hiddenExplanation = docPayload?.hiddenExplanation || raw.hiddenExplanation;
           const siblingEvidenceId =
             raw.siblingEvidenceId && allowedDocIds.has(raw.siblingEvidenceId)
@@ -759,8 +772,18 @@ export function createUmpireCompilationService(options?: {
             }
             hiddenWitnessIdx += 1;
             const charId = `char_hid_w${hiddenWitnessIdx}`;
-            const presentation =
-              wp.genderPresentation === 'MASCULINE' ? 'MASCULINE' : 'FEMININE';
+            const rawPres = String(wp.genderPresentation || '').toUpperCase();
+            const bioAndName = `${wp.fullName} ${wp.titleOrOccupation || ''} ${wp.publicBio || ''}`;
+            const inferredMasculine =
+              rawPres === 'MASCULINE' ||
+              (rawPres !== 'FEMININE' &&
+                (/\b(mr\.?|sir|he|him|his|boatman|foreman|fisherman|watchman|porter|brother|father|husband|son)\b/i.test(
+                  bioAndName
+                ) ||
+                  /^(owen|arthur|gareth|callum|david|peter|thomas|james|john|william|henry|edward|martin|graham|alan|colin|nigel|kenneth|malcolm|stuart|alistair|derek|keith|trevor|barry|brian|roger|philip|stephen|michael|richard|robert|charles|george|simon|patrick|hugh|ian|neil|gordon|angus|hamish|duncan|fraser|rupert|julian|adrian|felix)\b/i.test(
+                    wp.fullName.trim()
+                  )));
+            const presentation = inferredMasculine ? 'MASCULINE' : 'FEMININE';
             const profile: CharacterPublicProfile = {
               characterId: charId,
               fullName: wp.fullName.trim(),
@@ -1718,7 +1741,7 @@ export function createUmpireCompilationService(options?: {
         );
       }
 
-      // Persist across physically separated security domains!
+      // Persist across physically separated security domains (idempotent on Stage 6 checkpoint retry)!
       const sealedTruth = await truthVault.sealCanonicalTruth(truthWithoutHash);
       casePublic.truthHashCommitment = sealedTruth.truthHash;
 
@@ -1734,8 +1757,24 @@ export function createUmpireCompilationService(options?: {
           .map((m) => m.avatarConfig.fallbackPortraitUrl.match(/\/portraits\/([^/.]+)/)?.[1] || '')
           .filter(Boolean)
       );
+      const VALID_TRUE_ROLES_STAGE6 = new Set([
+        'KEY_INCULPATORY_PROOF',
+        'KEY_EXCULPATORY_ANCHOR',
+        'PLAUSIBLE_RED_HERRING',
+        'AMBIGUOUS_DUAL_USE',
+        'CORROBORATING_CONTEXT',
+      ]);
       const finalizedVaultItems: HiddenEvidenceVaultItem[] = (job.hiddenVaultDraft || []).map(
-        (item, idx) => {
+        (rawItem, idx) => {
+          const item: HiddenEvidenceVaultItem = {
+            ...rawItem,
+            trueRole:
+              typeof rawItem.trueRole === 'string' && VALID_TRUE_ROLES_STAGE6.has(rawItem.trueRole)
+                ? rawItem.trueRole
+                : rawItem.category === 'MATERIAL'
+                  ? 'CORROBORATING_CONTEXT'
+                  : undefined,
+          };
           if (item.targetKind === 'WITNESS' && item.prewrittenWitnessProfile) {
             const prof = structuredClone(
               item.prewrittenWitnessProfile
@@ -1867,7 +1906,8 @@ export function createUmpireCompilationService(options?: {
         });
       }
 
-      if (!clueReport.ok) {
+      const fatalClueIssues = clueReport.issues.filter((i) => i.kind !== 'UNCLUED_SCORABLE_FACT');
+      if (fatalClueIssues.length > 0 || clueReport.verifiedFactIds.length === 0) {
         throw new Error(
           `Hidden evidence verification rejected compiled case: ${clueReport.issues.map((i) => i.detail).join(' | ')}`
         );

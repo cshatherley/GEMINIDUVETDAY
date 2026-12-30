@@ -926,7 +926,7 @@ export async function callClaudeNonJudgeJson<T>(params: {
   }
 
   const textBlock = resp.content.find((b) => b.type === 'text');
-  const rawText = textBlock && textBlock.type === 'text' ? textBlock.text : '{}';
+  const rawText = textBlock && textBlock.type === 'text' ? textBlock.text : '';
 
   addAnthropicUsage(usageAcc, resp.usage);
   const inRate = isArchitect ? 3.0 : 1.0;
@@ -954,6 +954,13 @@ export async function callClaudeNonJudgeJson<T>(params: {
   ) {
     throw new LlmOutputTruncatedError(
       `Claude response ended with stop_reason="${resp.stop_reason}" after ${summary.outputTokens} output tokens during ${params.operation}.`
+    );
+  }
+
+  if (!rawText.trim()) {
+    const blockTypes = resp.content.map((b) => b.type).join(',') || 'none';
+    throw new Error(
+      `Claude returned no text content during ${params.operation} (stop_reason="${resp.stop_reason}", blocks=[${blockTypes}], outputTokens=${summary.outputTokens}).`
     );
   }
 

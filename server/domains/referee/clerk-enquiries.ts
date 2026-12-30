@@ -659,7 +659,7 @@ async function judgeHunchForGuiltOrInnocenceFishing(params: {
   const raw = await callCaseProviderForIncidental({
     casePublic: params.casePublic,
     operation: 'clerk_hunch_referee_judge',
-    maxTokens: 160,
+    maxTokens: 350,
     systemPrompt: [
       'You are the Independent Referee of the High Court of Assize.',
       'Decide whether a lawyer’s uncatalogued record request is fishing for direct proof of guilt or innocence (for example: a letter/note where someone admits committing the offence, a photo/video of someone committing the crime, a confession, or a document naming the real culprit) rather than an ordinary real-world background record (like a weather log, bank statement, rota, receipt, or parking permit).',
@@ -716,7 +716,7 @@ async function generateAndVerifyIncidentalDocument(params: {
     'Generate a realistic, mundane, 100% consistent INCIDENTAL documentary record in strict JSON.',
     'CRITICAL RULES:',
     '1. This item is INCIDENTAL: it must be genuinely authentic, ordinary, and consistent with the case world, NEVER altering guilt, motives, alibis, or introducing a new suspect or confession.',
-    '2. If a sibling document is provided (e.g., an adjacent month bank statement or sister ledger), you MUST match its exact institution name, sort code, account number, formatting headings, and carried-over opening/closing balance.',
+    '2. If a sibling document is provided (e.g., an adjacent month bank statement or sister ledger), you MUST match its exact institution name, sort code, account number, formatting headings, and carried-over opening/closing balance. Keep any financial ledger concise (4 to 6 routine entries) and verify that opening balance + credits - debits equals the exact closing balance.',
     '3. Return ONLY valid JSON with keys: title, category, sourceAttribution, documentDate, provenanceSummary, summary, heading, body.',
   ].join('\n');
 
@@ -750,7 +750,7 @@ async function generateAndVerifyIncidentalDocument(params: {
       systemPrompt,
       userPrompt,
       operation: attempt === 1 ? 'clerk_incidental_generate' : 'clerk_incidental_rewrite',
-      maxTokens: 900,
+      maxTokens: 2400,
       llmCaller: params.llmCaller,
     });
 
@@ -827,7 +827,7 @@ async function generateAndVerifyIncidentalDocument(params: {
         .filter(Boolean)
         .join('\n\n'),
       operation: 'clerk_incidental_verify',
-      maxTokens: 200,
+      maxTokens: 450,
       llmCaller: params.llmCaller,
     });
 

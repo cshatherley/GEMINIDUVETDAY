@@ -1854,6 +1854,9 @@ export async function createAppServer(_overrides?: unknown) {
   app.post('/api/cases/:caseId/stage', async (req, res, next) => {
     try {
       const targetStage = req.body?.targetStage as ProceduralStage;
+      if (typeof targetStage !== 'string' || !targetStage.trim()) {
+        throw new LegalRuleError('INVALID_STAGE', 'A valid targetStage is required.');
+      }
       const skipTts = Boolean(req.body?.skipTts);
       const reqEngine = req.header('X-Court-Engine') || null;
       let updated = await defaultCourtEngine.advanceStage(req.params.caseId, targetStage);
