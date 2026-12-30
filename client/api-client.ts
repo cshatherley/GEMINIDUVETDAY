@@ -261,7 +261,6 @@ export const apiClient = {
       FISH_API_KEY?: string;
       OPENAI_API_KEY?: string;
       ANTHROPIC_API_KEY?: string;
-      TALKINGAVATAR_API_KEY?: string;
       QWEN_API_KEY?: string;
       DEVELOPER_ACCESS_CODE?: string;
     };

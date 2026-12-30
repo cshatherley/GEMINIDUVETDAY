@@ -7,6 +7,8 @@
 
 import dotenv from 'dotenv';
 
+import { getStockPortraitByUrl } from './domains/umpire/stock-portraits.js';
+
 dotenv.config();
 
 export interface ProviderRuntimeOverrides {
@@ -14,7 +16,6 @@ export interface ProviderRuntimeOverrides {
   ANTHROPIC_API_KEY?: string;
   FISH_API_KEY?: string;
   QWEN_API_KEY?: string;
-  TALKINGAVATAR_API_KEY?: string;
   GEMINI_API_KEY?: string;
 }
 
@@ -48,22 +49,9 @@ export function getProviderKey(
     | 'ANTHROPIC_API_KEY'
     | 'FISH_API_KEY'
     | 'QWEN_API_KEY'
-    | 'TALKINGAVATAR_API_KEY'
     | 'GEMINI_API_KEY'
 ): string | undefined {
   const isCloudRun = Boolean(process.env.K_SERVICE);
-  if (name === 'TALKINGAVATAR_API_KEY') {
-    if (!isCloudRun && process.env.TRS_TALKINGAVATAR_API_KEY) {
-      return process.env.TRS_TALKINGAVATAR_API_KEY;
-    }
-    return (
-      runtimeVaultKeys.TALKINGAVATAR_API_KEY ||
-      process.env.TRS_TALKINGAVATAR_API_KEY ||
-      process.env.TALKINGAVATAR_API_KEY ||
-      process.env.TALKING_AVATAR_API_KEY ||
-      undefined
-    );
-  }
   // Outside Cloud Run (local / remote VM devbox), prefer live TRS_<NAME> session secret over any older local vault file,
   // EXCEPT when a unit test points ANTHROPIC_BASE_URL / OPENAI_BASE_URL to a 127.0.0.1 mock server (never send virtual tokens to localhost!)
   if (isLocalMockEndpointConfigured(name) && process.env[name]) {
@@ -791,11 +779,23 @@ export function resolveFishLive3VoiceForCharacter(
       continue;
     }
 
-    const pres = inferCharacterPresentation(member);
+    const assignedFace = getStockPortraitByUrl(
+      member.avatarConfig?.posterUrl || member.avatarConfig?.fallbackPortraitUrl
+    );
+    const pres = assignedFace ? assignedFace.presentation : inferCharacterPresentation(member);
     const samePresPool = FISH_LIVE3_VOICES.filter((v) => v.presentation === pres);
     const availablePool = samePresPool.filter((v) => !usedIds.has(v.referenceId));
     const candidatePool = availablePool.length > 0 ? availablePool : samePresPool;
-    const targetAge = inferPreferredAgeBand(member.ageRange);
+    const faceAgeBand: 'YOUNG_ADULT' | 'ADULT' | 'MATURE' | 'SENIOR' | undefined = assignedFace
+      ? assignedFace.ageBand === '30s'
+        ? 'YOUNG_ADULT'
+        : assignedFace.ageBand === '40s'
+          ? 'ADULT'
+          : assignedFace.ageBand === '50s'
+            ? 'MATURE'
+            : 'SENIOR'
+      : undefined;
+    const targetAge = faceAgeBand || inferPreferredAgeBand(member.ageRange);
     const memberHash = hashSeed32(`${caseSalt}:${member.characterId}:${member.fullName}`);
 
     const ranked = [...candidatePool].sort((va, vb) => {
@@ -811,7 +811,10 @@ export function resolveFishLive3VoiceForCharacter(
     }
   }
 
-  const fallbackPres = inferCharacterPresentation(profile);
+  const fallbackFace = getStockPortraitByUrl(
+    profile.avatarConfig?.posterUrl || profile.avatarConfig?.fallbackPortraitUrl
+  );
+  const fallbackPres = fallbackFace ? fallbackFace.presentation : inferCharacterPresentation(profile);
   return FISH_LIVE3_VOICES.find((v) => v.presentation === fallbackPres) || FISH_LIVE3_VOICES[0]!;
 }
 
@@ -859,9 +862,6 @@ export function getProviderAvailabilitySummary(): Record<
     anthropicJudge: {
       configured: Boolean(getDedicatedGameProviderKey('ANTHROPIC_API_KEY')),
       notes: 'Dedicated per-game Anthropic thinking & judicial credentials',
-    },
-    talkingAvatar: {
-      configured: Boolean(getProviderKey('TALKINGAVATAR_API_KEY')),
     },
     fishAudio: {
       configured: Boolean(getProviderKey('FISH_API_KEY')),

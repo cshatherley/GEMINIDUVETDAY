@@ -16,7 +16,6 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import OpenAI from 'openai';
 import { LiveWS } from 'openai/resources/live/ws';
-import { LiveAvatar } from '@talkingavatar/sdk/server';
 import { WebSocketServer, WebSocket as WsSocket } from 'ws';
 import {
   SERVER_CONFIG,
@@ -62,19 +61,12 @@ export interface ActiveVoiceAvatarSession {
   characterName: string;
   contextMode: 'PRE_TRIAL_INTERVIEW' | 'COURT_EXAMINATION';
   interviewId?: string;
-  liveAvatar: LiveAvatar | null;
   avatarViewConnected: boolean;
   startedAtMs: number;
-  avatarStartedAtMs: number | null;
   closeAll: (reason?: string) => Promise<void>;
 }
 
 const activeSessions = new Map<string, ActiveVoiceAvatarSession>();
-
-export function getActiveAvatarForWebRtc(voiceSessionId: string): LiveAvatar | null {
-  const s = activeSessions.get(voiceSessionId);
-  return s?.liveAvatar && !s.liveAvatar.closed ? s.liveAvatar : null;
-}
 
 export async function closeAllActiveVoiceSessions(): Promise<void> {
   const list = Array.from(activeSessions.values());
@@ -360,7 +352,6 @@ export function attachLiveVoiceWebSocketServer(params: {
 
     let liveWs: LiveWS | null = null;
     let closeFishTransport: (() => Promise<void>) | null = null;
-    let liveAvatar: LiveAvatar | null = null;
     let pacerTimer: NodeJS.Timeout | null = null;
     let idleTimer: NodeJS.Timeout | null = null;
     let maxSessionTimer: NodeJS.Timeout | null = null;
@@ -382,10 +373,8 @@ export function attachLiveVoiceWebSocketServer(params: {
       characterName: profile.fullName,
       contextMode: isPrep ? 'PRE_TRIAL_INTERVIEW' : 'COURT_EXAMINATION',
       interviewId,
-      liveAvatar: null,
       avatarViewConnected: false,
       startedAtMs: Date.now(),
-      avatarStartedAtMs: null,
       closeAll: async (reason = 'closed') => {
         if (closed) return;
         closed = true;
@@ -422,29 +411,6 @@ export function attachLiveVoiceWebSocketServer(params: {
             estimatedCostUsd: Number(((voiceSec / 60) * 0.05).toFixed(5)),
             latencyMs: 0,
           }).catch(() => undefined);
-        }
-
-        if (sessionRecord.liveAvatar) {
-          const avSec = sessionRecord.avatarStartedAtMs
-            ? Math.max(1, Math.round((nowMs - sessionRecord.avatarStartedAtMs) / 1000))
-            : 0;
-          try {
-            sessionRecord.liveAvatar.close();
-          } catch {
-            // ignore
-          }
-          sessionRecord.liveAvatar = null;
-          if (avSec > 0) {
-            await recordProviderUsage({
-              caseId,
-              provider: 'talkingavatar',
-              operation: 'live_avatar_webrtc_stream',
-              model: profile.avatarConfig.avatarId,
-              durationSec: avSec,
-              estimatedCostUsd: Number(((avSec / 60) * 0.02).toFixed(5)),
-              latencyMs: 0,
-            }).catch(() => undefined);
-          }
         }
 
         if (closeFishTransport) {
@@ -641,7 +607,7 @@ export function attachLiveVoiceWebSocketServer(params: {
           courtEngine,
           truthVault,
           updateCharacterStateFromTurn,
-          getLiveAvatar: () => liveAvatar,
+          getLiveAvatar: () => null,
           isAvatarViewConnected: () => sessionRecord.avatarViewConnected,
           isWantAvatarVideo: () => wantAvatarVideo,
           setWantAvatarVideo: (v) => {
@@ -652,17 +618,7 @@ export function attachLiveVoiceWebSocketServer(params: {
           },
           startAvatarIfConfigured,
           stopAvatarMidCall: () => {
-            if (liveAvatar && !liveAvatar.closed) {
-              liveAvatar.close();
-              liveAvatar = null;
-              sessionRecord.liveAvatar = null;
-              sessionRecord.avatarViewConnected = false;
-              sendClient({
-                type: 'avatar_fallback',
-                reason: 'video_disabled_by_user',
-                fallbackPortraitUrl: profile.avatarConfig.fallbackPortraitUrl,
-              });
-            }
+            sessionRecord.avatarViewConnected = false;
           },
           resetIdleTimer,
           onSpeechInputTimestamp: (ts) => {
@@ -672,7 +628,6 @@ export function attachLiveVoiceWebSocketServer(params: {
           closeSessionAll: (reason) => sessionRecord.closeAll(reason),
         });
         closeFishTransport = fishSession.closeFishTransport;
-        void startAvatarIfConfigured();
         clientWs.on('close', () => {
           void sessionRecord.closeAll('client_disconnected');
         });
@@ -727,9 +682,6 @@ export function attachLiveVoiceWebSocketServer(params: {
         } else if (ev.type === 'session.input_transcript.delta') {
           resetIdleTimer();
           lastSpeechInputAtMs = Date.now();
-          if (modelCurrentlySpeaking && liveAvatar && !liveAvatar.closed) {
-            void liveAvatar.clear().catch(() => undefined);
-          }
           if (modelCurrentlySpeaking) {
             sendClient({ type: 'flush_audio' });
             modelCurrentlySpeaking = false;
@@ -745,24 +697,14 @@ export function attachLiveVoiceWebSocketServer(params: {
         } else if (ev.type === 'session.output_audio.delta') {
           const isFirstReplyPacket = !modelCurrentlySpeaking;
           modelCurrentlySpeaking = true;
-          const useAvatarAudio =
-            wantAvatarVideo &&
-            liveAvatar !== null &&
-            !liveAvatar.closed &&
-            sessionRecord.avatarViewConnected;
-
-          if (useAvatarAudio) {
-            liveAvatar!.pushAudio(ev.delta);
-          } else {
-            const payload: Record<string, unknown> = {
-              type: 'audio_delta',
-              pcm24kBase64: ev.delta,
-            };
-            if (isFirstReplyPacket) {
-              payload.latencyFromInputMs = Math.max(0, Date.now() - lastSpeechInputAtMs);
-            }
-            sendClient(payload);
+          const payload: Record<string, unknown> = {
+            type: 'audio_delta',
+            pcm24kBase64: ev.delta,
+          };
+          if (isFirstReplyPacket) {
+            payload.latencyFromInputMs = Math.max(0, Date.now() - lastSpeechInputAtMs);
           }
+          sendClient(payload);
           scheduleTurnCommit();
         } else if (ev.type === 'session.output_transcript.delta') {
           resetIdleTimer();
@@ -841,23 +783,8 @@ export function attachLiveVoiceWebSocketServer(params: {
           sessionRecord.avatarViewConnected = true;
         } else if (msg.type === 'set_avatar_video') {
           wantAvatarVideo = Boolean(msg.enabled);
-          if (!wantAvatarVideo && liveAvatar && !liveAvatar.closed) {
-            liveAvatar.close();
-            liveAvatar = null;
-            sessionRecord.liveAvatar = null;
-            sessionRecord.avatarViewConnected = false;
-            sendClient({
-              type: 'avatar_fallback',
-              reason: 'video_disabled_by_user',
-              fallbackPortraitUrl: profile.avatarConfig.fallbackPortraitUrl,
-            });
-          } else if (wantAvatarVideo && !liveAvatar) {
-            void startAvatarIfConfigured();
-          }
+          sessionRecord.avatarViewConnected = false;
         } else if (msg.type === 'interrupt') {
-          if (liveAvatar && !liveAvatar.closed) {
-            await liveAvatar.clear().catch(() => undefined);
-          }
           sendClient({ type: 'flush_audio' });
         } else if (msg.type === 'show_exhibit' && typeof msg.evidenceId === 'string') {
           const latestCase = await courtEngine.getCase(caseId);

@@ -738,6 +738,21 @@ export function createUmpireCompilationService(options?: {
         return { avatar: chosen, voiceId: voice };
       }
 
+      const previouslyUsedPortraitIds = new Set<string>();
+      try {
+        const priorCases = await casesRepo.listAll();
+        for (const pc of priorCases) {
+          if (pc.caseId === caseId) continue;
+          for (const member of pc.cast || []) {
+            const url = member.avatarConfig?.posterUrl || member.avatarConfig?.fallbackPortraitUrl;
+            const m = url?.match(/\/portraits\/([a-z0-9_]+)\.jpg/i);
+            if (m?.[1]) previouslyUsedPortraitIds.add(m[1]);
+          }
+        }
+      } catch {
+        // Non-fatal if history listing unavailable in isolated unit tests
+      }
+
       const usedStockPortraits = new Set<string>();
       const castProfiles: CharacterPublicProfile[] = job.blueprintDraft!.castDraft.map((cd, idx) => {
         const characterId = slotToCharId[cd.slot] || `char_${cd.slot.toLowerCase()}`;
@@ -750,7 +765,9 @@ export function createUmpireCompilationService(options?: {
         const stockPortrait = pickStockPortraitForCharacter({
           courtRole: cd.courtRole,
           presentation: pres,
+          ageRange: cd.ageRange,
           usedPortraitIds: usedStockPortraits,
+          previouslyUsedPortraitIds,
           seedHashIndex:
             crypto.createHash('sha256').update(`${caseId}:${characterId}`).digest()[0]! + idx,
         });
@@ -1449,6 +1466,7 @@ export function createUmpireCompilationService(options?: {
             const portrait = pickStockPortraitForCharacter({
               courtRole: 'NEUTRAL_EXPERT_OR_WITNESS',
               presentation,
+              ageRange: wp.ageRange || '40s',
               usedPortraitIds,
               seedHashIndex: idx + 11,
             });

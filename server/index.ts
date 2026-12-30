@@ -108,7 +108,6 @@ import {
   askCharacterViaTextFallback,
   attachLiveVoiceWebSocketServer,
   closeAllActiveVoiceSessions,
-  getActiveAvatarForWebRtc,
 } from './domains/voice/live-voice-bridge.js';
 import { transcribeCourtroomAudio } from './domains/voice/stt-transcriber.js';
 import { verifyClosedCourtRecordBeforeDeliberation } from './domains/projections/case-projections.js';
@@ -439,7 +438,6 @@ export async function createAppServer(_overrides?: unknown) {
             ANTHROPIC_API_KEY: z.string().optional(),
             FISH_API_KEY: z.string().optional(),
             QWEN_API_KEY: z.string().optional(),
-            TALKINGAVATAR_API_KEY: z.string().optional(),
             DEVELOPER_ACCESS_CODE: z.string().optional(),
           })
           .optional(),
@@ -466,12 +464,9 @@ export async function createAppServer(_overrides?: unknown) {
             key === 'ANTHROPIC_API_KEY' ||
             key === 'FISH_API_KEY' ||
             key === 'QWEN_API_KEY' ||
-            key === 'TALKINGAVATAR_API_KEY' ||
             key === 'DEVELOPER_ACCESS_CODE'
           ) {
             parsed[key] = val;
-          } else if (key === 'TALKING_AVATAR_API_KEY' || key === 'TRS_TALKINGAVATAR_API_KEY') {
-            parsed.TALKINGAVATAR_API_KEY = val;
           } else if (key === 'TRS_FISH_API_KEY') {
             parsed.FISH_API_KEY = val;
           } else if (key === 'TRS_OPENAI_API_KEY') {
@@ -2780,23 +2775,7 @@ export async function createAppServer(_overrides?: unknown) {
     }
   });
 
-  // Talking Avatar WebRTC Signaling Route (`LiveAvatarView` -> `liveAvatar.handleView`)
-  app.post('/api/avatar/:voiceSessionId', async (req, res) => {
-    const avatar = getActiveAvatarForWebRtc(req.params.voiceSessionId);
-    if (!avatar) {
-      res.status(404).json({ error: 'AVATAR_SESSION_NOT_FOUND' });
-      return;
-    }
-    try {
-      const answer = await avatar.handleView(req.body);
-      res.json(answer);
-    } catch (err) {
-      res.status(503).json({
-        error: 'AVATAR_WEBRTC_FAILED',
-        message: err instanceof Error ? err.message : 'Avatar view negotiation failed',
-      });
-    }
-  });
+  // Stock portraits are served statically from /portraits; TalkingAvatar WebRTC route removed (Item 15).
 
   // Direct GPT-Live-1.1 Browser WebRTC SDP Exchange Route (Optional low-latency audio-only WebRTC path)
   app.post('/api/live/webrtc', async (req, res, next) => {

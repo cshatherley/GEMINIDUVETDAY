@@ -17,7 +17,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { FishAudioClient, type DuplexStream, type DuplexTextRules } from 'fish-audio';
-import type { LiveAvatar } from '@talkingavatar/sdk/server';
 import { WebSocket as WsSocket } from 'ws';
 import type { CasePublic, CharacterPublicProfile } from '../../../src/shared/types.js';
 import {
@@ -257,7 +256,7 @@ export async function runFishLive3DuplexSession(params: {
     witnessText: string;
     confrontedEvidenceId?: string;
   }) => Promise<void>;
-  getLiveAvatar: () => LiveAvatar | null;
+  getLiveAvatar: () => { closed?: boolean; clear: () => Promise<void>; pushAudio: (b64: string) => void } | null;
   isAvatarViewConnected: () => boolean;
   isWantAvatarVideo: () => boolean;
   setWantAvatarVideo: (v: boolean) => void;

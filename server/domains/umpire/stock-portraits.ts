@@ -821,10 +821,37 @@ export const STOCK_COURTROOM_PORTRAITS: StockPortraitEntry[] = [
   },
 ];
 
+export function parseAgeBandFromRange(ageRange?: string): StockPortraitEntry['ageBand'] | null {
+  if (!ageRange) return null;
+  const lower = ageRange.toLowerCase();
+  const numMatch = lower.match(/\b(\d{2})\b/);
+  if (numMatch) {
+    const age = Number(numMatch[1]);
+    if (age < 40) return '30s';
+    if (age < 50) return '40s';
+    if (age < 60) return '50s';
+    return '60s+';
+  }
+  if (/\b(?:20s|twenties|30s|thirties|young)\b/.test(lower)) return '30s';
+  if (/\b(?:40s|forties)\b/.test(lower)) return '40s';
+  if (/\b(?:50s|fifties|middle)\b/.test(lower)) return '50s';
+  if (/\b(?:60s|sixties|70s|seventies|elderly|retired|senior|older)\b/.test(lower)) return '60s+';
+  return null;
+}
+
+export function getStockPortraitByUrl(url?: string): StockPortraitEntry | undefined {
+  if (!url) return undefined;
+  return STOCK_COURTROOM_PORTRAITS.find(
+    (p) => p.url === url || url.endsWith(`/${p.portraitId}.jpg`)
+  );
+}
+
 export function pickStockPortraitForCharacter(params: {
   courtRole: CharacterCourtRole;
   presentation: 'FEMININE' | 'MASCULINE';
+  ageRange?: string;
   usedPortraitIds: Set<string>;
+  previouslyUsedPortraitIds?: Set<string>;
   seedHashIndex: number;
 }): StockPortraitEntry {
   const targetSet: StockPortraitEntry['set'] =
@@ -833,28 +860,74 @@ export function pickStockPortraitForCharacter(params: {
       : params.courtRole === 'OPPOSING_COUNSEL'
         ? 'BARRISTER'
         : 'CIVILIAN';
+  const targetAgeBand = parseAgeBandFromRange(params.ageRange);
+  const prevUsed = params.previouslyUsedPortraitIds || new Set<string>();
 
-  const sameSetAndGender = STOCK_COURTROOM_PORTRAITS.filter(
-    (p) =>
-      p.set === targetSet &&
-      p.presentation === params.presentation &&
-      !params.usedPortraitIds.has(p.portraitId)
-  );
-  if (sameSetAndGender.length > 0) {
-    const pick = sameSetAndGender[params.seedHashIndex % sameSetAndGender.length]!;
+  const chooseFrom = (pool: StockPortraitEntry[]): StockPortraitEntry | null => {
+    if (pool.length === 0) return null;
+    const pick = pool[Math.abs(params.seedHashIndex) % pool.length]!;
     params.usedPortraitIds.add(pick.portraitId);
     return pick;
+  };
+
+  // Priority 1: exact set + gender + ageBand + fresh for this case + fresh across player's past cases
+  if (targetAgeBand) {
+    const p1 = chooseFrom(
+      STOCK_COURTROOM_PORTRAITS.filter(
+        (p) =>
+          p.set === targetSet &&
+          p.presentation === params.presentation &&
+          p.ageBand === targetAgeBand &&
+          !params.usedPortraitIds.has(p.portraitId) &&
+          !prevUsed.has(p.portraitId)
+      )
+    );
+    if (p1) return p1;
+
+    // Priority 2: exact set + gender + ageBand + fresh for this case
+    const p2 = chooseFrom(
+      STOCK_COURTROOM_PORTRAITS.filter(
+        (p) =>
+          p.set === targetSet &&
+          p.presentation === params.presentation &&
+          p.ageBand === targetAgeBand &&
+          !params.usedPortraitIds.has(p.portraitId)
+      )
+    );
+    if (p2) return p2;
   }
 
-  const sameSet = STOCK_COURTROOM_PORTRAITS.filter(
-    (p) => p.set === targetSet && !params.usedPortraitIds.has(p.portraitId)
+  // Priority 3: exact set + gender + fresh for this case + fresh across player's past cases
+  const p3 = chooseFrom(
+    STOCK_COURTROOM_PORTRAITS.filter(
+      (p) =>
+        p.set === targetSet &&
+        p.presentation === params.presentation &&
+        !params.usedPortraitIds.has(p.portraitId) &&
+        !prevUsed.has(p.portraitId)
+    )
   );
-  if (sameSet.length > 0) {
-    const pick = sameSet[params.seedHashIndex % sameSet.length]!;
-    params.usedPortraitIds.add(pick.portraitId);
-    return pick;
-  }
+  if (p3) return p3;
+
+  // Priority 4: exact set + gender + fresh for this case
+  const p4 = chooseFrom(
+    STOCK_COURTROOM_PORTRAITS.filter(
+      (p) =>
+        p.set === targetSet &&
+        p.presentation === params.presentation &&
+        !params.usedPortraitIds.has(p.portraitId)
+    )
+  );
+  if (p4) return p4;
+
+  // Priority 5: same set + fresh for this case
+  const p5 = chooseFrom(
+    STOCK_COURTROOM_PORTRAITS.filter(
+      (p) => p.set === targetSet && !params.usedPortraitIds.has(p.portraitId)
+    )
+  );
+  if (p5) return p5;
 
   const fallbackPool = STOCK_COURTROOM_PORTRAITS.filter((p) => p.set === targetSet);
-  return fallbackPool[params.seedHashIndex % fallbackPool.length] || STOCK_COURTROOM_PORTRAITS[0]!;
+  return fallbackPool[Math.abs(params.seedHashIndex) % fallbackPool.length] || STOCK_COURTROOM_PORTRAITS[0]!;
 }
