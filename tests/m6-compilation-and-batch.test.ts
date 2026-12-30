@@ -178,6 +178,45 @@ test('M6.1 — Duplicate-job guard, cancellation & checkpoint-retry flow (zero c
             parsed: { personas: [] } as unknown as T,
           };
         }
+        if (params.operation === 'UMPIRE_STAGE_5B_HIDDEN_EVIDENCE') {
+          return {
+            costUsd: 0.01,
+            parsed: {
+              items: [
+                {
+                  itemId: 'hid_m6_mat_1',
+                  category: 'MATERIAL',
+                  targetKind: 'DOCUMENT',
+                  canonicalLabel: 'Shift Timing Addendum',
+                  aliases: ['shift addendum'],
+                  clueLocations: [{ sourceId: 'DOC-101', clueExcerpt: 'shift timings' }],
+                  linkedFactIds: ['f_1'],
+                  prewrittenDocument: {
+                    title: 'Shift Timing Addendum',
+                    category: 'LOGS_AND_RECORDS',
+                    sourceAttribution: 'Port Authority',
+                    documentDate: '12 Oct 2026',
+                    provenanceSummary: 'Produced on Clerk enquiry.',
+                    summary: 'Corroborates shift timings.',
+                    pages: [{ pageNumber: 1, heading: 'Addendum', body: 'Detailed shift timings entry.' }],
+                    trueRole: 'KEY_EXCULPATORY_ANCHOR',
+                    linkedFactIds: ['f_1'],
+                    hiddenExplanation: 'Corroborates f_1.',
+                  },
+                },
+                ...Array.from({ length: 12 }, (_, idx) => ({
+                  itemId: `hid_m6_inc_${idx + 1}`,
+                  category: idx < 8 ? 'INCIDENTAL' : 'UNAVAILABLE',
+                  targetKind: 'DOCUMENT',
+                  canonicalLabel: `Harbour File #${idx + 1}`,
+                  aliases: [`harbour file ${idx + 1}`],
+                  clueLocations: [{ sourceId: 'DOC-101', clueExcerpt: 'shift timings' }],
+                  unavailabilityReason: idx >= 8 ? 'Held in closed customs archive.' : undefined,
+                })),
+              ],
+            } as unknown as T,
+          };
+        }
         return {
           costUsd: 0.01,
           parsed: {

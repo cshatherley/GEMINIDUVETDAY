@@ -412,6 +412,46 @@ test('M9.1 — Stage 2 split sub-batches & bounded automatic recovery preserve S
             return { costUsd: 0.01, parsed: { personas: [] } as unknown as T };
           }
 
+          if (params.operation === 'UMPIRE_STAGE_5B_HIDDEN_EVIDENCE') {
+            return {
+              costUsd: 0.01,
+              parsed: {
+                items: [
+                  {
+                    itemId: 'hid_m9_mat_1',
+                    category: 'MATERIAL',
+                    targetKind: 'DOCUMENT',
+                    canonicalLabel: 'Berth 7 Apron Check Log',
+                    aliases: ['berth 7 log'],
+                    clueLocations: [{ sourceId: 'DOC-109', clueExcerpt: 'Berth 7 apron' }],
+                    linkedFactIds: ['f_2'],
+                    prewrittenDocument: {
+                      title: 'Berth 7 Apron Check Log',
+                      category: 'LOGS_AND_RECORDS',
+                      sourceAttribution: 'Harbour Operations',
+                      documentDate: '14 Oct 2026',
+                      provenanceSummary: 'Produced on Clerk enquiry.',
+                      summary: 'Logs bolt 44B inspection.',
+                      pages: [{ pageNumber: 1, heading: 'Log', body: 'Pendelton checked bolt 44B on Berth 7 apron.' }],
+                      trueRole: 'KEY_EXCULPATORY_ANCHOR',
+                      linkedFactIds: ['f_2'],
+                      hiddenExplanation: 'Corroborates intercom.',
+                    },
+                  },
+                  ...Array.from({ length: 12 }, (_, idx) => ({
+                    itemId: `hid_m9_inc_${idx + 1}`,
+                    category: idx < 8 ? 'INCIDENTAL' : 'UNAVAILABLE',
+                    targetKind: 'DOCUMENT',
+                    canonicalLabel: `Port Routine Record #${idx + 1}`,
+                    aliases: [`routine record ${idx + 1}`],
+                    clueLocations: [{ sourceId: 'DOC-101', clueExcerpt: 'token' }],
+                    unavailabilityReason: idx >= 8 ? 'Archived off-site beyond the 30-day retention window.' : undefined,
+                  })),
+                ],
+              } as unknown as T,
+            };
+          }
+
           return {
             costUsd: 0.01,
             parsed: {

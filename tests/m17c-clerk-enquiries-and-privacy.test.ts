@@ -58,13 +58,18 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
         return;
       }
 
-      const isVerifier = bodyStr.includes('Continuity Verifier');
+      const isVerifier =
+        bodyStr.includes('Continuity & Secrecy Verifier') || bodyStr.includes('Continuity Verifier');
       const isMarchBank = bodyStr.includes('March 2026 Bank Statement');
       const isRewrite = bodyStr.includes('PREVIOUS DRAFT FAILED CONSISTENCY CHECK');
 
       let replyText = '';
       if (isVerifier) {
-        replyText = JSON.stringify({ consistent: true, reason: 'Matches world and sibling.' });
+        replyText = JSON.stringify({
+          consistent: true,
+          revealsSealedTruth: false,
+          reason: 'Matches world and sibling without revealing sealed truth.',
+        });
       } else if (isMarchBank && forceBadDraftOnce && !isRewrite) {
         // First draft intentionally fails sibling account & balance check!
         forceBadDraftOnce = false;
@@ -349,7 +354,7 @@ test('B10–B24 & E44 — Full hidden evidence lifecycle on CLAUDE and GPT (lead
       });
       assert.equal(modelCallCount, callsBeforeMat, 'MATERIAL hidden item must be prewritten (0 AI calls)');
       assert.equal(matRes.requestRecord.status, 'FULFILLED');
-      assert.equal(matRes.grantedEvidence?.evidenceId, 'DOC-250');
+      assert.equal(matRes.grantedEvidence?.evidenceId, 'DOC-201');
       assert.equal(matRes.caseData.requestsUsed, 1);
 
       // 4. Request March 2026 Bank Statement (sibling pair!) with forced bad draft #1 -> deterministic verifier rejects -> 1 same-provider rewrite succeeds! (B16 & E44)

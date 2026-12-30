@@ -790,6 +790,13 @@ test('M10.3 — Developer Debug Mode HTTP Auth Gate, Zero Judge/Agent Contaminat
     const origAnthropic = getProviderKey('ANTHROPIC_API_KEY') || '';
     const origFish = getProviderKey('FISH_API_KEY') || '';
     const origQwen = getProviderKey('QWEN_API_KEY') || '';
+    const savedTrsEnv: Record<string, string | undefined> = {
+      TRS_OPENAI_API_KEY: process.env.TRS_OPENAI_API_KEY,
+      TRS_ANTHROPIC_API_KEY: process.env.TRS_ANTHROPIC_API_KEY,
+      TRS_FISH_API_KEY: process.env.TRS_FISH_API_KEY,
+      TRS_QWEN_API_KEY: process.env.TRS_QWEN_API_KEY,
+    };
+    for (const k of Object.keys(savedTrsEnv)) delete process.env[k];
     try {
       await saveEncryptedRuntimeKeys({
         QWEN_API_KEY: 'qwen_preserved_existing_key',
@@ -805,6 +812,10 @@ test('M10.3 — Developer Debug Mode HTTP Auth Gate, Zero Judge/Agent Contaminat
       assert.equal(getProviderKey('OPENAI_API_KEY'), 'sk-new-rotated-openai');
       assert.equal(getProviderKey('ANTHROPIC_API_KEY'), 'sk-ant-new-rotated');
     } finally {
+      for (const [k, v] of Object.entries(savedTrsEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
       await saveEncryptedRuntimeKeys({
         OPENAI_API_KEY: origOpenAi,
         ANTHROPIC_API_KEY: origAnthropic,

@@ -468,7 +468,15 @@ async function callCaseProviderForIncidental(params: {
   userPrompt: string;
   operation: string;
   maxTokens: number;
+  llmCaller?: (req: { systemPrompt: string; userPrompt: string; operation: string }) => Promise<string>;
 }): Promise<string> {
+  if (params.llmCaller) {
+    return params.llmCaller({
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.userPrompt,
+      operation: params.operation,
+    });
+  }
   const provider = resolveCaseThinkingProvider(params.casePublic);
   if (provider === 'GPT') {
     return callGptNonJudgeText({
@@ -496,6 +504,15 @@ const GUILT_FISHING_HUNCH_REGEX =
 
 const caseClerkMutexChains = new Map<string, Promise<unknown>>();
 const inFlightClerkByKey = new Map<string, Promise<SubmitClerkEnquiryResult>>();
+const reservedClerkSeqByCase = new Map<string, number>();
+
+function reserveNextClerkEvidenceId(casePublic: CasePublic): string {
+  const fromDossier = Number(nextClerkEvidenceId(casePublic).replace(/^DOC-/i, '')) || 201;
+  const prevReserved = reservedClerkSeqByCase.get(casePublic.caseId) || 200;
+  const nextNum = Math.max(fromDossier, prevReserved + 1);
+  reservedClerkSeqByCase.set(casePublic.caseId, nextNum);
+  return `DOC-${nextNum}`;
+}
 
 async function withCaseClerkMutex<T>(caseId: string, fn: () => Promise<T>): Promise<T> {
   const prev = caseClerkMutexChains.get(caseId) || Promise.resolve();
@@ -523,6 +540,7 @@ async function generateAndVerifyIncidentalDocument(params: {
   requestedLabel: string;
   actorSide: AdvocateRole;
   assignedEvidenceId: string;
+  llmCaller?: (req: { systemPrompt: string; userPrompt: string; operation: string }) => Promise<string>;
 }): Promise<EvidenceItemPublic> {
   const siblingDoc = params.vaultItem.siblingEvidenceId
     ? params.casePublic.dossier.find((d) => d.evidenceId === params.vaultItem.siblingEvidenceId)
@@ -572,6 +590,7 @@ async function generateAndVerifyIncidentalDocument(params: {
       userPrompt,
       operation: attempt === 1 ? 'clerk_incidental_generate' : 'clerk_incidental_rewrite',
       maxTokens: 900,
+      llmCaller: params.llmCaller,
     });
 
     const jsonMatch = rawText.match(/\{[\s\S]*\}/);
@@ -649,6 +668,7 @@ async function generateAndVerifyIncidentalDocument(params: {
         .join('\n\n'),
       operation: 'clerk_incidental_verify',
       maxTokens: 200,
+      llmCaller: params.llmCaller,
     });
 
     const vMatch = verifyRaw.match(/\{[\s\S]*\}/);
@@ -711,6 +731,7 @@ export async function submitClerkEnquiryRequest(params: {
   courtEngine: ReturnType<typeof createCourtEngine>;
   truthVault: ReturnType<typeof createTruthVaultRepositories>;
   minNormalizedDelayMs?: number;
+  llmCaller?: (req: { systemPrompt: string; userPrompt: string; operation: string }) => Promise<string>;
 }): Promise<SubmitClerkEnquiryResult> {
   const dedupeToken = params.leadId
     ? `lead:${params.leadId}`
@@ -864,7 +885,7 @@ export async function submitClerkEnquiryRequest(params: {
         }
 
         // Reserve allowance AND sequential uniform DOC-20X ID atomically right now (Items 4 & 5)!
-        const reservedEvidenceId = nextClerkEvidenceId(curr);
+        const reservedEvidenceId = reserveNextClerkEvidenceId(curr);
         const reservedRequestId = `req_${crypto.randomBytes(5).toString('hex')}`;
         const reservedCase: CasePublic = {
           ...curr,
@@ -1009,6 +1030,7 @@ export async function submitClerkEnquiryRequest(params: {
             requestedLabel,
             actorSide: params.actorSide,
             assignedEvidenceId: reservedEvidenceId,
+            llmCaller: params.llmCaller,
           });
           outcomeMessage = `The Clerk has obtained ${grantedEvidence.evidenceId}: "${grantedEvidence.title}" and placed it in your private file.`;
 
